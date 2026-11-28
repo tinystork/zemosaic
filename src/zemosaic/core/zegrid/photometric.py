@@ -81,6 +81,8 @@ R32b items. The ``diagnostics`` dict gains a bounded ``instrumentation`` block
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -116,6 +118,9 @@ __all__ = [
     "compute_global_gauge",
     "compute_cell_gauge",
     "gauge_counts_footprint_bytes",
+    "gauge_pair_reservation_bytes",
+    "gauge_pairs_adaptive_plan",
+    "gauge_reference_peak_bytes",
     "resolve_cell_gauge_mode",
     "select_auto_gauge_mode",
     "CellGaugeResult",
@@ -633,6 +638,300 @@ def gauge_counts_footprint_bytes(model) -> int:
     if baseline <= 0 and added <= 0:
         return 0
     return int(baseline) + int(added)
+
+
+_GAUGE_PAIRS_PEAK_NAMES = (
+    "pairs_reproject",
+    "pairs_prepare",
+    "pairs_normalize",
+    "pairs_weight",
+)
+
+_GAUGE_PAIRS_PLAN_SCHEMA = "zemosaic-zegrid-gauge-pairs-adaptive-plan-v1"
+
+
+def _gauge_model_baseline(model) -> int:
+    components = (model or {}).get("components") or {}
+    return max(0, int(components.get("process_baseline_bytes") or 0))
+
+
+_GAUGE_PAIRS_PLAN_IDENTITY_SCHEMA = "zemosaic-zegrid-gauge-pairs-identity-v1"
+
+
+def _gauge_plan_digest(payload) -> str:
+    """Deterministic digest of a JSON-safe identity payload."""
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                   default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def _gauge_plan_positive_int(value):
+    """Positive int or ``None`` (bool / non-finite / fractional refused)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int(value) if value > 0 else None
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        if not value.is_integer():
+            return None
+        ivalue = int(value)
+        return ivalue if ivalue > 0 else None
+    return None
+
+
+def _gauge_plan_identity(
+    model,
+    ordered,
+    canvas,
+    bbox_by_frame,
+) -> dict:
+    """Minimal deterministic identity binding PLAN to the ACTUAL workload.
+
+    Covers the canvas (id/shape/WCS header), the frozen model digest (mode,
+    switches, tokens, areas, peaks, footprint), and per-frame geometry
+    (FrameId + shape + projected bbox area). A plan produced for another
+    canvas/corpus/science switch can therefore never be consumed silently.
+    """
+    canvas_payload = {
+        "canvas_id": str(getattr(canvas, "canvas_id", "")),
+        "width": int(getattr(canvas, "width", 0)),
+        "height": int(getattr(canvas, "height", 0)),
+        "wcs_sha256": _gauge_plan_digest(
+            {"wcs": str(getattr(canvas, "wcs_header", ""))}
+        ),
+    }
+    geometry_payload = []
+    for frame in ordered:
+        key = str(frame.frame_id.logical_path)
+        h, w = (int(v) for v in frame.shape_hw)
+        geometry_payload.append(
+            [
+                key,
+                int(h),
+                int(w),
+                int(bbox_by_frame[key]),
+                _gauge_plan_digest(
+                    {"wcs": str(getattr(frame, "wcs_header", ""))}
+                ),
+            ]
+        )
+    return {
+        "schema": _GAUGE_PAIRS_PLAN_IDENTITY_SCHEMA,
+        "canvas": canvas_payload,
+        "model_sha256": _gauge_plan_digest(model),
+        "frames_sha256": _gauge_plan_digest(geometry_payload),
+        "frame_count": int(len(ordered)),
+    }
+
+
+def gauge_pair_reservation_bytes(
+    model,
+    *,
+    source_px: int,
+    bbox_px: int,
+) -> int:
+    """Per-PAIR worker reservation from the frozen model's own coefficients.
+
+    One pair executes ``reproject -> prepare -> normalize -> weight`` on frame
+    ``i``'s OWN bounded bbox. The reservation is
+    ``process_baseline + max(pairs_* sub-phase peaks)`` with the source and bbox
+    areas of THAT pair, so the individual costs never borrow the worst image of
+    the corpus. Sequential sub-phases are never summed. The coefficients are the
+    SAME source-derived constants :func:`gauge_memory_model` already publishes;
+    nothing is re-fitted or reduced.
+    """
+    peaks = _gauge_phase_peaks(
+        source_px=max(0, int(source_px)),
+        bbox_px=max(0, int(bbox_px)),
+        tile_px=1,
+        normalization=(model or {}).get("normalization"),
+        weighting=(model or {}).get("weighting"),
+        strict=False,
+    )
+    added = max(int(peaks[name]) for name in _GAUGE_PAIRS_PEAK_NAMES)
+    return int(_gauge_model_baseline(model)) + int(added)
+
+
+def gauge_reference_peak_bytes(model, canvas_px: int) -> int:
+    """Parent-side reference construction + canonical/weighting peak.
+
+    The reference step is SEQUENTIAL with the pairs pool: the tiled reference
+    construction, the full-canvas canonical normalization and the reference
+    quality weighting all run in the PARENT before any pair worker exists.
+    This is the honest shared peak of that step, derived from the same frozen
+    coefficients. It is never added to a pairs reservation (different phases).
+    """
+    if not isinstance(model, dict):
+        return 0
+    area = max(0, int(canvas_px))
+    source_px = max(0, int(model.get("max_frame_px") or 0))
+    tile_px = max(1, int(model.get("tile_px") or _GAUGE_REF_TILE_PX))
+    tile_area = min(int(tile_px) * int(tile_px), area)
+    canon = _gauge_canonical_coeff(model.get("normalization"))
+    weight = _gauge_weight_coeff(model.get("weighting"))
+    construct = (
+        (_GAUGE_SOURCE_DECODE_BYTES_PER_PX
+         + _GAUGE_REPROJECT_SRC_F64_BYTES_PER_PX) * source_px
+        + _GAUGE_REFERENCE_TILE_WORK_BYTES_PER_PX * tile_area
+    )
+    decode = _GAUGE_SOURCE_DECODE_BYTES_PER_PX * source_px
+    parent = max(
+        decode + int(canon) * area,
+        decode + int(weight) * area,
+    )
+    return int(_gauge_model_baseline(model)) + int(max(construct, parent))
+
+
+def gauge_pairs_adaptive_plan(
+    model,
+    frames,
+    canvas,
+    *,
+    requested_workers: int,
+    decision_budget_bytes: int,
+    conservative_workers: int = 1,
+    bbox_by_frame: dict | None = None,
+) -> dict:
+    """PLAN-time reservation envelope for the gauge pairs pool.
+
+    The historical pool count is ``footprint_bytes * Np``: the SAME worst image
+    is charged Np times. This plan instead derives ONE reservation per frame
+    from its own source/bbox areas (plus the sequential reference peak), then
+    finds the LARGEST in-flight count ``k <= requested_workers`` whose ``k``
+    largest reservations fit ``decision_budget_bytes``. That ``k`` is a truthful
+    upper bound: the runtime dispatcher can never have more tasks in flight, and
+    every dispatch is additionally re-checked against the remaining budget.
+
+    The function is PURE and FAIL-CLOSED. Any unsupported model (strict/unknown,
+    zero-accounting, missing peaks) or unsuitable geometry returns
+    ``enabled=False`` with an explicit ``fallback_reason``; the caller then keeps
+    the historical conservative path. If the adaptive pool would not exceed
+    ``conservative_workers`` it is not worth a new execution path and is
+    reported as ``no_gain_vs_conservative``.
+
+    ``bbox_by_frame`` (optional) reuses the layout's ALREADY projected polygon
+    bboxes keyed by ``FrameId.logical_path``. When absent the function projects
+    the footprint once per frame; a caller that owns a ``ProjectedFootprints``
+    artifact must pass it so the bundle never re-projects (exactly-N contract).
+    """
+    requested = _gauge_plan_positive_int(requested_workers) or 1
+    conservative = _gauge_plan_positive_int(conservative_workers) or 1
+    budget = _gauge_plan_positive_int(decision_budget_bytes) or 0
+
+    def _fallback(reason: str, identity=None) -> dict:
+        return {
+            "schema": _GAUGE_PAIRS_PLAN_SCHEMA,
+            "enabled": False,
+            "fallback_reason": str(reason),
+            "workers": int(conservative),
+            "conservative_workers": int(conservative),
+            "requested_workers": int(requested),
+            "budget_bytes": int(budget),
+            "task_count": 0,
+            "reference_peak_bytes": 0,
+            "reservation_min_bytes": 0,
+            "reservation_max_bytes": 0,
+            "reservation_aggregate_bytes": 0,
+            "all_reservations_aggregate_bytes": 0,
+            "frame_ids": [],
+            "reservations": {},
+            "identity": identity,
+        }
+
+    if not isinstance(model, dict) or not model:
+        return _fallback("gauge_model_missing")
+    if bool(model.get("zero_accounting")):
+        return _fallback("gauge_model_zero_accounting")
+    if model.get("mode") != _GAUGE_MEMORY_MODE_R32C or model.get("strict_reason"):
+        return _fallback("gauge_model_not_bounded_tiled")
+    if not bool(model.get("bounded_pairs")) or not bool(model.get("tiled_reference")):
+        return _fallback("bounded_pairs_or_tiled_reference_disabled")
+    if budget <= 0:
+        return _fallback("invalid_budget")
+    if canvas is None or int(getattr(canvas, "width", 0)) * int(
+        getattr(canvas, "height", 0)
+    ) <= 0:
+        return _fallback("empty_canvas")
+    try:
+        ordered = sorted(frames, key=lambda f: f.frame_id)
+    except Exception:
+        return _fallback("frame_order_unknown")
+    if len(ordered) < 2:
+        return _fallback("no_pair_tasks")
+
+    bboxes: dict = {}
+    for frame in ordered:
+        key = str(frame.frame_id.logical_path)
+        try:
+            h, w = (int(v) for v in frame.shape_hw)
+            if bbox_by_frame is not None and key in bbox_by_frame:
+                bbox_px = _gauge_plan_positive_int(bbox_by_frame[key])
+                if bbox_px is None:
+                    return _fallback("frame_geometry_unknown")
+            else:
+                bbox_px = _bbox_area(_footprint_bbox(frame, canvas))
+        except Exception:
+            return _fallback("frame_geometry_unknown")
+        if h <= 0 or w <= 0 or bbox_px <= 0:
+            return _fallback("frame_geometry_unknown")
+        bboxes[key] = int(bbox_px)
+
+    identity = _gauge_plan_identity(model, ordered, canvas, bboxes)
+    reservations = {
+        str(frame.frame_id.logical_path): int(
+            gauge_pair_reservation_bytes(
+                model,
+                source_px=int(frame.shape_hw[0]) * int(frame.shape_hw[1]),
+                bbox_px=int(bboxes[str(frame.frame_id.logical_path)]),
+            )
+        )
+        for frame in ordered
+    }
+
+    area = int(canvas.width) * int(canvas.height)
+    reference_peak = int(gauge_reference_peak_bytes(model, area))
+    if reference_peak <= 0:
+        return _fallback("reference_peak_unknown", identity)
+    if reference_peak > budget:
+        return _fallback("reference_peak_exceeds_budget", identity)
+
+    costs = sorted((int(v) for v in reservations.values()), reverse=True)
+    max_k = min(int(requested), len(ordered) - 1)
+    running = 0
+    k = 0
+    for cost in costs[:max_k]:
+        if running + int(cost) > budget:
+            break
+        running += int(cost)
+        k += 1
+    if k < 1:
+        return _fallback("reservation_exceeds_budget", identity)
+    if k <= conservative:
+        return _fallback("no_gain_vs_conservative", identity)
+
+    peak = max(int(reference_peak), int(running))
+    return {
+        "schema": _GAUGE_PAIRS_PLAN_SCHEMA,
+        "enabled": True,
+        "fallback_reason": None,
+        "workers": int(k),
+        "conservative_workers": int(conservative),
+        "requested_workers": int(requested),
+        "budget_bytes": int(budget),
+        "task_count": int(len(reservations)),
+        "reference_peak_bytes": int(reference_peak),
+        "reservation_min_bytes": int(min(costs)),
+        "reservation_max_bytes": int(max(costs)),
+        "reservation_aggregate_bytes": int(running),
+        "all_reservations_aggregate_bytes": int(sum(costs)),
+        "peak_bytes": int(peak),
+        "frame_ids": [str(f.frame_id.logical_path) for f in ordered],
+        "reservations": {str(kk): int(vv) for kk, vv in reservations.items()},
+        "identity": identity,
+    }
 
 
 def gauge_memory_model(
@@ -1236,6 +1535,124 @@ def _pair_worker(task):
     }
 
 
+def _validate_runtime_pairs_plan(
+    plan,
+    *,
+    frame_ids,
+    runtime_identity,
+    expected_plan=None,
+    trusted_budget_bytes=None,
+):
+    """Validate a transported plan against THIS runtime workload.
+
+    Returns ``(reason, workers, reservations_by_id, top_sum)``. ``reason`` is
+    ``None`` only when EVERY structural/arithmetic/provenance proof holds. The
+    helper is deliberately small and total: no exception escapes, and anything
+    not proven is refused.
+
+    ``expected_plan`` is the plan RE-DERIVED at runtime from the CURRENT model,
+    ordered frames and current bboxes (plus the trusted admitted worker budget).
+    It proves the transported per-frame costs/reference were not understated.
+    ``trusted_budget_bytes`` is the admitted worker budget carried by the
+    selected bundle; the plan may never raise it.
+    """
+    if not isinstance(plan, dict):
+        return "invalid_plan", None, None, None
+    if not bool(plan.get("enabled")):
+        return "plan_disabled", None, None, None
+    if runtime_identity is None or plan.get("identity") is None:
+        return "plan_identity_unavailable", None, None, None
+    if plan.get("identity") != runtime_identity:
+        return "plan_identity_mismatch", None, None, None
+    if not isinstance(frame_ids, (list, tuple)) or not all(
+        isinstance(v, str) for v in frame_ids
+    ):
+        return "plan_frame_ids_invalid", None, None, None
+    plan_ids = plan.get("frame_ids")
+    if not isinstance(plan_ids, (list, tuple)) or not all(
+        isinstance(v, str) for v in plan_ids
+    ):
+        return "plan_frame_ids_invalid", None, None, None
+    expected_ids = [str(v) for v in frame_ids]
+    if [str(v) for v in plan_ids] != expected_ids:
+        return "plan_frame_mismatch", None, None, None
+    raw_reservations = plan.get("reservations")
+    if not isinstance(raw_reservations, dict):
+        return "plan_reservations_missing", None, None, None
+    if set(str(k) for k in raw_reservations) != set(expected_ids):
+        return "plan_reservations_incomplete", None, None, None
+    reservations = {}
+    for key in expected_ids:
+        value = _gauge_plan_positive_int(raw_reservations.get(key))
+        if value is None:
+            return "plan_reservation_invalid", None, None, None
+        reservations[key] = int(value)
+    workers = _gauge_plan_positive_int(plan.get("workers"))
+    if workers is None or workers > max(1, len(expected_ids) - 1):
+        return "plan_workers_invalid", None, None, None
+    budget = _gauge_plan_positive_int(plan.get("budget_bytes"))
+    trusted_budget = _gauge_plan_positive_int(trusted_budget_bytes)
+    reference = _gauge_plan_positive_int(plan.get("reference_peak_bytes"))
+    peak = _gauge_plan_positive_int(plan.get("peak_bytes"))
+    if budget is None or reference is None or peak is None:
+        return "plan_budget_invalid", None, None, None
+    if trusted_budget is None:
+        return "plan_budget_untrusted", None, None, None
+    if int(budget) != int(trusted_budget):
+        return "plan_budget_mismatch", None, None, None
+    if int(reference) > int(budget):
+        return "plan_reference_over_budget", None, None, None
+    costs = sorted(reservations.values(), reverse=True)
+    top_sum = int(sum(costs[:workers]))
+    if top_sum > budget:
+        return "plan_reservation_over_budget", None, None, None
+    if peak != max(int(reference), int(top_sum)):
+        return "plan_peak_inconsistent", None, None, None
+    if int(peak) > int(budget):
+        return "plan_peak_over_budget", None, None, None
+    declared = plan.get("reservation_aggregate_bytes")
+    if declared is not None:
+        declared_int = _gauge_plan_positive_int(declared)
+        if declared_int is None or declared_int != top_sum:
+            return "plan_aggregate_inconsistent", None, None, None
+
+    # GV-3: the transported costs MUST equal a pure re-derivation from the
+    # CURRENT model/frames/bboxes and the trusted budget. Identity proves the
+    # workload; this proves the numbers come from that workload.
+    if not isinstance(expected_plan, dict) or not expected_plan.get("enabled"):
+        return "plan_rederivation_disabled", None, None, None
+    expected_ref = _gauge_plan_positive_int(
+        expected_plan.get("reference_peak_bytes")
+    )
+    expected_budget = _gauge_plan_positive_int(expected_plan.get("budget_bytes"))
+    expected_workers = _gauge_plan_positive_int(expected_plan.get("workers"))
+    expected_peak = _gauge_plan_positive_int(expected_plan.get("peak_bytes"))
+    expected_reservations = expected_plan.get("reservations")
+    if (
+        expected_ref is None
+        or expected_budget is None
+        or expected_workers is None
+        or expected_peak is None
+        or not isinstance(expected_reservations, dict)
+    ):
+        return "plan_rederivation_invalid", None, None, None
+    if int(expected_budget) != int(trusted_budget):
+        return "plan_rederivation_budget_mismatch", None, None, None
+    if (
+        int(expected_workers) != int(workers)
+        or int(expected_ref) != int(reference)
+        or int(expected_peak) != int(peak)
+        or int(expected_budget) != int(budget)
+    ):
+        return "plan_rederivation_mismatch", None, None, None
+    if set(str(k) for k in expected_reservations) != set(expected_ids):
+        return "plan_rederivation_incomplete", None, None, None
+    for key in expected_ids:
+        if int(expected_reservations[key]) != int(reservations[key]):
+            return "plan_rederivation_mismatch", None, None, None
+    return None, int(workers), reservations, int(top_sum)
+
+
 def compute_global_gauge(
     frames: Sequence[zg.FrameDescriptor],
     canvas: zg.GlobalCanvas,
@@ -1246,6 +1663,8 @@ def compute_global_gauge(
     reuse_cache: bool = True,
     workers: int = 1,
     counts_workers: int | None = None,
+    pairs_plan: dict | None = None,
+    pairs_budget_bytes: int | None = None,
     progress_callback=None,
     emit=None,
     diagnostics=None,
@@ -1277,6 +1696,18 @@ def compute_global_gauge(
     ``workers``. Both pools remain fully sequential (counts is joined before
     the reference is built and before the pairs pool exists), so the science
     outputs are independent of the counts worker count.
+
+    ``pairs_plan`` is the FROZEN PLAN-time adaptive reservation envelope
+    (:func:`gauge_pairs_adaptive_plan`). When it is enabled the pairs pool is
+    dispatched by :func:`parallel.pmap_reserved` with one honest reservation per
+    frame, still capped by ``workers``. A disabled/invalid/stale plan falls back
+    to the historical :func:`parallel.pmap` at its conservative worker count:
+    the plan can never widen a pool the PLAN did not admit.
+
+    ``pairs_budget_bytes`` is the TRUSTED admitted worker budget carried by the
+    selected bundle. An enabled plan without it is refused (no unproven budget);
+    the transported costs are also re-derived from the CURRENT model/frames and
+    compared exactly.
     """
     ordered = sorted(frames, key=lambda f: f.frame_id)
     frame_ids = [f.frame_id.logical_path for f in ordered]
@@ -1513,21 +1944,243 @@ def compute_global_gauge(
 
             pair_progress = _pair_progress
 
+        # ZM-GAUGE-PAIRS-ADAPTIVE: resolve the FROZEN PLAN envelope against the
+        # tasks that will ACTUALLY be dispatched (reference and prefiltered
+        # pairs removed). Identity + arithmetic are re-proven here; anything
+        # unproven falls back to the historical path at a SAFE count.
+        _pairs_effective_workers = int(workers)
+        _pairs_adaptive = None
+        _pair_reservations = None
+        if pairs_plan is not None:
+            _pairs_adaptive = {
+                "schema": _GAUGE_PAIRS_PLAN_SCHEMA,
+                "enabled": False,
+                "fallback_reason": None,
+                "configured_cap": int(workers),
+                "planned_workers": None,
+                "effective_cap": int(workers),
+                "identity_bound": False,
+                "budget_bound": False,
+            }
+            _runtime_bbox_map = {
+                str(ordered[i].frame_id.logical_path): _bbox_area(bboxes[i])
+                for i in range(n)
+            }
+            _runtime_identity = None
+            try:
+                _runtime_identity = _gauge_plan_identity(
+                    _gauge_memory_model,
+                    ordered,
+                    canvas,
+                    _runtime_bbox_map,
+                )
+            except Exception:
+                _runtime_identity = None
+            _identity_match = bool(
+                _runtime_identity is not None
+                and isinstance(pairs_plan, dict)
+                and pairs_plan.get("identity") == _runtime_identity
+            )
+            _trusted_budget = _gauge_plan_positive_int(pairs_budget_bytes)
+            _pairs_adaptive["identity_bound"] = bool(_identity_match)
+            _pairs_adaptive["budget_bound"] = bool(_trusted_budget is not None)
+            _plan_reason = None
+            _expected_plan = None
+            if not isinstance(pairs_plan, dict):
+                _plan_reason = "invalid_plan"
+            elif not bool(pairs_plan.get("enabled")):
+                _plan_reason = str(
+                    pairs_plan.get("fallback_reason") or "plan_disabled"
+                )
+            elif (
+                _identity_match
+                and _trusted_budget is not None
+                and isinstance(pairs_plan.get("reservations"), dict)
+            ):
+                # GV-3: pure re-derivation from the CURRENT model/frames/bboxes
+                # and the TRUSTED admitted budget. No WCS/I/O/layout pass.
+                try:
+                    _expected_plan = gauge_pairs_adaptive_plan(
+                        _gauge_memory_model,
+                        ordered,
+                        canvas,
+                        requested_workers=pairs_plan.get("requested_workers"),
+                        decision_budget_bytes=int(_trusted_budget),
+                        conservative_workers=pairs_plan.get(
+                            "conservative_workers"
+                        ),
+                        bbox_by_frame=_runtime_bbox_map,
+                    )
+                except Exception:
+                    _expected_plan = None
+            if _plan_reason is None:
+                (
+                    _plan_reason,
+                    _planned,
+                    _reservations_by_id,
+                    _top_sum,
+                ) = _validate_runtime_pairs_plan(
+                    pairs_plan,
+                    frame_ids=frame_ids,
+                    runtime_identity=_runtime_identity,
+                    expected_plan=_expected_plan,
+                    trusted_budget_bytes=_trusted_budget,
+                )
+                if _plan_reason is None:
+                    _cap = max(1, min(int(workers), int(_planned)))
+                    if _cap <= 1:
+                        # Credit / explicit pin / shrink-to-one: the adaptive
+                        # dispatcher is DISABLED and the historical singleton
+                        # path (priced with the reference peak) runs instead.
+                        _plan_reason = "runtime_cap_one_conservative"
+                    else:
+                        _pair_reservations = [
+                            int(_reservations_by_id[str(pid)])
+                            for pid in pair_ids
+                        ]
+                        _pairs_effective_workers = int(_cap)
+                        _pairs_adaptive.update(
+                            {
+                                "enabled": True,
+                                "planned_workers": int(_planned),
+                                "effective_cap": int(_cap),
+                                "budget_bytes": int(
+                                    pairs_plan.get("budget_bytes") or 0
+                                ),
+                                "reference_peak_bytes": int(
+                                    pairs_plan.get("reference_peak_bytes") or 0
+                                ),
+                                "reservation_aggregate_bytes": int(
+                                    sum(_pair_reservations)
+                                ),
+                                "reservation_min_bytes": int(
+                                    min(_pair_reservations)
+                                ) if _pair_reservations else 0,
+                                "reservation_max_bytes": int(
+                                    max(_pair_reservations)
+                                ) if _pair_reservations else 0,
+                                "max_concurrent": 0,
+                                "planned_peak_bytes": int(
+                                    pairs_plan.get("peak_bytes") or 0
+                                ),
+                            }
+                        )
+            if not bool(_pairs_adaptive.get("enabled")):
+                _fallback_reason = str(_plan_reason or "unknown")
+                _safe_conservative = bool(
+                    _identity_match
+                    and isinstance(pairs_plan, dict)
+                    and not bool(pairs_plan.get("enabled"))
+                )
+                if _safe_conservative:
+                    # A DISABLED plan is the historical path itself: its
+                    # conservative count cannot exceed the selected bundle's
+                    # admitted gauge pool. No stale cap from an enabled plan.
+                    _cons = _gauge_plan_positive_int(
+                        pairs_plan.get("conservative_workers")
+                    ) or 1
+                    _pairs_effective_workers = max(
+                        1, min(int(workers), int(_cons))
+                    )
+                else:
+                    # Any ENABLED plan that failed identity/arithmetic/
+                    # provenance is not trusted for a conservative count
+                    # either. Serial one worker stays inside the admitted
+                    # single-worker envelope.
+                    _fallback_reason = _fallback_reason + "_serial_safe"
+                    _pairs_effective_workers = 1
+                    if emit is not None:
+                        try:
+                            emit(
+                                "[ZEGRID] gauge pairs adaptive plan REFUSED "
+                                f"({_plan_reason}); running the historical "
+                                "pairs path SERIALLY (no unproven reservation)",
+                                "WARN",
+                            )
+                        except Exception:
+                            pass
+                _pairs_adaptive["fallback_reason"] = str(_fallback_reason)
+                _pairs_adaptive["effective_cap"] = int(_pairs_effective_workers)
+
         if emit is not None:
             try:
+                _adaptive_txt = ""
+                if _pairs_adaptive is not None:
+                    _adaptive_txt = (
+                        f" cap={int(_pairs_adaptive['effective_cap'])}"
+                        " adaptive="
+                        + ("true" if _pairs_adaptive["enabled"] else "false")
+                    )
                 emit(
-                    f"[ZEGRID] gauge phase=pairs units={len(pair_tasks)} workers={workers}"
+                    f"[ZEGRID] gauge phase=pairs units={len(pair_tasks)} "
+                    f"workers={workers}{_adaptive_txt}"
                     + (f" prefiltered={len(prefiltered_pairs)}" if prefiltered_pairs else "")
                     + (" bounded=true" if _bounded else ""),
                     "INFO",
                 )
             except Exception:
                 pass
-        pair_results = zpar.pmap(
-            _pair_worker, pair_tasks, workers, progress_callback=pair_progress,
-            initializer=_init_gauge_reference, initargs=(ref_dir,),
-            emit=emit, meta=pairs_meta,
-        )
+        if (
+            _pairs_adaptive is not None
+            and bool(_pairs_adaptive.get("enabled"))
+            and pair_tasks
+        ):
+            pair_results = zpar.pmap_reserved(
+                _pair_worker,
+                pair_tasks,
+                _pair_reservations,
+                shared_bytes=0,
+                decision_budget_bytes=int(
+                    _pairs_adaptive.get("budget_bytes") or 0
+                ),
+                workers=int(_pairs_adaptive["effective_cap"]),
+                cell_ids=[str(v) for v in pair_ids],
+                progress_callback=pair_progress,
+                initializer=_init_gauge_reference,
+                initargs=(ref_dir,),
+                emit=emit,
+                meta=pairs_meta,
+            )
+            _dispatch_peaks = [
+                int(e.get("running_bytes") or 0)
+                for e in (pairs_meta.get("events") or ())
+                if e.get("event") == "dispatch"
+            ]
+            _pairs_adaptive.update(
+                {
+                    "max_concurrent": int(pairs_meta.get("max_concurrent") or 0),
+                    "dispatches": int(pairs_meta.get("dispatches") or 0),
+                    "observed_peak_reserved_bytes": int(
+                        max(_dispatch_peaks, default=0)
+                    ),
+                    "executor": pairs_meta.get("executor"),
+                }
+            )
+            if emit is not None:
+                try:
+                    emit(
+                        "[ZEGRID] gauge pairs adaptive — "
+                        f"cap={int(_pairs_adaptive['effective_cap'])} "
+                        f"max_in_flight={int(_pairs_adaptive['max_concurrent'])} "
+                        f"reservation={int(_pairs_adaptive['reservation_min_bytes'])}"
+                        f"..{int(_pairs_adaptive['reservation_max_bytes'])} B "
+                        f"aggregate={int(_pairs_adaptive['observed_peak_reserved_bytes'])} B "
+                        f"budget={int(_pairs_adaptive['budget_bytes'])} B "
+                        f"reference_peak={int(_pairs_adaptive['reference_peak_bytes'])} B "
+                        f"fallback={_pairs_adaptive['fallback_reason']}",
+                        "INFO",
+                    )
+                except Exception:
+                    pass
+        elif pair_tasks:
+            pair_results = zpar.pmap(
+                _pair_worker, pair_tasks, int(_pairs_effective_workers),
+                progress_callback=pair_progress,
+                initializer=_init_gauge_reference, initargs=(ref_dir,),
+                emit=emit, meta=pairs_meta,
+            )
+        else:
+            pair_results = []
     finally:
         _clear_gauge_reference()
         _cleanup_gauge_reference(ref_dir)
@@ -1606,6 +2259,12 @@ def compute_global_gauge(
         # so a default OFF run keeps its historical diagnostics byte-identical.
         if counts_workers is not None:
             diagnostics["counts_workers"] = int(_counts_workers)
+        if _pairs_adaptive is not None:
+            # BOUNDED block: aggregates/limits only (no per-task event list).
+            diagnostics["pairs_adaptive"] = dict(_pairs_adaptive)
+            diagnostics["pairs_effective_workers"] = int(
+                _pairs_effective_workers
+            )
         diagnostics["parent_daemon"] = bool(zpar._parent_is_daemonic())
         diagnostics["executor"] = pairs_meta.get("executor")
         diagnostics["fallback"] = bool(
@@ -1630,6 +2289,16 @@ def compute_global_gauge(
                 "seconds_per_unit": pairs_meta.get("seconds_per_unit"),
                 "fallback": bool(pairs_meta.get("fallback")),
                 "fallback_reason": pairs_meta.get("fallback_reason"),
+                **(
+                    {
+                        "workers": int(_pairs_adaptive["effective_cap"]),
+                        "max_concurrent": int(
+                            _pairs_adaptive.get("max_concurrent") or 0
+                        ),
+                    }
+                    if _pairs_adaptive is not None
+                    else {}
+                ),
             },
         }
         # ZM-ZEGRID-R21: which reprojection path (fast vs fallback) the gauge

@@ -2033,6 +2033,78 @@ def _r55_prefetch_resident_bytes(
                       + _R55_CACHE_SUPPORT_DTYPE_BYTES)
 
 
+#: ZM-IC63-RESUME-CPU-GPU-OVERLAP — explicit identity of the TWO-OWNER dense
+#: prefetch credit used by a verified RESTORED-gauge resume. Versioned because
+#: the meaning of one DENSE queued slot CHANGES from "the whole aligned cache is
+#: resident host RAM" to "the producer's transient build buffers plus a small
+#: metadata credit", with the consumer's own dense workspace charged (once)
+#: for exactly the interval it computes.
+_R55_DENSE_STAGED_CREDIT_SCHEMA = "r57-dense-staged-consumer-credit-v1"
+
+#: Conservative, DERIVED metadata bound of ONE queued DENSE cell. The producer
+#: returns a dict of scalars/records plus REFERENCES to the already-resident
+#: layout objects (no copy), every provider mapping is CLOSED before
+#: ``_prepare_stack_cell`` returns, and the aligned cache itself is FILE-BACKED
+#: on disk (its own exact ledger dimension). The bound is deliberately an upper
+#: CREDIT, never a measured-size claim.
+_R55_STAGED_METADATA_BASE_BYTES = 256 * 1024
+_R55_STAGED_METADATA_PER_FRAME_BYTES = 1024
+_R55_STAGED_WCS_HEADER_BOUND_BYTES = 64 * 1024
+
+#: Facts value naming the staged/consumer dense credit (resume only).
+_R55_STAGED_CLASS = "dense_staged_metadata_resume"
+
+
+def _r55_dense_staged_resident_bytes(*, max_n_frames: int) -> int:
+    """RESIDENT host bytes of ONE *queued* DENSE prefetch slot (staged model).
+
+    The dense provider keeps its mappings (bounded to
+    ``DEFAULT_MAX_OPEN_MAPPINGS``) alive only while a consumer PROVIDER object
+    exists: :func:`_prepare_stack_cell` closes it before returning, and the
+    consuming side re-opens it inside ``_consume_stack_cell``. A queued payload
+    therefore retains metadata only -- a fixed dict/record envelope, the patch
+    WCS header string and one record per contributor frame. The cache bytes stay
+    on disk in the SEPARATE exact disk ledger, and the consumer's dense
+    workspace is charged separately (:func:`_r55_dense_consumer_bytes`).
+    """
+    frames = max(0, int(max_n_frames))
+    return int(
+        int(_R55_STAGED_METADATA_BASE_BYTES)
+        + int(_R55_STAGED_WCS_HEADER_BOUND_BYTES)
+        + frames * int(_R55_STAGED_METADATA_PER_FRAME_BYTES)
+    )
+
+
+def _r55_staged_consumer_credit_applies(*, gauge_restored: bool, storage_profile) -> bool:
+    """EXPLICIT predicate: the staged/consumer dense credit is in effect.
+
+    Only a verified RESTORED gauge (an actual resume reusing the frozen gauge
+    artifact) opts in, and never for the bounded profile (whose one-access
+    credit already separates disk from host). Every fresh run and every bounded
+    run keeps its historical credit byte for byte.
+    """
+    profile = zsp.normalize_storage_profile(storage_profile)
+    return bool(gauge_restored) and not zsp.is_bounded(profile)
+
+
+def _r55_dense_consumer_bytes(*, n_contributors, patch_hw, tile_px) -> int:
+    """The CONSUMING dense unit's own ADDED host workspace (above baseline).
+
+    It is the SAME source-derived streaming bound PLAN prices per tile
+    (``stream_added_by_tile``), evaluated for THIS Cell's contributor count,
+    patch geometry and EXECUTION tile -- never a cross-Cell maximum.
+    """
+    total = int(
+        _profile_stream_bytes(
+            int(n_contributors),
+            (int(patch_hw[0]), int(patch_hw[1])),
+            int(tile_px),
+            _STACK_STORAGE_PROFILE,
+        )
+    )
+    return int(max(1, total - int(rcontract.PROCESS_BASELINE_BYTES)))
+
+
 #: ZM-LAYOUT-PRODUCT-20261115 — below this many projected footprints the bbox
 #: index is NOT built: a per-Cell query has a fixed overhead that a very short
 #: brute-force scan does not pay. The crossover was measured locally (see
@@ -8523,6 +8595,12 @@ class ExecutionBundle:
     # run time. Additive fields: OFF bundles keep the exact old payload.
     gauge_counts_workers: int | None = None
     gauge_counts_footprint_bytes: int | None = None
+    # ZM-GAUGE-PAIRS-ADAPTIVE: the PLAN-time per-frame pairs reservation
+    # envelope. ``None`` on legacy/observe bundles (byte-identical payload);
+    # an ACTIVE bundle carries either an enabled plan or a compact fallback
+    # record with its explicit reason. The runtime dispatcher consumes it
+    # verbatim and can never widen the admitted pool.
+    gauge_pairs_plan: dict | None = None
     # ZM-ZEGRID-PER-CELL-SCHEDULER: ONE reservation per ACTIVE cell (from the
     # SAME ``auto_layout.reservation_bytes`` path the planner used) and the
     # plan-time dispatch cap. Both are consumed verbatim by the per-cell
@@ -9954,6 +10032,48 @@ def _build_execution_bundle(
                 )
             )
 
+        # ZM-GAUGE-PAIRS-ADAPTIVE: ACTIVE-only, PLAN-time per-frame reservation
+        # envelope. The CPU cap is the EXISTING R16 choice (never raised); the
+        # RAM ceiling is the SAME margin-aware worker budget. The plan only
+        # takes over when it genuinely admits MORE in-flight pairs than the
+        # conservative worst-image count; otherwise the historical path stays
+        # byte-identical.
+        _gauge_pairs_plan = None
+        if bool(active_scheduler):
+            _gauge_cpu_cap = int(
+                zpar.choose_workers(gauge_workers, None, None)
+            )
+            # Reuse the layout's ALREADY projected footprint bboxes: the plan
+            # must never add a second WCS projection pass per frame.
+            _gauge_pair_bboxes = None
+            _fp_frames = getattr(footprints, "frames", None)
+            _fp_polys = getattr(footprints, "polygons", None)
+            if _fp_frames is not None and _fp_polys is not None:
+                try:
+                    _gauge_pair_bboxes = {
+                        str(f.frame_id.logical_path): int(
+                            zphot._bbox_area(
+                                zphot._footprint_bbox_from_polygon(poly, canvas)
+                            )
+                        )
+                        for f, poly in zip(_fp_frames, _fp_polys)
+                    }
+                except Exception:
+                    _gauge_pair_bboxes = None
+            _gauge_pairs_plan = zphot.gauge_pairs_adaptive_plan(
+                _gauge_memory_model,
+                descs,
+                canvas,
+                requested_workers=int(_gauge_cpu_cap),
+                decision_budget_bytes=int(worker_budget),
+                conservative_workers=int(_gauge_workers),
+                bbox_by_frame=_gauge_pair_bboxes,
+            )
+            if bool(_gauge_pairs_plan.get("enabled")):
+                _gauge_workers = max(
+                    int(_gauge_workers), int(_gauge_pairs_plan["workers"])
+                )
+
         # ZM-ZEGRID-R22/R36: VRAM-bounded GPU tile, determined BEFORE the joint
         # plan so the GPU RAM gate is evaluated at the GPU's OWN execution tile.
         effective_gpu = bool(gpu_used)
@@ -11098,6 +11218,9 @@ def _build_execution_bundle(
             gauge_counts_footprint_bytes=(
                 None if _gauge_counts_fp is None else int(_gauge_counts_fp)
             ),
+            gauge_pairs_plan=(
+                None if _gauge_pairs_plan is None else dict(_gauge_pairs_plan)
+            ),
             worker_budget_bytes=int(worker_budget),
             attempts=attempts,
             cell_reservations=dict(_cell_reservations),
@@ -12003,6 +12126,11 @@ def _r55_active_facts(
     artifact, failed restore, identity mismatch) the historical compute
     footprint is priced exactly as before.
     """
+    # ZM-GAUGE-PAIRS-ADAPTIVE (rework-1): the caller's explicit cap is an
+    # UPPER BOUND, never replaced by the plan's k.
+    _explicit_gauge_workers = (
+        None if gauge_workers is None else max(1, int(gauge_workers))
+    )
     active = [
         (cell, patch, mem)
         for (_row, _col, cell, patch, mem) in cell_ctxs
@@ -12101,6 +12229,13 @@ def _r55_active_facts(
         _restored_resident is None or int(_restored_resident) <= 0
     ):
         _gauge_restored = False
+    # ZM-IC63-RESUME-CPU-GPU-OVERLAP: the STAGED/CONSUMER dense credit is opted
+    # in ONLY by a verified restored gauge (an actual resume) and never by the
+    # bounded profile. Fresh runs keep the historical dense credit byte for byte.
+    _staged_credit = _r55_staged_consumer_credit_applies(
+        gauge_restored=bool(_gauge_restored),
+        storage_profile=_STACK_STORAGE_PROFILE,
+    )
     # ZM-GAUGE-COUNTS-DECOUPLING: the counts pool is priced ONLY on a fresh
     # compute gauge, and only when the bundle carries the PLAN-time decision.
     # A restored gauge charges its measured residency and never a compute
@@ -12117,20 +12252,59 @@ def _r55_active_facts(
     if _counts_priced:
         _counts_workers_fact = max(1, int(_counts_workers_fact))
         _counts_footprint_fact = max(0, int(_counts_footprint_fact))
+    # ZM-GAUGE-PAIRS-ADAPTIVE: an enabled PLAN envelope replaces the worst-image
+    # ``footprint x Np`` charge by ``max(reference_peak, sum of Np largest
+    # reservations)``. The worker count comes from the PLAN (already inside the
+    # unchanged CPU cap and margin-aware RAM ceiling); every later trial only
+    # SHRINKS it. A restored gauge never prices this compute envelope.
+    _pairs_plan_fact = getattr(bundle, "gauge_pairs_plan", None)
+    _pairs_adaptive_enabled = bool(
+        not _gauge_restored
+        and isinstance(_pairs_plan_fact, dict)
+        and _pairs_plan_fact.get("enabled")
+        and isinstance(_pairs_plan_fact.get("reservations"), dict)
+        and _pairs_plan_fact.get("reservations")
+    )
+    if _pairs_adaptive_enabled:
+        _pairs_cap = min(
+            int(_pairs_plan_fact["workers"]),
+            max(1, int(bundle.gauge_workers)),
+        )
+        if _explicit_gauge_workers is not None:
+            _pairs_cap = min(_pairs_cap, int(_explicit_gauge_workers))
+        gauge_workers = max(1, int(_pairs_cap))
+        _pairs_costs = sorted(
+            (
+                max(0, int(v))
+                for v in _pairs_plan_fact["reservations"].values()
+            ),
+            reverse=True,
+        )
+    else:
+        _pairs_costs = ()
     if _gauge_restored:
         gauge_workers = 1
         _gauge_phase_basis = "restored"
         _gauge_phase_bytes = int(_restored_resident)
-    elif _counts_priced:
+    elif _pairs_adaptive_enabled or _counts_priced:
         _gauge_phase_basis = "compute"
         # Sequential gauge envelope: max(counts pool, pairs pool). The two
         # pools NEVER overlap (counts is joined before the reference is built
         # and before pairs exists), so their non-overlapping peaks are not
-        # summed. The pairs leg keeps the full historical bound, including the
-        # separate parent reference step priced by the frozen model.
+        # summed. The pairs leg is either the per-frame reservation envelope
+        # (adaptive, ALREADY including the sequential reference peak) or the
+        # historical worst-image bound including that reference step.
+        _pairs_peak = (
+            int(_r55_gauge_pairs_peak(gauge_workers, _pairs_costs,
+                                      _pairs_plan_fact))
+            if _pairs_adaptive_enabled
+            else int(gauge_footprint) * int(gauge_workers)
+        )
         _gauge_phase_bytes = max(
-            int(_counts_workers_fact) * int(_counts_footprint_fact),
-            int(gauge_footprint) * int(gauge_workers),
+            int(_counts_workers_fact) * int(_counts_footprint_fact)
+            if _counts_priced
+            else 0,
+            int(_pairs_peak),
         )
     else:
         _gauge_phase_basis = "compute"
@@ -12141,6 +12315,16 @@ def _r55_active_facts(
     ) * bytes_per_px
     retained_core_bytes = int(canvas_px) * bytes_per_px
 
+    # ZM-GAUGE-PAIRS-ADAPTIVE: compact, bounded facts. The per-frame reservation
+    # list stays available to the selection/trial ladder but the published dict
+    # never carries the frame map (no per-task manifest growth).
+    _pairs_public = None
+    if isinstance(_pairs_plan_fact, dict):
+        _pairs_public = {
+            k: v
+            for k, v in _pairs_plan_fact.items()
+            if k not in ("reservations", "frame_ids")
+        }
     facts = {
         "active": active,
         "units_total": int(units_total),
@@ -12150,7 +12334,11 @@ def _r55_active_facts(
         # ZM-ZEGRID-R56: the SEPARATED per-prefetch-slot model. ``per_unit_cache``
         # stays the EXACT on-disk cache bound; these two are the RUN/PLAN credit.
         "per_unit_prefetch_host": int(
-            _r55_prefetch_resident_bytes(
+            _r55_dense_staged_resident_bytes(
+                max_n_frames=int(max_n_frames)
+            )
+            if _staged_credit
+            else _r55_prefetch_resident_bytes(
                 storage_profile=_STACK_STORAGE_PROFILE,
                 per_unit_cache_bytes=int(per_unit_cache),
                 worst_patch_px=int(worst_patch_px),
@@ -12158,7 +12346,39 @@ def _r55_active_facts(
             )
         ),
         "per_unit_prefetch_disk": int(per_unit_cache),
-        "prefetch_credit_schema": _R55_PREFETCH_CREDIT_SCHEMA,
+        "prefetch_credit_schema": (
+            _R55_DENSE_STAGED_CREDIT_SCHEMA
+            if _staged_credit
+            else _R55_PREFETCH_CREDIT_SCHEMA
+        ),
+        # ZM-IC63-RESUME-CPU-GPU-OVERLAP: the EXPLICIT staging class of a queued
+        # slot and the consumer's own workspace. Additive: a fresh/bounded run
+        # publishes its historical class and no consumer map.
+        "prefetch_staging_class": (
+            _R55_STAGED_CLASS
+            if _staged_credit
+            else (
+                "bounded_one_access"
+                if zsp.is_bounded(_profile)
+                else "dense_resident_cache"
+            )
+        ),
+        "prefetch_staged_slot_cap": (
+            1 if _staged_credit else None
+        ),
+        **(
+            {
+                "prefetch_consumer_added_by_tile": {
+                    int(t): max(
+                        1,
+                        int(v) - int(rcontract.PROCESS_BASELINE_BYTES),
+                    )
+                    for t, v in stream_worst_by_tile.items()
+                }
+            }
+            if _staged_credit
+            else {}
+        ),
         "inmem_worst": int(max(1, inmem_worst)),
         "inmem_worst_actual": int(inmem_worst_actual),
         "stream_worst_by_tile": dict(stream_worst_by_tile),
@@ -12211,6 +12431,21 @@ def _r55_active_facts(
             if _counts_priced
             else {}
         ),
+        **(
+            {"gauge_pairs_adaptive": dict(_pairs_public)}
+            if _pairs_public is not None
+            else {}
+        ),
+        **(
+            {
+                "gauge_pairs_reservations_bytes": tuple(int(c) for c in _pairs_costs),
+                "gauge_pairs_reference_peak_bytes": int(
+                    _pairs_plan_fact.get("reference_peak_bytes") or 0
+                ),
+            }
+            if _pairs_adaptive_enabled
+            else {}
+        ),
         "cache_workers": int(cache_workers),
         # ZM-ZEGRID-R56 REWORK-1 (F2): the ONE producer phase that genuinely
         # coexists with the GPU consumer in the bounded pipeline. Cache-build
@@ -12255,6 +12490,52 @@ def _r55_active_facts(
     return facts
 
 
+def _r55_gauge_pairs_peak(workers, costs, plan) -> int:
+    """Adaptive pairs peak for a (possibly shrunk) worker count.
+
+    ``max(sequential reference peak, sum of the ``workers`` largest per-frame
+    reservations)``. Costs are sorted descending by construction; a trial can
+    only lower the count, so no re-sort is required for correctness.
+    """
+    cap = max(1, min(int(workers), int((plan or {}).get("workers") or 1)))
+    in_flight = sum(int(c) for c in tuple(costs)[:cap])
+    return int(max(int((plan or {}).get("reference_peak_bytes") or 0), in_flight))
+
+
+def _r55_gauge_pairs_singleton_raw(facts) -> int:
+    """Raw peak of a creditor ONE-worker gauge under an adaptive plan.
+
+    The credit policy reasons on the gauge raw peak. The historical value is
+    ``footprint_bytes`` (worst image). An adaptive plan's singleton is
+    ``max(historical Fp, reference peak, largest per-frame reservation)``; using
+    the larger value keeps the credit conservative and makes the G1b
+    ``p_gauge_raw`` equality check truthful.
+    """
+    raw = int(facts.get("gauge_footprint_bytes") or 0)
+    adaptive = facts.get("gauge_pairs_adaptive")
+    if isinstance(adaptive, dict) and bool(adaptive.get("enabled")):
+        costs = tuple(facts.get("gauge_pairs_reservations_bytes") or ())
+        raw = max(
+            raw,
+            int(adaptive.get("reference_peak_bytes") or 0),
+            max((int(c) for c in costs), default=0),
+        )
+    return int(raw)
+
+
+def _bundle_gauge_pairs_singleton_raw(bundle, canvas_px: int) -> int:
+    """Bundle-level variant of :func:`_r55_gauge_pairs_singleton_raw`."""
+    raw = int(_bundle_gauge_footprint_bytes(bundle, canvas_px))
+    plan = getattr(bundle, "gauge_pairs_plan", None)
+    if isinstance(plan, dict) and bool(plan.get("enabled")):
+        raw = max(
+            raw,
+            int(plan.get("reference_peak_bytes") or 0),
+            int(plan.get("reservation_max_bytes") or 0),
+        )
+    return int(raw)
+
+
 def _r55_gauge_phase_peak_bytes(facts) -> int:
     """The EFFECTIVE priced gauge-phase peak for the CURRENT trial facts.
 
@@ -12268,7 +12549,16 @@ def _r55_gauge_phase_peak_bytes(facts) -> int:
     if bool(facts.get("gauge_restored")):
         return int(facts.get("gauge_phase_bytes") or 0)
     gauge_workers = max(1, int(facts.get("gauge_workers") or 1))
-    pairs = int(facts.get("gauge_footprint_bytes") or 0) * gauge_workers
+    _adaptive = facts.get("gauge_pairs_adaptive")
+    _costs = facts.get("gauge_pairs_reservations_bytes")
+    if (
+        isinstance(_adaptive, dict)
+        and bool(_adaptive.get("enabled"))
+        and _costs
+    ):
+        pairs = _r55_gauge_pairs_peak(gauge_workers, _costs, _adaptive)
+    else:
+        pairs = int(facts.get("gauge_footprint_bytes") or 0) * gauge_workers
     counts_workers = facts.get("gauge_counts_workers")
     counts_footprint = facts.get("gauge_counts_footprint_bytes")
     if counts_workers is not None and counts_footprint is not None:
@@ -12289,7 +12579,10 @@ def _r55_trial_with_workers(facts, gauge_workers, cache_workers):
     trial["cache_workers"] = int(cache_workers)
     # OFF (no counts facts) keeps the historical trial payload byte for byte:
     # the historical diagnostics/trails are not re-derived on a shrink.
-    if "gauge_counts_workers" in facts:
+    if (
+        "gauge_counts_workers" in facts
+        or bool((facts.get("gauge_pairs_adaptive") or {}).get("enabled"))
+    ):
         trial["gauge_phase_bytes"] = _r55_gauge_phase_peak_bytes(trial)
         trial["gauge_sequential_peak_bytes"] = int(trial["gauge_phase_bytes"])
     return trial
@@ -12309,11 +12602,19 @@ def _r55_active_phase_requests(facts) -> tuple:
     # keeps the historical footprint x workers component verbatim.
     _counts_workers = facts.get("gauge_counts_workers")
     _counts_footprint = facts.get("gauge_counts_footprint_bytes")
+    _adaptive = facts.get("gauge_pairs_adaptive")
     if bool(facts.get("gauge_restored")):
         gauge_components = {
             "restored_gauge_resident_bytes": int(facts["gauge_phase_bytes"])
         }
         gauge_units = 1
+    elif isinstance(_adaptive, dict) and bool(_adaptive.get("enabled")):
+        # ZM-GAUGE-PAIRS-ADAPTIVE: ONE pre-aggregated sequential component
+        # already containing the reference peak and the reserved in-flight sum.
+        gauge_components = {
+            "gauge_sequential_peak_bytes": _r55_gauge_phase_peak_bytes(facts)
+        }
+        gauge_units = int(gauge_workers)
     elif _counts_workers is not None and _counts_footprint is not None:
         # ZM-GAUGE-COUNTS-DECOUPLING: ONE pre-aggregated sequential component.
         # ``max`` (not a sum) because the two pools never overlap, and the
@@ -12516,6 +12817,13 @@ def _r55_worker_adaptation_detail(facts, trail):
                 ),
             }
             if "gauge_counts_workers" in facts
+            else {}
+        ),
+        # ZM-GAUGE-PAIRS-ADAPTIVE: configured cap / per-frame reservations /
+        # fallback reason, additive only when the PLAN carried the envelope.
+        **(
+            {"gauge_pairs_adaptive": dict(facts["gauge_pairs_adaptive"])}
+            if isinstance(facts.get("gauge_pairs_adaptive"), dict)
             else {}
         ),
         "selected_cache_workers": int(facts["cache_workers"]),
@@ -12806,7 +13114,7 @@ def _r55_active_external_decide(
     _credit_decision = None
     if _credit_session is not None and not bool(facts.get("gauge_restored")):
         _credit_decision, _ignored_credit = _credit_session.decision_for_bundle(
-            bundle, p_gauge_raw=int(facts["gauge_footprint_bytes"])
+            bundle, p_gauge_raw=_r55_gauge_pairs_singleton_raw(facts)
         )
         if _credit_session.grants_credit(_credit_decision):
             facts["gauge_workers"] = 1
@@ -12815,11 +13123,18 @@ def _r55_active_external_decide(
             # plan (no swap-financed concurrency), so Nc = Np = 1 strictly.
             if "gauge_counts_workers" in facts:
                 facts["gauge_counts_workers"] = 1
-                facts["gauge_phase_bytes"] = int(
-                    facts["gauge_footprint_bytes"]
+            # ZM-GAUGE-PAIRS-ADAPTIVE (rework-1): republish the price for the
+            # ACTUAL singleton, including the sequential reference peak. The
+            # historical counts-only result is unchanged (max(Fc, Fp) = Fp).
+            if (
+                "gauge_counts_workers" in facts
+                or bool(
+                    (facts.get("gauge_pairs_adaptive") or {}).get("enabled")
                 )
+            ):
+                facts["gauge_phase_bytes"] = _r55_gauge_phase_peak_bytes(facts)
                 facts["gauge_sequential_peak_bytes"] = int(
-                    facts["gauge_footprint_bytes"]
+                    facts["gauge_phase_bytes"]
                 )
             facts["gauge_credit_applied"] = True
     trail: list[dict] = []
@@ -13273,7 +13588,7 @@ def _r55_active_decide(
     _credit_decision = None
     if _credit_session is not None and not bool(facts.get("gauge_restored")):
         _credit_decision, _ignored_credit = _credit_session.decision_for_bundle(
-            bundle, p_gauge_raw=int(facts["gauge_footprint_bytes"])
+            bundle, p_gauge_raw=_r55_gauge_pairs_singleton_raw(facts)
         )
         if _credit_session.grants_credit(_credit_decision):
             # §4.7 eligibility requires exactly one gauge worker. This is a
@@ -13285,11 +13600,18 @@ def _r55_active_decide(
             # plan (no swap-financed concurrency), so Nc = Np = 1 strictly.
             if "gauge_counts_workers" in facts:
                 facts["gauge_counts_workers"] = 1
-                facts["gauge_phase_bytes"] = int(
-                    facts["gauge_footprint_bytes"]
+            # ZM-GAUGE-PAIRS-ADAPTIVE (rework-1): republish the price for the
+            # ACTUAL singleton, including the sequential reference peak. The
+            # historical counts-only result is unchanged (max(Fc, Fp) = Fp).
+            if (
+                "gauge_counts_workers" in facts
+                or bool(
+                    (facts.get("gauge_pairs_adaptive") or {}).get("enabled")
                 )
+            ):
+                facts["gauge_phase_bytes"] = _r55_gauge_phase_peak_bytes(facts)
                 facts["gauge_sequential_peak_bytes"] = int(
-                    facts["gauge_footprint_bytes"]
+                    facts["gauge_phase_bytes"]
                 )
             facts["gauge_credit_applied"] = True
     trail: list[dict] = []
@@ -13851,7 +14173,15 @@ def _r55_active_gpu_decide_single(
             st_c,
             backend=zsched.BACKEND_GPU,
             tile_ladder=tuple(int(t) for t in gpu_tiles),
-            prefetch_ladder=tuple(int(p) for p in _R55E2_PREFETCH_LADDER),
+            # ZM-IC63-RESUME-CPU-GPU-OVERLAP: the staged dense credit admits at
+            # most ONE cell ahead OF THE CONSUMER. The ladder is therefore
+            # explicitly capped at 1 for that class (never a silent widening of
+            # the historical (0..4) ladder and never a second GPU owner).
+            prefetch_ladder=(
+                tuple(int(p) for p in _R55E2_PREFETCH_LADDER)
+                if str(base.get("prefetch_staging_class")) != _R55_STAGED_CLASS
+                else (0, 1)
+            ),
             # R55-E7: ``per_unit_stack_bytes`` is a schema-required placeholder
             # only; the explicit per-tile map below is the SOLE host bound every
             # candidate consults. An incomplete/extra map is rejected by the
@@ -14371,14 +14701,30 @@ def _r55_active_gpu_decide(
             _unit_cache = int(
                 _r55_cache_unit_bytes(_px, int(_cell.n_contributors))
             )
-            _resident_by_cell[_cell.cell_id] = int(
-                _r55_prefetch_resident_bytes(
-                    storage_profile=_profile,
-                    per_unit_cache_bytes=_unit_cache,
-                    worst_patch_px=_px,
-                    channels=3,
+            # ZM-IC63 REWORK-1: the PER-CELL prefetch residency must use the
+            # SAME credit class as the reference decision. A staged dense
+            # resume prices a queued Cell at its OWN metadata credit (its cache
+            # stays on disk and its provider is closed); charging the whole
+            # per-Cell cache here re-introduced the very refusal this mission
+            # removes -- and, with a p=1 reference, made the per-Cell plan
+            # unsatisfiable for the deepest pending Cells.
+            if str(single.facts.get("prefetch_staging_class") or "") == (
+                _R55_STAGED_CLASS
+            ):
+                _resident_by_cell[_cell.cell_id] = int(
+                    _r55_dense_staged_resident_bytes(
+                        max_n_frames=int(_cell.n_contributors)
+                    )
                 )
-            )
+            else:
+                _resident_by_cell[_cell.cell_id] = int(
+                    _r55_prefetch_resident_bytes(
+                        storage_profile=_profile,
+                        per_unit_cache_bytes=_unit_cache,
+                        worst_patch_px=_px,
+                        channels=3,
+                    )
+                )
         try:
             plan = zpercell.build_percell_plan(
                 cells=cells,
@@ -14406,7 +14752,7 @@ def _r55_active_gpu_decide(
             )
         except ValueError as _plan_exc:
             raise _R55GpuRefused(
-                zgr.REASON_REFUSE_HOST_RAM,
+                renv.REASON_REFUSE_HOST_RAM,
                 f"per-Cell GPU planning refused: {_plan_exc}",
             ) from _plan_exc
         # The reference Cell is the REAL Cell carrying the largest producer/
@@ -14431,7 +14777,7 @@ def _r55_active_gpu_decide(
         prefetch = int(single.mapping["prefetch_units"])
     else:
         raise _R55GpuRefused(
-            zgr.REASON_REFUSE_HOST_RAM,
+            renv.REASON_REFUSE_HOST_RAM,
             "per-Cell GPU planning did not converge on a real reference Cell",
         )
     return _r55_attach_percell_decision(single, plan, bundle, cells)
@@ -14880,6 +15226,141 @@ def _r55_pipeline_host_capacity(
     return int(
         min(int(budget_bytes), int(per_slot) * max(1, int(queue_max)))
     )
+
+
+def _r55_active_assembly_overlap_bytes(decision) -> int:
+    """The assembly phase bytes that genuinely OVERLAP the RAM/tile stack.
+
+    The scheduler's ``PHASE_ASSEMBLY`` request carries exactly these two
+    components, and the RAM/tile stack class declares ``overlaps_with=assembly``
+    (they are simultaneous owners). The bounded/external classes do not, so a
+    caller must only add this for a class whose scheduler rule sums them.
+    """
+    facts = getattr(decision, "facts", None) or {}
+    return int(facts.get("halo_band_bytes", 0) or 0) + int(
+        facts.get("retained_core_bytes", 0) or 0
+    )
+
+
+def _r55_prefetch_credit_record(
+    *,
+    requested,
+    selected,
+    effective,
+    staging_class,
+    staged_slot_bytes,
+    producer_owner_bytes,
+    consumer_workspace_bytes,
+    queue_max,
+    budget_bytes,
+    raw_available_bytes,
+    disk_budget_bytes,
+    per_unit_cache_bytes,
+    disk_free_bytes,
+    shared_bytes,
+    stack_added_bytes,
+    assembly_overlap_bytes=0,
+):
+    """The REQUESTED / SELECTED / EFFECTIVE prefetch record (diagnostics only).
+
+    It re-computes the SAME unified projection PLAN/ADMIT used
+    (``shared + stack_added + owner_if_p>=1 + p*staged_slot``) for the selected
+    and for one staged depth, and names the ONE first blocking term. This is an
+    explanation of an ALREADY TAKEN decision, never a second planner: nothing
+    here can admit, widen or execute a unit.
+    """
+    staged = max(1, int(staged_slot_bytes))
+    owner = max(0, int(producer_owner_bytes or 0))
+    shared = max(0, int(shared_bytes))
+    added = max(0, int(stack_added_bytes))
+    # For the RAM/tile class the assembly phase genuinely OVERLAPS the stack
+    # phase, so the admitted aggregate is their SUM (the scheduler rule). This
+    # record must use that SAME aggregate or it would explain the wrong answer.
+    assembly = max(0, int(assembly_overlap_bytes))
+
+    def _projected(depth):
+        return int(
+            rcontract.projected_host_peak_bytes(
+                shared, added + assembly, owner, int(depth), staged
+            )
+        )
+
+    projected_selected = _projected(int(selected))
+    projected_one = _projected(1)
+    margin_num = int(renv.DEFAULT_MARGIN_NUM)
+    margin_den = int(renv.DEFAULT_MARGIN_DEN)
+    one_with_margin = int(
+        renv.ceil_margin_div(projected_one, margin_num, margin_den)
+    )
+    host_admits_one = bool(one_with_margin <= int(budget_bytes))
+    disk_two_slots = int(
+        zsched.disk_residency_bytes(
+            units_in_flight=1,
+            prefetch_units=1,
+            per_unit_cache_bytes=int(per_unit_cache_bytes),
+            per_unit_prefetch_bytes=int(per_unit_cache_bytes),
+        )
+    )
+    disk_cap = int(disk_free_bytes) // 2
+    disk_admits_one = bool(disk_two_slots <= disk_cap)
+    if int(selected) >= 1:
+        reason = None
+        status = "admitted"
+    elif not host_admits_one:
+        status = "refused"
+        reason = "host_peak_with_margin_exceeds_budget"
+    elif not disk_admits_one:
+        status = "refused"
+        reason = "disk_residency_exceeds_half_free"
+    else:
+        status = "not_selected"
+        reason = "no_wider_depth_offered"
+    return {
+        "prefetch_credit": {
+            "schema": _R55_DENSE_STAGED_CREDIT_SCHEMA,
+            "staging_class": (
+                None if staging_class is None else str(staging_class)
+            ),
+            "requested_prefetch_units": int(requested),
+            "selected_prefetch_units": int(selected),
+            "effective_prefetch_units": int(effective),
+            "runtime_shrunk": bool(int(effective) < int(selected)),
+            "status": str(status),
+            "refusal_reason": reason,
+            "staged_slot_cap": 1,
+            "owners": {
+                "queued_slot_resident_bytes": int(staged),
+                "producer_transient_bytes": int(owner),
+                "consumer_workspace_bytes": (
+                    None
+                    if consumer_workspace_bytes is None
+                    else int(consumer_workspace_bytes)
+                ),
+                "shared_baseline_bytes": int(shared),
+                "consumer_stack_added_bytes": int(added),
+            },
+            "projected_host_peak": {
+                "selected": int(projected_selected),
+                "one_staged": int(projected_one),
+                "one_staged_with_margin": int(one_with_margin),
+            },
+            "margin": {"num": margin_num, "den": margin_den},
+            "budget_bytes": int(budget_bytes),
+            "raw_available_bytes": int(raw_available_bytes),
+            "disk": {
+                "two_slots_bytes": int(disk_two_slots),
+                "half_free_bytes": int(disk_cap),
+                "free_bytes": int(disk_free_bytes),
+                "budget_bytes": int(disk_budget_bytes),
+                "admits_one_staged": bool(disk_admits_one),
+            },
+            "queue_max": int(queue_max),
+            "guarantee": (
+                "permitted-condition admission + truthful launch receipt; it is "
+                "NOT a promise that future RAM/VRAM cannot change"
+            ),
+        }
+    }
 
 
 class _R55PerCellTileEvidenceError(RuntimeError):
@@ -21351,7 +21832,7 @@ def _run_single(
                         _effective_decision = (
                             _gauge_credit_session.decision_for_bundle(
                                 _eval_bundle,
-                                p_gauge_raw=_bundle_gauge_footprint_bytes(
+                                p_gauge_raw=_bundle_gauge_pairs_singleton_raw(
                                     _eval_bundle, canvas_px
                                 ),
                             )[0]
@@ -21734,7 +22215,7 @@ def _run_single(
             if _gauge_credit_session is not None:
                 _gauge_credit_open_event = _gauge_credit_session.open_for_compute(
                     _gauge_credit_bundle,
-                    p_gauge_raw=_bundle_gauge_footprint_bytes(
+                    p_gauge_raw=_bundle_gauge_pairs_singleton_raw(
                         _gauge_credit_bundle, canvas_px
                     ),
                 )
@@ -21782,9 +22263,34 @@ def _run_single(
                     )
             with timings.timed("gauge"):
                 try:
+                    # ZM-GAUGE-PAIRS-ADAPTIVE: the gauge bundle's OWN frozen
+                    # PLAN envelope (never a re-derivation at RUN time).
+                    # ONLY the selected bundle's own plan. A plan from another
+                    # bundle is never borrowed: if the selected bundle has none,
+                    # the historical path runs unchanged.
+                    _gauge_pairs_plan = getattr(
+                        _gauge_credit_bundle, "gauge_pairs_plan", None
+                    )
+                    # TRUSTED budget: the CURRENT admitted plan's own
+                    # margin-aware ceiling (a pressure rebind may have lowered
+                    # the envelope after the bundle was built). A stale plan
+                    # budget then mismatches and is refused at runtime.
+                    try:
+                        _gauge_pairs_budget = int(
+                            _r55_margin_raw_ceiling(
+                                int(_gauge_credit_bundle.envelope.budget_bytes)
+                            )
+                        )
+                    except Exception:
+                        _gauge_pairs_budget = 0
                     global_gauge, global_frame_ids = zphot.compute_global_gauge(
                         descs, canvas, _gauge_decode, science_config, gauge_cache_dir, workers=workers,
                         counts_workers=_gauge_counts_workers,
+                        pairs_plan=_gauge_pairs_plan,
+                        pairs_budget_bytes=(
+                            None if _gauge_pairs_budget <= 0
+                            else _gauge_pairs_budget
+                        ),
                         progress_callback=_gauge_progress,
                         emit=_emit_live,
                         diagnostics=gauge_diagnostics,
@@ -24688,6 +25194,9 @@ def _run_single(
         tile = int(gpu_mapping["gpu_streaming_tile"])
         workers = int(gpu_mapping["workers_per_unit"])
         prefetch = int(gpu_mapping["prefetch_units"])
+        # ZM-IC63: the PLAN/ADMIT selected depth, kept separately from the RUN
+        # effective depth so a measured/runtime shrink is never silent.
+        prefetch_admitted = int(prefetch)
         queue_max = int(prefetch + 1)
         _measure_cap = _R55E2_MEASURE_PREFETCH_CAP
         if _measure_cap is not None:
@@ -24713,6 +25222,18 @@ def _run_single(
                 )
             )
         )
+        # ZM-IC63-RESUME-CPU-GPU-OVERLAP: TWO-OWNER staged/consumer credit.
+        # ``unit_host`` above is then the QUEUED-slot metadata credit; the
+        # producer's own build buffers and the CONSUMER's workspace are charged
+        # separately (see ``_producer_host_reserve`` / ``_consume_reserve``).
+        _staged_credit = bool(
+            str(gpu_decision.facts.get("prefetch_staging_class") or "")
+            == _R55_STAGED_CLASS
+        )
+        _consumer_added_by_tile = dict(
+            gpu_decision.facts.get("prefetch_consumer_added_by_tile") or {}
+        )
+        _channels = int(gpu_decision.facts.get("channels") or 3)
         host_budget = min(
             int(gpu_bundle.envelope.budget_bytes),
             int(unit_host) * int(queue_max),
@@ -25000,9 +25521,69 @@ def _run_single(
             _percell_host_by_cell[cid] = int(value)
             return int(value)
 
+        # ZM-IC63-RESUME-CPU-GPU-OVERLAP: the PRODUCER's own transient host
+        # cost while ``_prepare_stack_cell`` runs (cache-build worker set OR the
+        # Cell-normalization working set, the SAME ``concurrent_producer_bytes``
+        # expression PLAN/ADMIT price). Per-Cell: a deeper Cell builds more
+        # contributors, so its own patch area is used, never a corpus maximum.
+        def _producer_host_reserve(cell_id, patch_area_px=None):
+            px = (
+                int(patch_area_px)
+                if patch_area_px is not None
+                else int(gpu_decision.facts.get("worst_patch_px") or 1)
+            )
+            value = max(
+                int(
+                    rcontract.cache_per_cell_bytes(
+                        int(rcontract.PROCESS_BASELINE_BYTES),
+                        int(workers),
+                        int(zpar.cache_footprint_bytes(int(px))),
+                    )
+                ),
+                2 * int(px) * (int(_channels) * 4 + 1),
+            )
+            del cell_id  # kept for signature symmetry/diagnostics only
+            return int(max(1, value))
+
+        def _consumer_host_reserve(payload):
+            """The CONSUMING unit's own ADDED dense workspace (above baseline).
+
+            Same source-derived streaming bound PLAN prices per tile, evaluated
+            for THIS Cell's contributors/patch/execution tile. Never a cross-
+            Cell maximum and never an interpolation.
+            """
+            if payload.get("_empty_unit"):
+                return 0
+            _cid = str(getattr(payload.get("cell"), "cell_id", ""))
+            _st = _percell_states.get(_cid)
+            if _st is not None:
+                # The Cell's OWN floor-adjusted admitted bound (PLAN == APPLY ==
+                # RUN), at the tile it will execute. A later runtime shrink only
+                # lowers the real workspace, so this stays an upper bound.
+                return int(
+                    _st["entry"].admitted_host_bound(int(_st["tile"]))
+                )
+            patch = payload.get("patch")
+            mem = payload.get("mem")
+            if patch is None or mem is None:
+                return 0
+            hw = tuple(int(v) for v in patch.patch_shape_hw)
+            n = len(mem.patch_ids)
+            return int(
+                _r55_dense_consumer_bytes(
+                    n_contributors=int(n),
+                    patch_hw=(int(hw[0]), int(hw[1])),
+                    tile_px=int(_current_tile()),
+                )
+            )
+
         def _host_bytes(payload):
             if payload.get("_empty_unit"):
                 return 0
+            if _staged_credit:
+                # The queued payload retains METADATA only; the producer's
+                # transient and the consumer's workspace are separate owners.
+                return int(unit_host)
             if bounded_storage:
                 # No mapping outlives an access: a queued slot reserves only its
                 # derived resident staging bound, never the on-disk payload.
@@ -25758,6 +26339,23 @@ def _run_single(
             reconciled DOWN, never up. A per-Cell plan reserves THIS Cell's own
             bound (see :func:`_percell_host_reserve`).
             """
+            if _staged_credit:
+                # ZM-IC63: the producer's OWN transient build peak is reserved
+                # BEFORE allocation, then reconciled DOWN to the queued payload's
+                # metadata credit. The consumer's workspace is charged separately
+                # by ``consume_reserve_bytes`` for exactly its compute interval.
+                _cell = _pipeline_task_cell_id(task)
+                _px = None
+                _st = _percell_states.get("" if _cell is None else str(_cell))
+                if _st is not None:
+                    _px = int(_st["entry"].patch_area_px)
+                elif isinstance(task, (tuple, list)) and len(task) >= 2:
+                    try:
+                        _patch = task[1]
+                        _px = int(_patch.patch.width) * int(_patch.patch.height)
+                    except Exception:
+                        _px = None
+                return int(_producer_host_reserve(_cell, _px))
             _pc_bound = _percell_host_reserve(_pipeline_task_cell_id(task))
             return int(unit_host) if _pc_bound is None else int(_pc_bound)
 
@@ -25900,12 +26498,62 @@ def _run_single(
             if _percell_states
             else ()
         )
-        host_capacity = _r55_pipeline_host_capacity(
-            budget_bytes=int(gpu_bundle.envelope.budget_bytes),
-            unit_host=int(unit_host),
-            queue_max=int(queue_max),
-            percell_reserves=_percell_reserves,
-        )
+        if _staged_credit:
+            # ZM-IC63: the ledger ceiling is exactly the admitted PLAN shape:
+            # ONE consuming workspace + the producer's transient peak + the
+            # queued metadata credits, capped by the admitted budget. It is
+            # NEVER raised above the budget and never below a single unit.
+            _consumer_tiles = {int(tile)} | {
+                int(_percell_states[cid]["tile"]) for cid in _percell_states
+            }
+            _consumer_max = max(
+                [
+                    int(
+                        _percell_states[cid]["entry"].admitted_host_bound(
+                            int(_percell_states[cid]["tile"])
+                        )
+                    )
+                    for cid in _percell_states
+                ]
+                + [
+                    _r55_dense_consumer_bytes(
+                        n_contributors=(
+                            int(gpu_decision.facts.get("max_n_frames") or 1)
+                        ),
+                        patch_hw=tuple(
+                            int(v) for v in gpu_decision.facts.get(
+                                "worst_patch_hw", (1, 1)
+                            )
+                        ),
+                        tile_px=int(t),
+                    )
+                    for t in sorted(_consumer_tiles)
+                ]
+            )
+            _producer_max = max(
+                (
+                    int(_producer_host_reserve(None, int(
+                        _percell_states[cid]["entry"].patch_area_px
+                    )))
+                    for cid in _percell_states
+                ),
+                default=int(
+                    gpu_decision.facts.get("concurrent_producer_bytes") or 1
+                ),
+            )
+            host_capacity = min(
+                int(gpu_bundle.envelope.budget_bytes),
+                int(_consumer_max)
+                + int(_producer_max)
+                + int(unit_host) * max(1, int(queue_max)),
+            )
+        else:
+            host_capacity = _r55_pipeline_host_capacity(
+                budget_bytes=int(gpu_bundle.envelope.budget_bytes),
+                unit_host=int(unit_host),
+                queue_max=int(queue_max),
+                percell_reserves=_percell_reserves,
+            )
         host_budget_val = int(host_capacity)
         pipeline = zpar.BoundedPipeline(
             tasks=indexed,
@@ -25926,6 +26574,12 @@ def _run_single(
             # F1: credit BEFORE allocation, then reconcile down to the payload.
             host_reserve_bytes=_host_reserve,
             disk_reserve_bytes=_disk_reserve,
+            # ZM-IC63-RESUME-CPU-GPU-OVERLAP: the CONSUMER's own workspace credit,
+            # acquired for exactly the consume() interval. ``None`` on every other
+            # class, so the historical pipeline shape is unchanged.
+            consume_reserve_bytes=(
+                _consumer_host_reserve if _staged_credit else None
+            ),
             # F4: fresh, shrink-only disk revalidation before every staging.
             before_produce=_before_produce,
             cleanup_task=_cleanup_task,
@@ -26447,9 +27101,34 @@ def _run_single(
                     "strict_checkpoint": True,
                 },
                 "credit_model": {
-                    "schema": _R55_PREFETCH_CREDIT_SCHEMA,
+                    "schema": (
+                        _R55_DENSE_STAGED_CREDIT_SCHEMA
+                        if _staged_credit
+                        else _R55_PREFETCH_CREDIT_SCHEMA
+                    ),
                     "storage_profile": (
                         "bounded" if bounded_storage else "dense"
+                    ),
+                    # ZM-IC63: explicit staging class + the CONSUMER owner term.
+                    **(
+                        {
+                            "staging_class": _R55_STAGED_CLASS,
+                            "staged_slot_resident_bytes": int(unit_host),
+                            "consumer_workspace_bytes": int(_consumer_max),
+                            "consumer_workspace_added_by_tile": {
+                                str(int(k)): int(v)
+                                for k, v in _consumer_added_by_tile.items()
+                            },
+                            "producer_owner_bytes": int(_producer_max),
+                            "staged_slot_cap": 1,
+                            "prefetch_credit_basis": (
+                                "queued_slot=metadata_only; "
+                                "producer=transient_build; "
+                                "consumer=added_dense_workspace_while_computing"
+                            ),
+                        }
+                        if _staged_credit
+                        else {}
                     ),
                     "per_unit_prefetch_host_bytes": int(unit_host),
                     "per_unit_prefetch_disk_bytes": int(unit_disk),
@@ -26493,7 +27172,7 @@ def _run_single(
                 # run keeps a byte-identical policy block.
                 + (
                     ["column_batch"]
-                    if str(getattr(bundle, "stack_working_set", ""))
+                    if str(getattr(gpu_bundle, "stack_working_set", ""))
                     == WORKING_SET_EXTERNAL
                     else []
                 ),
@@ -26516,6 +27195,48 @@ def _run_single(
             "engine_provenance": _r55_engine_provenance(),
             # ZM-ZEGRID-R56: OBSERVED overlap witness (never part of a plan hash).
             "overlap": dict(pipeline_telemetry.get("observed_overlap") or {}),
+            # ZM-IC63-RESUME-CPU-GPU-OVERLAP: the requested/selected/effective
+            # prefetch depth, its staging class and the ONE reason a wider depth
+            # was not admitted. Additive: only the staged dense class publishes
+            # it, every other run block is byte-identical.
+            **(
+                _r55_prefetch_credit_record(
+                    requested=int(_R55E2_PREFETCH_LADDER[-1]),
+                    selected=int(prefetch_admitted),
+                    effective=int(prefetch),
+                    staging_class=(
+                        _R55_STAGED_CLASS if _staged_credit else None
+                    ),
+                    staged_slot_bytes=int(unit_host),
+                    producer_owner_bytes=(
+                        int(_producer_max) if _staged_credit else None
+                    ),
+                    consumer_workspace_bytes=(
+                        int(_consumer_max) if _staged_credit else None
+                    ),
+                    queue_max=int(queue_max),
+                    budget_bytes=int(gpu_bundle.envelope.budget_bytes),
+                    raw_available_bytes=int(
+                        gpu_bundle.envelope.raw_available_bytes
+                    ),
+                    disk_budget_bytes=int(disk_budget),
+                    per_unit_cache_bytes=int(per_unit_cache),
+                    disk_free_bytes=int(
+                        gpu_decision.facts.get("disk_free", 0) or 0
+                    ),
+                    shared_bytes=int(gpu_bundle.shared_bytes),
+                    stack_added_bytes=int(
+                        _r55_gpu_added_host_bound(
+                            gpu_decision, int(tile)
+                        )
+                    ),
+                    assembly_overlap_bytes=int(
+                        _r55_active_assembly_overlap_bytes(gpu_decision)
+                    ),
+                )
+                if _staged_credit
+                else {}
+            ),
             "shrink_count": int(len(_r55_active_trail)),
             "runtime_shrink_count": int(len(runtime_tile["shrink_history"])),
             "examined_shrink_steps": int(

@@ -3155,6 +3155,44 @@ class PipelineAccountingError(PipelineError):
     """The buffer ledger or a byte budget is inconsistent (fail closed)."""
 
 
+class PipelineCreditRefused(PipelineAccountingError):
+    """A MANDATORY credit cannot be acquired WITHOUT waiting (fail closed).
+
+    ZM-IC63 REWORK-1 (F1): the consumer-side workspace credit is acquired while
+    the SAME unit still holds its staged lease, and a single-owner pipeline has
+    no other actor that could release what it would wait for. Waiting there was
+    an unbounded-liveness hazard, so the acquisition is a SINGLE non-blocking
+    attempt: either it fits the ledger's remaining capacity or the unit is
+    refused with a closed reason. Legitimate temporary waits (the producer's
+    pre-acquired transient, which that thread reconciles itself) keep the
+    blocking reservation path.
+    """
+
+    def __init__(
+        self, kind, *, requested_bytes, available_bytes, capacity_bytes, reason
+    ):
+        self.kind = str(kind)
+        self.requested_bytes = int(requested_bytes)
+        self.available_bytes = int(available_bytes)
+        self.capacity_bytes = int(capacity_bytes)
+        self.reason = str(reason)
+        super().__init__(
+            f"{self.kind} credit refused without waiting: "
+            f"requested={self.requested_bytes} B, "
+            f"available={self.available_bytes} B, "
+            f"capacity={self.capacity_bytes} B, reason={self.reason}"
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "kind": self.kind,
+            "requested_bytes": int(self.requested_bytes),
+            "available_bytes": int(self.available_bytes),
+            "capacity_bytes": int(self.capacity_bytes),
+            "reason": self.reason,
+        }
+
+
 def _pipeline_int(value, name: str, *, minimum: int = 0) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise PipelineError(
@@ -3268,6 +3306,33 @@ class BufferLedger:
             self.disk_budget_bytes = int(value)
         else:
             raise PipelineAccountingError(f"unknown lease kind {kind!r}")
+
+    def try_reserve(self, kind: str, nbytes: int):
+        """ONE non-blocking reservation attempt: ``(lease, reason, info)``.
+
+        ``lease`` is ``None`` when the request cannot be satisfied RIGHT NOW
+        (``reason`` is then a closed string). Nothing waits, nothing sleeps and
+        no condition variable is entered, so a caller that owns the only thread
+        able to release the missing bytes can never deadlock on it.
+        """
+        want = _pipeline_int(nbytes, f"{kind}_bytes", minimum=0)
+        with self._cond:
+            capacity = self._capacity(kind)
+            available = max(0, capacity - self._used(kind))
+            info = {
+                "requested_bytes": int(want),
+                "available_bytes": int(available),
+                "capacity_bytes": int(capacity),
+            }
+            if want > capacity:
+                return None, "request_exceeds_capacity", info
+            if available < want:
+                return None, "would_wait_for_release", info
+            lease = self._next_lease
+            self._next_lease += 1
+            self._leases(kind)[lease] = want
+            self._set_used(kind, self._used(kind) + want)
+            return int(lease), None, info
 
     def reconcile(self, kind: str, lease: int, actual_bytes: int) -> int:
         """Shrink a PRE-ACQUIRED lease to the measured/actual payload size.
@@ -3481,6 +3546,12 @@ class BoundedPipeline:
         # the legacy post-produce accounting.
         host_reserve_bytes=None,
         disk_reserve_bytes=None,
+        # ZM-IC63-RESUME-CPU-GPU-OVERLAP: the RESIDENT bytes the CONSUMING unit
+        # holds while it actually computes. Acquired on the host ledger
+        # immediately BEFORE ``consume`` and released with the unit, so a STAGED
+        # slot can be priced at its real (metadata-only) residency while the
+        # consumer's OWN workspace is still charged exactly once.
+        consume_reserve_bytes=None,
         # F4: fresh external revalidation hook, called BEFORE the pre-acquired
         # reservation for every task. It may only shrink a budget (the ledger
         # refuses growth) and may raise to refuse the unit before any staging.
@@ -3498,6 +3569,7 @@ class BoundedPipeline:
         for name, fn in (
             ("host_reserve_bytes", host_reserve_bytes),
             ("disk_reserve_bytes", disk_reserve_bytes),
+            ("consume_reserve_bytes", consume_reserve_bytes),
             ("before_produce", before_produce),
             ("cleanup_task", cleanup_task),
         ):
@@ -3526,6 +3598,7 @@ class BoundedPipeline:
         self._disk_bytes_fn = disk_bytes
         self._host_reserve_fn = host_reserve_bytes
         self._disk_reserve_fn = disk_reserve_bytes
+        self._consume_reserve_fn = consume_reserve_bytes
         self._before_produce = before_produce
         self._cleanup_task = cleanup_task
         self._disk_enabled = (
@@ -3565,6 +3638,9 @@ class BoundedPipeline:
         self._consumed = 0
         self._released = 0
         self._transfers = 0
+        self._consume_credit_units = 0
+        self._consume_credit_peak = 0
+        self._consume_credit_refusals = 0
         self._queue_depth_max = 0
         self._queue_depth_last = 0
         self._queue_depth_samples = 0
@@ -3666,6 +3742,8 @@ class BoundedPipeline:
                 self._ledger.release("host", int(unit["host_lease"]))
             if unit.get("disk_lease") is not None:
                 self._ledger.release("disk", int(unit["disk_lease"]))
+            if unit.get("consume_host_lease") is not None:
+                self._ledger.release("host", int(unit["consume_host_lease"]))
         finally:
             unit["released"] = True
             self._released += 1
@@ -3821,6 +3899,11 @@ class BoundedPipeline:
                     "disk_lease": None if pre is None else pre["disk_lease"],
                     "host_reserved": None if pre is None else pre["host_reserved"],
                     "disk_reserved": None if pre is None else pre["disk_reserved"],
+                    # ZM-IC63: the CONSUMING workspace lease (host). ``None``
+                    # on every run whose consumer credit is unset/zero, so the
+                    # historical unit shape is unchanged.
+                    "consume_host_lease": None,
+                    "consume_reserved": None,
                     "reconciled": False,
                     "released": False,
                 }
@@ -3958,6 +4041,48 @@ class BoundedPipeline:
             self._active_unit_index = int(unit["index"])
             self._last_progress_at = float(self._clock())
             try:
+                # ZM-IC63: charge the CONSUMER's own resident workspace for
+                # exactly the interval it computes. Staged (queued) payloads are
+                # priced separately by the caller; the two never double-count.
+                if self._consume_reserve_fn is not None:
+                    consume_need = _pipeline_int(
+                        self._consume_reserve_fn(unit["payload"]),
+                        "consume_reserve_bytes",
+                        minimum=0,
+                    )
+                    unit["consume_reserved"] = int(consume_need)
+                    if consume_need > 0:
+                        # ZM-IC63 REWORK-1 (F1): SINGLE non-blocking attempt.
+                        # This unit still holds its own staged lease and the
+                        # single-owner pipeline has no other releaser: waiting
+                        # here could never make progress (unbounded hang). The
+                        # refusal is explicit, closed and releases everything.
+                        (
+                            consume_lease,
+                            consume_reason,
+                            consume_info,
+                        ) = self._ledger.try_reserve("host", int(consume_need))
+                        if consume_lease is None:
+                            self._consume_credit_refusals += 1
+                            raise PipelineCreditRefused(
+                                "host",
+                                requested_bytes=int(consume_need),
+                                available_bytes=int(
+                                    consume_info["available_bytes"]
+                                ),
+                                capacity_bytes=int(
+                                    consume_info["capacity_bytes"]
+                                ),
+                                reason=(
+                                    "consumer_credit_cannot_fit_while_staged:"
+                                    + str(consume_reason)
+                                ),
+                            )
+                        unit["consume_host_lease"] = int(consume_lease)
+                        self._consume_credit_units += 1
+                        self._consume_credit_peak = max(
+                            self._consume_credit_peak, int(consume_need)
+                        )
                 unit["device_lease"] = self._ledger.reserve(
                     "device",
                     int(unit["device_bytes"]),
@@ -4209,6 +4334,35 @@ class BoundedPipeline:
             ),
             "ledger": ledger,
             "transfers": int(self._transfers),
+            # ZM-IC63-RESUME: the CONSUMER-side resident credit actually
+            # acquired (one lease per consuming unit). Published ONLY when the
+            # caller opted in, so every existing telemetry payload is unchanged.
+            **(
+                {
+                    "consume_credit": {
+                        "enabled": True,
+                        "mode": "staged_consumer",
+                        "units_reserved": int(self._consume_credit_units),
+                        "peak_reserved_bytes": int(
+                            self._consume_credit_peak
+                        ),
+                        "refusals": int(self._consume_credit_refusals),
+                        # F5: this is the ADMITTED MODEL BOUND of the Cell, not
+                        # a measured RSS and not a reconciled allocation. It is
+                        # intentionally not shrunk to a guess (no RSS controller
+                        # on a hypothesis); the producer branch stays the only
+                        # one that reconciles to a payload size.
+                        "basis": "admitted_cell_bound_model_bytes",
+                        "note": (
+                            "The CONSUMING unit's own resident workspace host "
+                            "lease, acquired before consume() and released with "
+                            "the unit."
+                        ),
+                    }
+                }
+                if self._consume_reserve_fn is not None
+                else {}
+            ),
             "consumer_idle_s": float(self._consumer_idle_s),
             # R55-E2 telemetry semantics: this is HOST queue.get() waiting on the
             # consumer (owner) thread, including every queue.Empty timeout poll.
