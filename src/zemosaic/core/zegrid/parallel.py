@@ -50,12 +50,28 @@ class ParallelTaskError(RuntimeError):
     error, programming error) must propagate with its index and original cause.
     It must never be re-labelled ``parallel map unavailable`` nor replayed on the
     whole wave in serial.
+
+    ``worker`` / ``transported`` are the only STRUCTURED facts the transport adds
+    (ZM-CACHE-PRODUCER-HOST-RECOVERY): the exact callable identity this map was
+    invoked with and whether the original object came back through a process
+    boundary (pickled child error). They are diagnostics/provenance inputs, not
+    a classification: a child-pool death is still not proof of OOM.
     """
 
-    def __init__(self, index: int, task, original: BaseException) -> None:
+    def __init__(
+        self,
+        index: int,
+        task,
+        original: BaseException,
+        *,
+        worker: str | None = None,
+        transported: bool = False,
+    ) -> None:
         self.index = int(index)
         self.task = task
         self.original = original
+        self.worker = None if worker is None else str(worker)
+        self.transported = bool(transported)
         super().__init__(
             f"parallel task failed at index {self.index} "
             f"({type(original).__name__}: {original})"
@@ -109,6 +125,19 @@ class ResultConsumeError(RuntimeError):
             + ("" if index is None else f" at index {self.index}")
             + f" ({type(original).__name__}: {original})"
         )
+
+
+def _worker_identity(worker) -> str | None:
+    """Pickle-safe identity of the callable this map was invoked with."""
+    if worker is None:
+        return None
+    module = getattr(worker, "__module__", None) or ""
+    name = getattr(worker, "__qualname__", None) or getattr(
+        worker, "__name__", None
+    )
+    if not name:
+        return None
+    return f"{module}.{name}" if module else str(name)
 
 
 def _is_broken_pool_error(exc: BaseException) -> bool:
@@ -1644,6 +1673,8 @@ def pmap_reserved(
 
         Executor = ProcessPoolExecutor
         kind = "process"
+    # NOT shadowed by the (kind, exc) collection tuples used while draining.
+    _executor_kind = str(kind)
     if meta is not None:
         meta["executor"] = kind
         meta["fallback"] = False
@@ -2053,7 +2084,13 @@ def pmap_reserved(
                         f"{cell_ids[_idx]} ({type(_exc).__name__}: {_exc})",
                         index=_idx, task=tasks[_idx],
                     ) from _exc
-                raise ParallelTaskError(_idx, tasks[_idx], _exc) from _exc
+                raise ParallelTaskError(
+                    _idx,
+                    tasks[_idx],
+                    _exc,
+                    worker=_worker_identity(worker),
+                    transported=(_executor_kind == "process"),
+                ) from _exc
     except ResultConsumeError as _consume_exc:
         # A consumer failure keeps its ORIGINAL type for the caller (e.g. a
         # StoreCommitNotDurable). It was already fatal and never replays work.
@@ -2500,6 +2537,9 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
         Executor = ProcessPoolExecutor
         kind = "process"
 
+    # NOT shadowed by the (kind, exc) collection tuples used in _run_pool.
+    _executor_kind = str(kind)
+
     if meta is not None:
         meta["executor"] = kind
 
@@ -2857,7 +2897,13 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
                     index=index,
                     task=task_list[index],
                 ) from exc
-            raise ParallelTaskError(index, task_list[index], exc) from exc
+            raise ParallelTaskError(
+                index,
+                task_list[index],
+                exc,
+                worker=_worker_identity(worker),
+                transported=(_executor_kind == "process"),
+            ) from exc
 
         # Sample once BEFORE submitting (no worker is forked yet), then keep a
         # parent-side cadence while futures run.
@@ -2984,16 +3030,19 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
     # drained (wait=True) AFTER FIRST_COMPLETED detected the error and PENDING
     # futures were cancelled. This is a bounded drain of tasks the executor had
     # already started, never a replay and never the whole remaining wave.
-    def _shutdown_pool(*, wait: bool) -> None:
+    def _shutdown_pool(*, wait: bool) -> bool:
+        """Single shutdown owner. Returns whether it COMPLETED without error."""
         try:
             pool.shutdown(wait=wait, cancel_futures=True)
+            return True
         except TypeError:  # pragma: no cover - older Python without cancel_futures
             try:
                 pool.shutdown(wait=wait)
+                return True
             except Exception:
-                pass
+                return False
         except Exception:
-            pass
+            return False
 
     try:
         out = _run_pool(pool)
@@ -3018,10 +3067,18 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
             index=getattr(exc, "index", None),
             stage="worker",
         )
-        _shutdown_pool(wait=True)
+        joined = _shutdown_pool(wait=True)
         if meta is not None:
             meta["fallback"] = False
             meta["fallback_reason"] = None
+            # Structured proof that the failing worker pool was drained and
+            # joined BEFORE the original error escaped (no child may write
+            # while a partial cache is cleaned/rebuilt).
+            meta["pool_shutdown"] = {
+                "wait": True,
+                "cancel_futures": True,
+                "completed": bool(joined),
+            }
         raise
     except ParallelPoolError as exc:
         _fatal(exc, index=getattr(exc, "index", None), stage="pool")

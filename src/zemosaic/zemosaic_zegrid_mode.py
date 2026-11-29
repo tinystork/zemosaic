@@ -1711,9 +1711,34 @@ def _cell_cache_frame_worker(task):
         index,
         frame_id,
     ) = task
-    rgb, geom = _prepare_cell_source_frame(
-        frame_desc, bounds, patch_wcs_header, patch_hw
-    )
+    try:
+        rgb, geom = _prepare_cell_source_frame(
+            frame_desc, bounds, patch_wcs_header, patch_hw
+        )
+    except BaseException as _exc:
+        # ZM-CACHE-PRODUCER-HOST-RECOVERY: this KNOWN call site is the only
+        # place allowed to certify a producer cache allocation failure. The
+        # child extracts the narrow facts itself (top-level numpy/builtin
+        # MemoryError only, never a CUDA OOM or a wrapped science error) and
+        # raises a small typed wrapper that survives spawn serialization. No
+        # frame/array/traceback reference is retained.
+        _failure = zhar.classify_host_allocation_failure(
+            _exc, allow_chain=False
+        )
+        if _failure is None:
+            raise
+        _facts = _failure.to_dict()
+        zhar.release_exception_references(_exc)
+        del _exc
+        raise zhar.CachePreparationAllocationError(
+            f"cache frame {int(index)} host allocation failed "
+            f"({_facts['error_type']}: {_facts['message']})",
+            failure=_facts,
+            frame_index=int(index),
+            frame_id=str(frame_id),
+            stage=zhar.CACHE_STAGE_SOURCE_FRAME_PREPARE,
+            worker=zhar.CACHE_WORKER_NAME,
+        ) from None
     # ZM-ZEGRID-FD-EXHAUSTION (A): worker-start hardening. Idempotent per process
     # (and inherited from the parent on fork), never fatal on denial.
     zfdl.ensure_nofile_headroom()
@@ -1731,9 +1756,29 @@ def _cell_cache_frame_worker(task):
     }
 
 
+#: Cache directories whose failing worker pool could NOT be positively joined.
+#: While a directory is in this set it must NEVER be deleted: a child may still
+#: be writing into it. Cleared as soon as a later attempt for the same directory
+#: carries a positive join proof.
+_CACHE_JOIN_UNVERIFIED_DIRS: set[str] = set()
+
+
+def _cache_dir_key(cache_dir) -> str:
+    """Stable key for the veto registry (one textual form per directory)."""
+    try:
+        return str(Path(cache_dir))
+    except Exception:  # noqa: BLE001 - never fail a cleanup decision
+        return str(cache_dir)
+
+
+def _cache_dir_cleanup_allowed(cache_dir) -> bool:
+    return _cache_dir_key(cache_dir) not in _CACHE_JOIN_UNVERIFIED_DIRS
+
+
 def _build_one_cell_cache(
     descs, canvas, cell, patch, mem, cache_dir, *,
     workers: int = 1, reuse_cache: bool = True, progress_callback=None,
+    recovery_attempt: int = 0,
 ):
     """Build ONE cell's aligned disk cache (parallel reproject), resumable.
 
@@ -1744,6 +1789,17 @@ def _build_one_cell_cache(
     ``workers`` processes; the written bytes are bit-identical to the serial
     build (verified by hash in the R12 tests).
     """
+    # F3 (fail closed): a directory whose previous worker pool was NOT
+    # positively joined may still be written by that child. Refuse BEFORE any
+    # reuse check, wipe or rebuild. The veto is permanent for this process: a
+    # later pool succeeding does not prove the OLD child stopped writing.
+    if not _cache_dir_cleanup_allowed(cache_dir):
+        raise zhar.CacheDirJoinUnverifiedError(
+            "cache directory "
+            f"{cache_dir} belongs to an UNVERIFIED pool join; refusing to "
+            "reuse, wipe or rebuild it while a child may still be writing",
+            cache_dir=str(cache_dir),
+        )
     planned = _plan_cell_source_frames(descs, canvas, patch, mem)
     frame_ids = [f.frame_id.logical_path for f, _p in planned]
 
@@ -1784,7 +1840,59 @@ def _build_one_cell_cache(
                 str(rgb_path), str(sup_path), idx, key,
             )
         )
-    results = zpar.pmap(_cell_cache_frame_worker, tasks, workers)
+    _pmap_meta: dict = {}
+    try:
+        results = zpar.pmap(
+            _cell_cache_frame_worker, tasks, workers, meta=_pmap_meta
+        )
+    except BaseException as _exc:
+        # Only a VERIFIED cache-worker host allocation becomes a producer
+        # recovery candidate. Everything else (disk, WCS, science, pool death,
+        # CUDA OOM) keeps its primary type and is never retried here. The pool
+        # was already drained/joined by ``pmap`` before this wrapper escapes
+        # (``pool_shutdown`` carries that structured proof), so no child can
+        # keep writing while the partial cache is cleaned.
+        _record = zhar.classify_cache_preparation_failure(_exc)
+        if _record is None:
+            raise
+        _transported = bool(getattr(_exc, "transported", False))
+        # JOIN PROOF: the serial path uses NO child process at all, so nothing
+        # can still be writing (a trivially verified join). A real pool must
+        # report a positive shutdown proof; missing/unknown is never proof.
+        if str(_pmap_meta.get("executor") or "") == "serial":
+            _pool_shutdown_facts = {
+                "mode": "serial",
+                "wait": True,
+                "cancel_futures": True,
+                "completed": True,
+            }
+        else:
+            _pool_shutdown_facts = dict(_pmap_meta.get("pool_shutdown") or {})
+        _join_verified = _pool_shutdown_facts.get("completed") is True
+        if not _join_verified:
+            # Permanent for this process: only an external decision (a new
+            # process) may reuse the directory again.
+            _CACHE_JOIN_UNVERIFIED_DIRS.add(_cache_dir_key(cache_dir))
+        zhar.release_exception_references(_exc)
+        del _exc
+        raise zhar.CachePreparationAllocationError(
+            f"cell {getattr(cell, 'cell_id', '?')} cache preparation host "
+            f"allocation failed at frame {_record.frame_index}",
+            failure=_record.failure.to_dict(),
+            cell_id=str(getattr(cell, "cell_id", "") or "") or None,
+            frame_index=_record.frame_index,
+            frame_id=_record.frame_id,
+            stage=_record.stage,
+            worker=_record.worker,
+            # Transport truth comes from the MAP that moved the child error.
+            transported=bool(_transported),
+            cache_dir=str(cache_dir),
+            cache_workers=int(workers),
+            # The REAL join proof comes from the map that owned the pool
+            # (the serial path has no child and is trivially verified).
+            pool_shutdown=dict(_pool_shutdown_facts),
+            attempt=int(recovery_attempt),
+        ) from None
     results.sort(key=lambda r: r["index"])
     meta = zfp._meta_from_hwc(patch_hw[0], patch_hw[1], 3)
     return zfp._write_manifest(
@@ -6911,7 +7019,7 @@ def _assemble_cells(canvas, nx, ny, mode, cores, result_by_cid, *, halo_px=None,
     ), None
 
 
-def _prepare_stack_cell(task):
+def _prepare_stack_cell(task, *, cache_workers=None, recovery_attempt=0):
     """ZM-ZEGRID-R55-E2: CPU-side staging of ONE cell (cache + cell gauge).
 
     This is the production half of the historical :func:`_stack_cell` that runs
@@ -6995,9 +7103,18 @@ def _prepare_stack_cell(task):
             "input_strategy": _CELL_INPUT_WINDOWED,
         }
     else:
+        # ZM-CACHE-PRODUCER-HOST-RECOVERY: a bounded retry of THIS Cell may
+        # declare a STRICTLY smaller cache worker set. ``None`` keeps the
+        # historical global exactly as initialized by ``_init_stack_worker``.
+        _cache_workers_effective = (
+            int(_STACK_CACHE_WORKERS)
+            if cache_workers is None
+            else max(1, int(cache_workers))
+        )
         manifest = _build_one_cell_cache(
             _STACK_DESCS, _STACK_CANVAS, cell, patch, mem, cache_dir,
-            workers=int(_STACK_CACHE_WORKERS),
+            workers=int(_cache_workers_effective),
+            recovery_attempt=int(recovery_attempt),
         )
     cache_build_s = time.perf_counter() - t0
     _live_progress(
@@ -13779,6 +13896,9 @@ _R55_HOST_ALLOCATION_RECOVERY_MISSION = (
     "ZM-HOST-OVERHEAD-TOLERANCE-RECOVERY-20261129"
 )
 _R55_HOST_ALLOCATION_FAILURE = "R55_HOST_ALLOCATION_FAILURE"
+#: Terminal: a cache directory whose earlier worker pool was never positively
+#: joined. Never retried, never wiped, never a CPU fallback.
+_R55_CACHE_DIR_JOIN_UNVERIFIED = "R55_CACHE_DIR_JOIN_UNVERIFIED"
 _R55_HOST_ALLOCATION_EXHAUSTED = "R55_HOST_ALLOCATION_RECOVERY_EXHAUSTED"
 _R55_HOST_OVERHEAD_REFUSED = "R55_HOST_OVERHEAD_CREDIT_REFUSED"
 _R55_STORE_STATE_AMBIGUOUS = "R55_STORE_STATE_AMBIGUOUS"
@@ -25226,6 +25346,9 @@ def _run_single(
         recovery_retries: int = 0,
         recovery_cell_id: str | None = None,
         allow_partial_completion: bool = False,
+        cache_worker_override: int | None = None,
+        on_cell_boundary=None,
+        on_cell_committed=None,
     ):
         """R55-E2: bounded CPU->GPU producer/consumer pipeline (single owner).
 
@@ -25237,6 +25360,45 @@ def _run_single(
         """
         tile = int(gpu_mapping["gpu_streaming_tile"])
         workers = int(gpu_mapping["workers_per_unit"])
+        # ZM-CACHE-PRODUCER-HOST-RECOVERY: CPU cache-preparation workers are a
+        # RUNTIME knob. A bounded producer retry (and its boundary hysteresis)
+        # may declare a STRICTLY SMALLER effective count for this attempt only;
+        # the ADMITTED mapping (and therefore the frozen plan identity/final
+        # hash) is never rewritten. The ceiling is always the admitted count.
+        workers_effective = int(workers)
+        if cache_worker_override is not None:
+            workers_effective = max(
+                1, min(int(cache_worker_override), int(workers))
+            )
+        # ZM-CACHE-PRODUCER-HOST-RECOVERY F2: the effective CPU cache worker
+        # count is resolved ONCE per Cell, BEFORE that Cell's build/reserve
+        # starts, so a boundary decision can never mutate the count underneath an
+        # already-started producer. The same memoized value is used by the
+        # producer ledger reserve and the real pool.
+        _cw_by_cell: dict[str, int] = {}
+
+        def _cache_workers_for_cell(cell_id) -> int:
+            key = "" if cell_id is None else str(cell_id)
+            if not key:
+                # R1: STATIC sizing has no Cell. Never consult the boundary hook
+                # (no phantom decision, no early rung) and never memoize an
+                # empty key.
+                return int(workers_effective)
+            cached = _cw_by_cell.get(key)
+            if cached is not None:
+                return int(cached)
+            value = int(workers_effective)
+            if on_cell_boundary is not None:
+                try:
+                    decision = on_cell_boundary(key)
+                except Exception:  # noqa: BLE001 - never fail a run on telemetry
+                    decision = None
+                if decision is not None:
+                    value = max(
+                        1, min(int(decision), int(workers))
+                    )
+            _cw_by_cell[key] = int(value)
+            return int(value)
         prefetch = int(gpu_mapping["prefetch_units"])
         # ZM-IC63: the PLAN/ADMIT selected depth, kept separately from the RUN
         # effective depth so a measured/runtime shrink is never silent.
@@ -25306,7 +25468,7 @@ def _run_single(
         gpu_cfg = replace(science_config, backend="gpu")
         _init_stack_worker(
             descs, canvas, gpu_cfg, global_gauge, global_frame_ids,
-            global_reference_frame_id, tile, workers,
+            global_reference_frame_id, tile, workers_effective,
             None, _STACK_PHASE_PROFILING,
         )
         disk_root = _r55_run_disk_root(cache_root, output_dir)
@@ -25338,8 +25500,15 @@ def _run_single(
                         }
                     elif task is not None:
                         try:
+                            # ``task[0]`` is the Cell object, not an index. The
+                            # PRODUCER position is ``producer_unit_index``; never
+                            # retain a live object in a JSON diagnostic record.
                             unit = {
-                                "producer_task_index": task[0],
+                                "producer_task_index": (
+                                    None
+                                    if unit_index is None
+                                    else int(unit_index)
+                                ),
                                 "producer_unit_index": (
                                     None
                                     if unit_index is None
@@ -25349,11 +25518,22 @@ def _run_single(
                             }
                         except Exception:
                             unit = None
+                    # ZM-CACHE-PRODUCER-HOST-RECOVERY: the OUTER unit index, the
+                    # INNER frame index and the preparation stage are DISTINCT
+                    # fields. The cache wrapper already carries the frame/stage
+                    # facts, so nothing is parsed out of a message.
+                    cache_facts = None
+                    if isinstance(
+                        exc, zhar.CachePreparationAllocationError
+                    ):
+                        cache_facts = exc.to_dict()
                     failure_capture.update(
                         {
                             "stage": str(stage),
                             "exception": exc,
                             "unit": unit,
+                            "cache": cache_facts,
+                            "attempt": int(recovery_retries),
                             "captured_at": datetime.now(
                                 timezone.utc
                             ).isoformat(),
@@ -25505,7 +25685,14 @@ def _run_single(
 
         def _produce(task, unit_index=None):
             try:
-                prepared = _prepare_stack_cell(task)
+                _cw = _cache_workers_for_cell(
+                    getattr(task[0], "cell_id", None)
+                )
+                prepared = _prepare_stack_cell(
+                    task,
+                    cache_workers=int(_cw),
+                    recovery_attempt=int(recovery_retries),
+                )
             except BaseException as exc:
                 _capture_failure(
                     "producer", exc, task=task, unit_index=unit_index
@@ -25576,17 +25763,26 @@ def _run_single(
                 if patch_area_px is not None
                 else int(gpu_decision.facts.get("worst_patch_px") or 1)
             )
+            if cell_id is None:
+                # R2: the LEDGER CEILING is sized for the ADMITTED worker ceiling,
+                # never for the current (possibly reduced) effective count — a
+                # later boundary re-increase must stay inside the ledger ceiling.
+                # This is static sizing only: no hook, no memo, no allocation,
+                # no budget increase (the caller still caps by the budget).
+                workers_for_price = int(workers)
+            else:
+                # Runtime per-Cell credit: the EFFECTIVE pool count of THAT Cell.
+                workers_for_price = int(_cache_workers_for_cell(cell_id))
             value = max(
                 int(
                     rcontract.cache_per_cell_bytes(
                         int(rcontract.PROCESS_BASELINE_BYTES),
-                        int(workers),
+                        int(workers_for_price),
                         int(zpar.cache_footprint_bytes(int(px))),
                     )
                 ),
                 2 * int(px) * (int(_channels) * 4 + 1),
             )
-            del cell_id  # kept for signature symmetry/diagnostics only
             return int(max(1, value))
 
         def _consumer_host_reserve(payload):
@@ -25679,6 +25875,17 @@ def _run_single(
         accepted_units: set[int] = set()
         accepted_lock = threading.Lock()
 
+        def _notify_cell_committed(payload):
+            """F2: one successful Cell = one boundary opportunity (cooldown)."""
+            if on_cell_committed is None:
+                return
+            try:
+                on_cell_committed(
+                    str(getattr(payload.get("cell"), "cell_id", ""))
+                )
+            except Exception:  # noqa: BLE001 - never fail a run on telemetry
+                pass
+
         def _consume_guarded(payload):
             try:
                 result = _consume(payload)
@@ -25696,6 +25903,7 @@ def _run_single(
                         )
                     except Exception:
                         pass
+                _notify_cell_committed(payload)
                 return result
             unit_index = int(payload.get("_unit_index", 0))
             cid = str((result or {}).get("cell_id", ""))
@@ -25782,6 +25990,7 @@ def _run_single(
                     pass
             with accepted_lock:
                 accepted_units.add(int(unit_index))
+            _notify_cell_committed(payload)
             # The pipeline keeps ONLY this lightweight receipt, never the
             # payload: the registry is the single owner of the arrays.
             return {
@@ -26630,6 +26839,11 @@ def _run_single(
                 cache_dir = task[3]
             if cache_dir is None:
                 return
+            if not _cache_dir_cleanup_allowed(cache_dir):
+                # The failing pool was not positively joined: a child may still
+                # be writing. Never wipe this directory; the terminal refusal
+                # reports it instead.
+                return
             if _safe_rmtree(cache_dir, None) is False:
                 raise RuntimeError(
                     "partial cache cleanup FAILED; residual cache remains at "
@@ -26705,6 +26919,31 @@ def _run_single(
                 percell_reserves=_percell_reserves,
             )
         host_budget_val = int(host_capacity)
+        # R2 EVIDENCE: the producer price the STATIC ceiling must cover, sized at
+        # the ADMITTED worker ceiling with each Cell's frozen patch geometry
+        # (never the current/reduced effective count). Published only when an
+        # override is active, so historical run blocks stay byte-identical.
+        if _percell_states:
+            _producer_price_ceiling = max(
+                (
+                    int(
+                        _producer_host_reserve(
+                            None,
+                            int(
+                                _percell_states[cid]["entry"].patch_area_px
+                            ),
+                        )
+                    )
+                    for cid in _percell_states
+                ),
+                default=int(
+                    gpu_decision.facts.get("concurrent_producer_bytes") or 1
+                ),
+            )
+        else:
+            _producer_price_ceiling = int(
+                gpu_decision.facts.get("concurrent_producer_bytes") or 1
+            )
         # ZM-HOST-OVERHEAD-TOLERANCE: an EXPLICIT bounded cumulative permit for
         # ONE active cell, granted by the policy after a fresh observation. It
         # is added to the ledger ceiling only for this attempt and is released
@@ -26841,11 +27080,45 @@ def _run_single(
             _quarantine_payload_failure(
                 exc, input_folder, progress_callback, phase="cell cache"
             )
-            # Deterministic cleanup: the pipeline already released its staged
-            # units; also clear any per-cell cache left by a failed worker.
-            for _t in tasks:
-                if _t[4] is not None:
-                    _safe_rmtree(_t[3], None)
+            # Capture + classify BEFORE any cache cleanup: the cleanup decision
+            # must never run ahead of the provenance and the JOIN proof.
+            with failure_lock:
+                _captured = dict(failure_capture)
+            _primary_exc = _captured.get("exception") or exc
+            # F3: a vetoed cache directory is a TYPED terminal refusal. It is
+            # never a host-allocation retry and never a generic CPU fallback.
+            _veto_exc = (
+                _primary_exc
+                if isinstance(_primary_exc, zhar.CacheDirJoinUnverifiedError)
+                else None
+            )
+            _cache_failure = zhar.classify_cache_preparation_failure(
+                _primary_exc
+            )
+            _pool_join_verified = (
+                True
+                if _cache_failure is None
+                else bool(_cache_failure.pool_join_verified)
+            )
+            # Deterministic, TARGETED cleanup: only the FAILING Cell's partial
+            # cache may be removed, and only with a positive join proof. Every
+            # other Cell keeps its cache — a complete/integrity-verified cache
+            # stays reusable, and no child may be writing into a directory we
+            # delete.
+            _failed_cache_dir = (
+                None if _cache_failure is None else _cache_failure.cache_dir
+            )
+            if _failed_cache_dir is not None and _pool_join_verified:
+                _vetoed = not _cache_dir_cleanup_allowed(_failed_cache_dir)
+                if not _vetoed:
+                    for _t in tasks:
+                        if _t[4] is None:
+                            continue
+                        if _cache_dir_key(_t[3]) != _cache_dir_key(
+                            _failed_cache_dir
+                        ):
+                            continue
+                        _safe_rmtree(_t[3], None)
             with tile_lock:
                 for _record in tile_state["units"]:
                     if _record.get("completed"):
@@ -26870,8 +27143,6 @@ def _run_single(
             with tile_lock:
                 tile_state["final_cause"] = str(_generic_reason)
             _generic_pipeline = pipeline.telemetry()
-            with failure_lock:
-                _captured = dict(failure_capture)
             if _captured.get("stage") == "producer":
                 _category = "producer_error"
             elif _captured.get("stage") == "consumer":
@@ -26886,24 +27157,142 @@ def _run_single(
             else:
                 _category = "pipeline_error"
             # The ORIGINAL exception captured at raise time is the primary
-            # record. The pipeline's generic wrapper (when one exists) is kept
-            # as ``surfaced_exception`` so both layers remain auditable.
-            _primary_exc = _captured.get("exception") or exc
-            _host_failure = zhar.classify_host_allocation_failure(
-                _primary_exc, allow_chain=False
-            )
+            # record (classified ABOVE, before any cleanup). The pipeline's
+            # generic wrapper (when one exists) is kept as
+            # ``surfaced_exception`` so both layers remain auditable.
+            if _cache_failure is not None:
+                _host_failure = _cache_failure.failure
+            else:
+                _host_failure = zhar.classify_host_allocation_failure(
+                    _primary_exc, allow_chain=False
+                )
             _capture_stage = _captured.get("stage")
+            _allocation_origin = (
+                zhar.ORIGIN_CACHE_PREPARATION
+                if _cache_failure is not None
+                else zhar.ORIGIN_CONSUMER_WORKSPACE
+            )
             _retry_eligible = bool(
-                _host_failure is not None and _capture_stage == "consumer"
+                _host_failure is not None
+                and (
+                    _capture_stage == "consumer"
+                    or (
+                        _capture_stage == "producer"
+                        and _cache_failure is not None
+                    )
+                )
+                # A child that was NOT positively joined may still be writing:
+                # never retry (nor clean) on a failed/unknown join.
+                and _pool_join_verified
             )
             if _host_failure is not None:
                 # ZM-HOST-OVERHEAD-TOLERANCE-RECOVERY: a REAL host allocation
                 # failure is its OWN origin. It is never relabelled as a VRAM,
-                # software-credit, disk or science failure. Only a DIRECT
-                # consumer failure is retry-eligible; a commit/accept/
-                # persistence or producer failure is terminal without a retry.
+                # software-credit, disk or science failure. A DIRECT consumer
+                # failure or a VERIFIED cache-preparation failure is retry-
+                # eligible; a commit/accept/persistence failure is terminal.
                 _generic_reason = str(_R55_HOST_ALLOCATION_FAILURE)
                 _category = "host_allocation_failure"
+            # Read-only observation at failure time: the LAST governing sample
+            # this attempt really used, plus ONE fresh READ-ONLY observation
+            # (available/commit facts) where the platform exposes them. Nothing
+            # is modified: no pagefile/swap/cgroup/OS change. A producer
+            # allocation refusal can be an OS COMMIT limit (Windows
+            # STATUS_COMMITMENT_LIMIT) rather than physical RAM exhaustion, so
+            # the commit facts are captured for future errors.
+            _last_host_facts = tile_state.get("last_host_facts")
+            # A fresh READ-ONLY observation is taken only on the platform whose
+            # commit gate can actually explain this class of refusal (Windows
+            # STATUS_COMMITMENT_LIMIT). On Linux the governing checkpoint sample
+            # already carries available/budget, and an extra observation here
+            # would change the documented sampling cadence for no commit fact.
+            _collect_fresh = zho.current_platform() == zho.PLATFORM_WINDOWS
+            try:
+                _obs_at_failure = (
+                    zho.collect_host_observation() if _collect_fresh else None
+                )
+            except Exception:  # noqa: BLE001 - diagnostics never fail the run
+                _obs_at_failure = None
+            _commit_headroom = None
+            if (
+                _obs_at_failure is not None
+                and _obs_at_failure.commit_limit_bytes is not None
+                and _obs_at_failure.committed_bytes is not None
+            ):
+                _commit_headroom = max(
+                    0,
+                    int(_obs_at_failure.commit_limit_bytes)
+                    - int(_obs_at_failure.committed_bytes),
+                )
+            _host_obs_at_failure = {
+                "status": (
+                    "unavailable_no_governing_sample"
+                    if not _last_host_facts
+                    else "last_governing_sample"
+                ),
+                "raw_available_bytes": (
+                    None
+                    if not _last_host_facts
+                    else int(_last_host_facts.get("raw_available_bytes") or 0)
+                ),
+                "budget_bytes": (
+                    None
+                    if not _last_host_facts
+                    else int(_last_host_facts.get("budget_bytes") or 0)
+                ),
+                "read_only_observation_status": (
+                    "unavailable"
+                    if _obs_at_failure is None
+                    else "fresh_sample"
+                ),
+                "read_only_observation_collected": bool(
+                    _obs_at_failure is not None
+                ),
+                "platform": (
+                    None if _obs_at_failure is None else _obs_at_failure.platform
+                ),
+                "observed_available_bytes": (
+                    None
+                    if _obs_at_failure is None
+                    else int(_obs_at_failure.available_bytes)
+                ),
+                "commit_limit_bytes": (
+                    None
+                    if _obs_at_failure is None
+                    else _obs_at_failure.commit_limit_bytes
+                ),
+                "committed_bytes": (
+                    None
+                    if _obs_at_failure is None
+                    else _obs_at_failure.committed_bytes
+                ),
+                "commit_headroom_bytes": _commit_headroom,
+                "commit_headroom_status": (
+                    "measured" if _commit_headroom is not None else "unavailable"
+                ),
+                "commit_capacity_bytes": None,
+                "paging_observed_bytes": None,
+                "paging_observed_status": "unavailable_not_measured",
+            }
+            _cache_record = (
+                None
+                if _cache_failure is None
+                else {
+                    **_cache_failure.to_dict(),
+                    # The OUTER staged-unit index (producer task position)
+                    # stays separate from the INNER frame index and the Cell.
+                    "outer_unit_index": (
+                        (_captured.get("unit") or {}).get(
+                            "producer_unit_index"
+                        )
+                    ),
+                    "producer_task_index": (
+                        (_captured.get("unit") or {}).get(
+                            "producer_task_index"
+                        )
+                    ),
+                }
+            )
             _host_recovery = (
                 None
                 if _host_failure is None
@@ -26911,6 +27300,7 @@ def _run_single(
                     "schema": zhar.SCHEMA,
                     "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
                     "origin": "host_allocation",
+                    "allocation_origin": str(_allocation_origin),
                     "failure": _host_failure.to_dict(),
                     "unit": dict(_captured.get("unit") or {}),
                     "capture_stage": _capture_stage,
@@ -26919,13 +27309,106 @@ def _run_single(
                     "attempt": int(recovery_attempt),
                     "retries_used": int(recovery_retries),
                     "cell_id": (
-                        None
-                        if recovery_cell_id is None
-                        else str(recovery_cell_id)
+                        str(_cache_failure.cell_id)
+                        if _cache_failure is not None
+                        and _cache_failure.cell_id
+                        else (
+                            None
+                            if recovery_cell_id is None
+                            else str(recovery_cell_id)
+                        )
                     ),
+                    "cache_workers": (
+                        int(
+                            _cw_by_cell.get(
+                                str(
+                                    (_captured.get("unit") or {}).get(
+                                        "cell_id"
+                                    )
+                                    or ""
+                                ),
+                                int(workers_effective),
+                            )
+                        )
+                        if _cache_failure is not None
+                        else None
+                    ),
+                    "inner_frame_index": (
+                        None
+                        if _cache_failure is None
+                        else _cache_failure.frame_index
+                    ),
+                    "inner_frame_id": (
+                        None if _cache_failure is None else _cache_failure.frame_id
+                    ),
+                    "cache_stage": (
+                        None if _cache_failure is None else _cache_failure.stage
+                    ),
+                    "cache_pool_shutdown": (
+                        None
+                        if _cache_failure is None
+                        else _cache_failure.pool_shutdown
+                    ),
+                    "cache": _cache_record,
+                    "pool_join_verified": (
+                        None
+                        if _cache_failure is None
+                        else bool(_cache_failure.pool_join_verified)
+                    ),
+                    "reason": (
+                        None
+                        if _retry_eligible
+                        or _cache_failure is None
+                        or _pool_join_verified
+                        else "pool_join_unverified"
+                    ),
+                    "host_observation_at_failure": _host_obs_at_failure,
+                    # Honest rationale for a producer-side refusal. It is NOT
+                    # a claimed cause for every case and NOT a guarantee that a
+                    # retry will succeed: fewer prepared frames lower the
+                    # simultaneous private commit, and fresh commit headroom is
+                    # still required. Per-child private commit is not measured.
+                    "commit_limit_rationale": {
+                        "possible_os_commit_limit": True,
+                        "worker_count": (
+                            None
+                            if _cache_failure is None
+                            else int(workers_effective)
+                        ),
+                        "private_commit_per_child_measured": False,
+                        "fresh_commit_headroom_required_before_rerun": True,
+                        "unconditional_overhead_loan": False,
+                        "success_guaranteed": False,
+                        "note": (
+                            "A producer allocation refusal can be an OS COMMIT "
+                            "limit rather than physical RAM exhaustion; a "
+                            "smaller cache worker set reduces simultaneous "
+                            "private commit, and a retry requires fresh "
+                            "headroom. No unconditional 2 GiB loan and no "
+                            "guaranteed allocation success."
+                        ),
+                    },
                     "paging_observed_bytes": None,
                 }
             )
+            if _veto_exc is not None:
+                # Terminal, fail-closed: no retry, no cleanup, no CPU fallback.
+                _generic_reason = str(_R55_CACHE_DIR_JOIN_UNVERIFIED)
+                _host_recovery = {
+                    "schema": zhar.SCHEMA,
+                    "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
+                    "origin": "host_allocation",
+                    "allocation_origin": zhar.ORIGIN_CACHE_PREPARATION,
+                    "exhausted": True,
+                    "retry_eligible": False,
+                    "reason": "cache_dir_join_unverified",
+                    "cell_id": (
+                        (_captured.get("unit") or {}).get("cell_id")
+                    ),
+                    "cache_dir": _veto_exc.cache_dir,
+                    "pool_join_verified": False,
+                    "paging_observed_bytes": None,
+                }
             _surfaced = None
             if _primary_exc is not exc:
                 _surfaced = _r55_exception_chain(exc)
@@ -26957,6 +27440,7 @@ def _run_single(
                     "capture_timestamp": _captured.get("captured_at"),
                     "surfaced_exception": _surfaced,
                     "host_allocation": _host_recovery,
+                    "cache_preparation": _cache_record,
                     "producer_error": _generic_pipeline.get(
                         "producer_error"
                     ),
@@ -27393,6 +27877,37 @@ def _run_single(
                 "fallback": "whole_batch_cpu_once",
             },
             "checkpoints": deterministic_checkpoints,
+            # Runtime-only evidence: the effective CPU cache worker count when
+            # it differs from the ADMITTED one. Never part of the plan hash.
+            **(
+                {}
+                if not _cw_by_cell
+                or all(int(v) == int(workers) for v in _cw_by_cell.values())
+                else {
+                    "cache_workers_effective": int(
+                        list(_cw_by_cell.values())[-1]
+                    ),
+                    "cache_workers_effective_by_cell": {
+                        str(k): int(v) for k, v in _cw_by_cell.items()
+                    },
+                }
+            ),
+            # R2: the static ledger ceiling and the ADMITTED-ceiling producer
+            # price it must cover. Runtime-only evidence for the recovery path.
+            **(
+                {}
+                if cache_worker_override is None
+                else {
+                    "cache_worker_capacity": {
+                        "override_workers": int(workers_effective),
+                        "admitted_workers": int(workers),
+                        "host_budget_bytes": int(host_budget_val),
+                        "producer_price_ceiling_bytes": int(
+                            _producer_price_ceiling
+                        ),
+                    }
+                }
+            ),
             "units": units_block,
             **(
                 {} if _percell_block is None
@@ -27582,6 +28097,24 @@ def _run_single(
             "granted_total_bytes": 0,
             "paging_permitted": False,
             "hard_capacity_bytes": None,
+            # ZM-CACHE-PRODUCER-HOST-RECOVERY: a producer-origin retry re-admits
+            # the SAME tile with a STRICTLY SMALLER cache worker set. It is kept
+            # isolated from the base mapping/bundle so later pending Cells keep
+            # the admitted depth (no permanently lowered worker set).
+            "cache_retry": None,
+            # CPU cache-preparation workers are RUNTIME knobs, never a frozen
+            # scientific identity. ``ceiling`` is the admitted count; a bounded
+            # producer retry may lower the effective count for the failing Cell
+            # and the following boundaries may recover ONE existing ladder rung
+            # at a time (never above the ceiling, never inside the same Cell).
+            "cpu_worker_ceiling": int(gpu_mapping["workers_per_unit"]),
+            "cpu_worker_current": int(gpu_mapping["workers_per_unit"]),
+            "cpu_worker_override": None,
+            "worker_boundaries": [],
+            # F2 cooldown: one boundary decision per NEWLY committed Cell.
+            "cell_success_count": 0,
+            "last_boundary_success_count": 0,
+            "cache_workers_by_cell": {},
         }
         try:
             _state["caps"] = _read_percell_shrink_caps(
@@ -27613,44 +28146,132 @@ def _run_single(
                 observed_monotonic=time.monotonic(),
             )
 
-        def _rebuild_for_retry(cell_id: str, tile_px: int) -> dict:
-            caps = zpercell.merge_shrink_cap(
-                _state["plan"], _state["caps"], cell_id, int(tile_px)
+        def _producer_pricing_facts(patch_area_px) -> dict:
+            """Trusted geometry/channel facts for a producer price.
+
+            The CHECKPOINT sample carries no geometry (that was F1: pricing then
+            fell back to 1 px). The caller MUST supply the retried/next Cell's
+            patch area from the frozen per-Cell plan, and the channel count from
+            the admitted decision. A missing geometry is an explicit refusal,
+            never a 1-pixel price.
+            """
+            px = int(patch_area_px or 0)
+            if px < 2:
+                raise zhar.HostAllocationRecoveryError(
+                    "producer pricing requires the Cell's real patch geometry, "
+                    f"got patch_area_px={px}"
+                )
+            return {
+                "worst_patch_px": int(px),
+                "channels": int(
+                    getattr(_state["decision"], "facts", {}).get("channels") or 3
+                ),
+            }
+
+        def _cache_producer_owner(worker_count: int, facts) -> int:
+            """The producer phase credit for ``worker_count`` cache workers.
+
+            EXACTLY the PLAN/APPLY expression (``concurrent_producer_bytes`` =
+            max(cache per-cell bytes, Cell-normalization working set)), evaluated
+            for another worker count. Never an interpolation and never raised
+            above the admitted ceiling by the caller.
+            """
+            worst_px = int(facts.get("worst_patch_px") or 1)
+            cache_owner = int(
+                rcontract.cache_per_cell_bytes(
+                    int(rcontract.PROCESS_BASELINE_BYTES),
+                    int(worker_count),
+                    int(zpar.cache_footprint_bytes(int(worst_px))),
+                )
             )
-            # PERSIST BEFORE EXECUTION (D3). A failure here is terminal: no
-            # retry may run with a cap that would not survive a restart.
-            _write_percell_shrink_caps(
-                _store.root,
-                plan=_state["plan"],
-                run_id=str(_store.run_id),
-                caps=caps,
+            norm_workspace = 2 * int(worst_px) * (
+                int(facts.get("channels") or 3) * 4 + 1
             )
-            new_plan = _state["plan"].with_caps(caps)
-            new_decision = zpercell.attach_percell(
-                _base_decision, new_plan
-            )
-            new_mapping = dict(_state["mapping"])
-            new_mapping["gpu_streaming_tile"] = int(
-                max(int(entry.tile_px) for entry in new_plan.entries)
-            )
+            return int(max(int(cache_owner), int(norm_workspace)))
+
+        def _rebuild_for_retry(
+            cell_id: str,
+            tile_px: int | None,
+            *,
+            origin: str = zhar.ORIGIN_CONSUMER_WORKSPACE,
+            cache_workers: int | None = None,
+            current_cache_workers: int | None = None,
+        ) -> dict:
+            _cache_origin = str(origin) == zhar.ORIGIN_CACHE_PREPARATION
+            if _cache_origin:
+                # Worker reduction — NOT a GPU tile shrink — is the relevant
+                # control for a full-frame CPU decode. The frozen per-Cell tile
+                # plan, the durable shrink caps AND the admitted mapping are left
+                # untouched: the reduced count is a RUNTIME override so the plan
+                # identity/final hash (and a later resume) cannot freeze it.
+                caps = dict(_state["caps"])
+                new_plan = _state["plan"]
+                new_decision = _state["decision"]
+                new_mapping = dict(_state["mapping"])
+            else:
+                caps = zpercell.merge_shrink_cap(
+                    _state["plan"], _state["caps"], cell_id, int(tile_px)
+                )
+                # PERSIST BEFORE EXECUTION (D3). A failure here is terminal: no
+                # retry may run with a cap that would not survive a restart.
+                _write_percell_shrink_caps(
+                    _store.root,
+                    plan=_state["plan"],
+                    run_id=str(_store.run_id),
+                    caps=caps,
+                )
+                new_plan = _state["plan"].with_caps(caps)
+                new_decision = zpercell.attach_percell(
+                    _base_decision, new_plan
+                )
+                new_mapping = dict(_state["mapping"])
+                new_mapping["gpu_streaming_tile"] = int(
+                    max(int(entry.tile_px) for entry in new_plan.entries)
+                )
             facts = _r55_run_checkpoint_sample(_retry_facts_root)
             fresh = zrt.validate_checkpoint_facts(facts)
             raw = int(fresh["host"]["raw_available_bytes"])
             budget = int(fresh["host"]["budget_bytes"])
-            new_bundle = _r55_active_gpu_apply(
-                _initial_bundle,
-                mapping=dict(new_mapping),
-                decision=new_decision,
-                stage="host_allocation_retry",
-                plan_raw_available_bytes=int(raw),
-                plan_factor_num=int(rcontract.ADMIT_FACTOR_NUM),
-                plan_factor_den=int(rcontract.ADMIT_FACTOR_DEN),
-                plan_budget_bytes=int(budget),
-            )
+            # The RETRIED CELL's own plan entry (its real patch geometry is the
+            # ONLY valid pricing input; the checkpoint sample has none).
+            _retry_entry = new_plan.entry_for(str(cell_id))
+            _cache_owner = None
+            _cache_owner_facts = None
+            if _cache_origin:
+                # EXACT producer footprint of the reduced count, evaluated with
+                # the SAME formula and the SAME geometry the RUN ledger uses.
+                _cache_owner_facts = _producer_pricing_facts(
+                    int(_retry_entry.patch_area_px)
+                )
+                _cache_owner = int(
+                    _cache_producer_owner(
+                        int(cache_workers), _cache_owner_facts
+                    )
+                )
+                new_bundle = _state["bundle"]
+            else:
+                new_bundle = _r55_active_gpu_apply(
+                    _initial_bundle,
+                    mapping=dict(new_mapping),
+                    decision=new_decision,
+                    stage="host_allocation_retry",
+                    plan_raw_available_bytes=int(raw),
+                    plan_factor_num=int(rcontract.ADMIT_FACTOR_NUM),
+                    plan_factor_den=int(rcontract.ADMIT_FACTOR_DEN),
+                    plan_budget_bytes=int(budget),
+                )
             # The RETRIED CELL's own projected peak, never another pending or
             # committed Cell's maximum. The production runtime check uses the
-            # same per-Cell context.
-            _retry_entry = new_plan.entry_for(str(cell_id))
+            # same per-Cell context. A cache-origin retry keeps the Cell's
+            # admitted tile and only reduces the worker set.
+            # A cache-origin retry keeps THIS Cell's own effective tile (the
+            # run-level mapping tile is the maximum across heterogeneous Cells
+            # and is not necessarily in this Cell's declared ladder).
+            _retry_tile = (
+                int(_retry_entry.tile_px)
+                if _cache_origin
+                else int(tile_px)
+            )
             _retry_context = _r55_percell_runtime_context(
                 new_decision, _retry_entry
             )
@@ -27658,7 +28279,7 @@ def _run_single(
                 _r55_gpu_host_aggregate_for_tile(
                     _retry_context,
                     new_bundle,
-                    int(tile_px),
+                    int(_retry_tile),
                     prefetch_units=int(new_mapping["prefetch_units"]),
                 )
             )
@@ -27677,7 +28298,8 @@ def _run_single(
                     )
                 tolerance = 0
                 paging_permitted = False
-                _state["paging_permitted"] = False
+                if not _cache_origin:
+                    _state["paging_permitted"] = False
             else:
                 if _loan.borrowed_bytes > need:
                     _loan.release(
@@ -27714,7 +28336,7 @@ def _run_single(
                                     _attempts_by_cell.get(str(cell_id), 0)
                                 ),
                                 "cell_id": str(cell_id),
-                                "tile_px": int(tile_px),
+                                "tile_px": int(_retry_tile),
                                 "fresh_raw_available_bytes": int(raw),
                                 "fresh_budget_bytes": int(budget),
                                 "aggregate_bytes": int(aggregate),
@@ -27736,11 +28358,63 @@ def _run_single(
                         hard_facts["decision_hard_capacity_bytes"] = int(
                             credit.hard_capacity_bytes
                         )
-                _state["paging_permitted"] = bool(paging_permitted)
+                if not _cache_origin:
+                    _state["paging_permitted"] = bool(paging_permitted)
             # EXPLICIT real re-admission of the RETRIED CELL: the projected
             # peak must fit the fresh soft budget + the bounded granted loan,
             # AND the absolute observed hard capacity (when paging/commit facts
             # are required). A plan that only fits by `replace` is refused.
+            _commit_gate_used = False
+            if _cache_origin and _cache_owner is not None:
+                # EXPLICIT producer-phase re-admission under the FRESH capacity:
+                # the reduced cache worker set must fit the fresh soft budget and
+                # the observed hard capacity. A platform that exposes a COMMIT
+                # gate (Windows STATUS_COMMITMENT_LIMIT class) is ALWAYS held to
+                # the observed commit headroom — no tolerance is needed for that
+                # check and no unconditional 2 GiB loan is assumed.
+                _commit_gate_used = (
+                    hard_facts.get("commit_capacity_bytes") is not None
+                )
+                _soft = int(budget) + int(tolerance)
+                if int(_cache_owner) > int(_soft) or (
+                    (_commit_gate_used or int(tolerance) > 0)
+                    and (
+                        hard_capacity is None
+                        or int(_cache_owner) > int(hard_capacity)
+                    )
+                ):
+                    raise _R55GpuFallback(
+                        _R55_HOST_OVERHEAD_REFUSED,
+                        "reduced cache worker set still does not fit the fresh "
+                        f"capacity: producer={_cache_owner} "
+                        f"soft={_soft} hard={hard_capacity}",
+                        telemetry={
+                            "host_allocation_recovery": {
+                                "schema": zhar.SCHEMA,
+                                "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
+                                "origin": "host_overhead_policy",
+                                "allocation_origin": str(origin),
+                                "exhausted": True,
+                                "retry_eligible": False,
+                                "reason": "cache_producer_does_not_fit_fresh_capacity",
+                                "cell_id": str(cell_id),
+                                "tile_px": int(_retry_tile),
+                                "cache_workers": int(cache_workers),
+                                "producer_owner_bytes": int(_cache_owner),
+                                "producer_patch_area_px": int(
+                                    _cache_owner_facts["worst_patch_px"]
+                                ),
+                                "producer_channels": int(
+                                    _cache_owner_facts["channels"]
+                                ),
+                                "fresh_budget_bytes": int(budget),
+                                "hard_capacity_bytes": hard_capacity,
+                                "hard_capacity_facts": dict(hard_facts),
+                                "commit_gate_used": bool(_commit_gate_used),
+                                "paging_observed_bytes": None,
+                            },
+                        },
+                    )
             soft_ceiling = int(budget) + int(tolerance)
             if int(aggregate) > int(soft_ceiling):
                 raise _R55GpuFallback(
@@ -27756,7 +28430,7 @@ def _run_single(
                             "exhausted": True,
                             "retry_eligible": False,
                             "cell_id": str(cell_id),
-                            "tile_px": int(tile_px),
+                            "tile_px": int(_retry_tile),
                             "aggregate_bytes": int(aggregate),
                             "soft_ceiling_bytes": int(soft_ceiling),
                             "paging_observed_bytes": None,
@@ -27782,7 +28456,7 @@ def _run_single(
                             "exhausted": True,
                             "retry_eligible": False,
                             "cell_id": str(cell_id),
-                            "tile_px": int(tile_px),
+                            "tile_px": int(_retry_tile),
                             "aggregate_bytes": int(aggregate),
                             "hard_capacity_bytes": hard_capacity,
                             "hard_capacity_facts": dict(hard_facts),
@@ -27790,22 +28464,67 @@ def _run_single(
                         },
                     },
                 )
-            _state["hard_capacity_bytes"] = hard_capacity
-            _state.update(
-                {
-                    "plan": new_plan,
-                    "caps": caps,
-                    "decision": new_decision,
-                    "mapping": new_mapping,
+            _retry_credit = None if credit is None else credit.to_dict()
+            if _cache_origin:
+                # The retry attempt is the ONLY consumer of this mapping. The
+                # base plan/mapping stay unchanged so later pending Cells keep
+                # the admitted depth (no global worker reduction).
+                _state["cache_retry"] = {
+                    "cell_id": str(cell_id),
+                    # ADMITTED mapping/bundle: the reduced count travels as an
+                    # explicit runtime override, never as a mapping rewrite.
+                    "mapping": dict(new_mapping),
                     "bundle": new_bundle,
-                    "tile": int(tile_px),
+                    "target_tile": int(_retry_tile),
                     "tolerance": int(tolerance),
-                    "credit": None if credit is None else credit.to_dict(),
+                    "hard_capacity_bytes": hard_capacity,
+                    "paging_permitted": bool(paging_permitted),
+                    "cache_workers": max(1, int(cache_workers)),
+                    "credit": _retry_credit,
                 }
-            )
+            else:
+                _state["hard_capacity_bytes"] = hard_capacity
+                _state.update(
+                    {
+                        "plan": new_plan,
+                        "caps": caps,
+                        "decision": new_decision,
+                        "mapping": new_mapping,
+                        "bundle": new_bundle,
+                        "tile": int(tile_px),
+                        "tolerance": int(tolerance),
+                        "credit": _retry_credit,
+                    }
+                )
             return {
                 "cell_id": str(cell_id),
-                "tile_px": int(tile_px),
+                "tile_px": int(_retry_tile),
+                "origin": str(origin),
+                "producer_owner_bytes": (
+                    None if _cache_owner is None else int(_cache_owner)
+                ),
+                "producer_patch_area_px": (
+                    None
+                    if _cache_owner_facts is None
+                    else int(_cache_owner_facts["worst_patch_px"])
+                ),
+                "producer_channels": (
+                    None
+                    if _cache_owner_facts is None
+                    else int(_cache_owner_facts["channels"])
+                ),
+                "cache_workers_from": (
+                    int(
+                        current_cache_workers
+                        if current_cache_workers is not None
+                        else _state["mapping"]["workers_per_unit"]
+                    )
+                    if _cache_origin
+                    else None
+                ),
+                "cache_workers_to": (
+                    max(1, int(cache_workers)) if _cache_origin else None
+                ),
                 "fresh_raw_available_bytes": int(raw),
                 "fresh_budget_bytes": int(budget),
                 "aggregate_bytes": int(aggregate),
@@ -27817,6 +28536,179 @@ def _run_single(
                 "credit": None if credit is None else credit.to_dict(),
             }
 
+        def _cpu_worker_boundary_recovery(patch_area_px=None) -> dict:
+            """ONE existing ladder rung up at a Cell boundary (hysteresis).
+
+            Called only AFTER a Cell that ran with a reduced cache worker set
+            really succeeded. It re-evaluates the SAME fresh host model
+            PLAN/ADMIT/RUN use (fresh checkpoint sample + the existing
+            commit/page capacity helper + the exact producer footprint formula)
+            and raises the effective count by exactly ONE rung of the existing
+            descending worker ladder. It never grows inside the failing Cell,
+            never above the admitted ceiling, never forces a grow and is never
+            persisted as a scientific identity.
+            """
+            ceiling = int(_state["cpu_worker_ceiling"])
+            current = int(_state["cpu_worker_current"])
+            record = {
+                "schema": zhar.SCHEMA,
+                "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
+                "origin": "cpu_worker_boundary",
+                "ceiling_workers": int(ceiling),
+                "effective_workers_before": int(current),
+                "effective_workers_after": int(current),
+                "decision": "hold",
+                "reason": None,
+                "fresh": None,
+                "within_cell_growth": False,
+            }
+            if current >= ceiling:
+                record["reason"] = "already_at_admitted_ceiling"
+                return record
+            higher = [
+                int(w)
+                for w in _r55_worker_ladder(ceiling)
+                if int(current) < int(w) <= int(ceiling)
+            ]
+            if not higher:
+                record["reason"] = "no_higher_ladder_rung"
+                return record
+            # EXACTLY one rung above the current effective count.
+            target = int(min(higher))
+            # Price the NEXT Cell when its geometry is known; otherwise the
+            # admitted WORST patch (conservative by construction: over-prices,
+            # never under-prices). There is NO 1-pixel fallback.
+            if patch_area_px is not None and int(patch_area_px) >= 2:
+                pricing = _producer_pricing_facts(int(patch_area_px))
+                pricing_source = "next_cell_plan_patch_area"
+            else:
+                _worst_px = int(
+                    getattr(_state["decision"], "facts", {}).get(
+                        "worst_patch_px"
+                    )
+                    or 0
+                )
+                if _worst_px < 2:
+                    record["reason"] = "geometry_unavailable"
+                    return record
+                pricing = _producer_pricing_facts(_worst_px)
+                pricing_source = "admitted_worst_patch_conservative"
+            sample = _r55_run_checkpoint_sample(_retry_facts_root)
+            fresh = zrt.validate_checkpoint_facts(sample)
+            raw = int(fresh["host"]["raw_available_bytes"])
+            budget = int(fresh["host"]["budget_bytes"])
+            owner = int(_cache_producer_owner(int(target), pricing))
+            obs = _fresh_observation_or_none(int(raw))
+            hard, hard_facts = zho.effective_hard_capacity_bytes(
+                obs, demand_bytes=int(owner)
+            )
+            _commit_headroom = None
+            if (
+                obs is not None
+                and obs.commit_limit_bytes is not None
+                and obs.committed_bytes is not None
+            ):
+                _commit_headroom = max(
+                    0,
+                    int(obs.commit_limit_bytes) - int(obs.committed_bytes),
+                )
+            record["fresh"] = {
+                "target_workers": int(target),
+                "pricing_source": str(pricing_source),
+                "producer_patch_area_px": int(pricing["worst_patch_px"]),
+                "producer_channels": int(pricing["channels"]),
+                "raw_available_bytes": int(raw),
+                "budget_bytes": int(budget),
+                "producer_owner_bytes": int(owner),
+                "hard_capacity_bytes": hard,
+                "hard_capacity_facts": dict(hard_facts),
+                "commit_limit_bytes": (
+                    None if obs is None else obs.commit_limit_bytes
+                ),
+                "committed_bytes": (
+                    None if obs is None else obs.committed_bytes
+                ),
+                "commit_headroom_bytes": _commit_headroom,
+                "commit_headroom_status": (
+                    "measured" if _commit_headroom is not None else "unavailable"
+                ),
+                "commit_gate_used": (
+                    hard_facts.get("commit_capacity_bytes") is not None
+                ),
+                "observation_status": (
+                    "unavailable" if obs is None else "fresh_sample"
+                ),
+                "paging_observed_bytes": None,
+            }
+            if obs is None:
+                record["reason"] = "host_observation_unavailable"
+                return record
+            if int(owner) > int(budget):
+                record["reason"] = "producer_does_not_fit_fresh_budget"
+                return record
+            if hard is None:
+                record["reason"] = "hard_capacity_unavailable"
+                return record
+            if int(owner) > int(hard):
+                record["reason"] = "producer_does_not_fit_hard_capacity"
+                return record
+            # Runtime-only re-increase: the ADMITTED mapping/plan identity is
+            # untouched; only the effective worker count for the remaining
+            # Cells changes (and the RUN ledger reprices its producer credit).
+            _state.update(
+                {
+                    "cpu_worker_current": int(target),
+                    "cpu_worker_override": int(target),
+                }
+            )
+            record.update(
+                {
+                    "decision": "raise_one_rung",
+                    "reason": "fresh_capacity_available",
+                    "effective_workers_after": int(target),
+                }
+            )
+            return record
+
+        def _note_cell_committed(cell_id) -> None:
+            """Count ONE newly durable Cell (the boundary cooldown unit)."""
+            if not cell_id:
+                return
+            _state["cell_success_count"] = int(
+                _state.get("cell_success_count", 0)
+            ) + 1
+
+        def _cell_patch_area(cell_id):
+            try:
+                return int(
+                    _state["plan"].entry_for(str(cell_id)).patch_area_px
+                )
+            except Exception:  # noqa: BLE001 - conservative fallback in caller
+                return None
+
+        def _cell_boundary_workers(cell_id):
+            """Resolve the effective cache worker count for ONE Cell.
+
+            Called ONCE per Cell, BEFORE its reserve/build starts (memoized in
+            the run). A boundary decision needs at least ONE newly committed
+            Cell since the previous decision (cooldown), so it can never grow
+            inside the failing Cell, never yo-yo, and recovers at most ONE
+            existing ladder rung each time. When the fresh capacity refuses, the
+            count is HELD and the NEXT Cell re-evaluates it (so a later pressure
+            release can recover again).
+            """
+            current = int(_state["cpu_worker_current"])
+            committed = int(_state.get("cell_success_count", 0))
+            if committed <= int(_state.get("last_boundary_success_count", 0)):
+                return int(current)
+            boundary = _cpu_worker_boundary_recovery(
+                patch_area_px=_cell_patch_area(cell_id)
+            )
+            _state["worker_boundaries"].append(boundary)
+            if boundary.get("decision") == "raise_one_rung":
+                _state["last_boundary_success_count"] = int(committed)
+            return int(_state["cpu_worker_current"])
+
         def _attempt() -> tuple:
             if _state.get("retry_cell"):
                 # The tolerance is for the ONE retried active cell only. Stack
@@ -27824,24 +28716,56 @@ def _run_single(
                 # pending Cells run under the NORMAL fresh admission.
                 _retry_cell = str(_state["retry_cell"])
                 _retries_used = int(_attempts_by_cell.get(_retry_cell, 0))
+                _cache_retry = _state.get("cache_retry")
                 try:
-                    retried = _run_r55_active_gpu_units(
-                        gpu_bundle=_state["bundle"],
-                        gpu_mapping=dict(_state["mapping"]),
-                        gpu_decision=_state["decision"],
-                        gpu_candidate=_state["candidate"],
-                        unit_progress=unit_progress,
-                        result_registry=result_registry,
-                        pending_cell_ids=[_retry_cell],
-                        host_tolerance_bytes=int(_state["tolerance"]),
-                        host_hard_capacity_bytes=_state.get(
-                            "hard_capacity_bytes"
-                        ),
-                        recovery_attempt=int(_retries_used),
-                        recovery_retries=int(_retries_used),
-                        recovery_cell_id=_retry_cell,
-                        allow_partial_completion=True,
-                    )
+                    if _cache_retry is not None:
+                        # Producer (cache preparation) origin: re-admit THIS
+                        # Cell at its admitted tile with a STRICTLY smaller
+                        # EFFECTIVE cache worker count (a runtime override; the
+                        # admitted mapping/plan identity stay untouched).
+                        retried = _run_r55_active_gpu_units(
+                            gpu_bundle=_cache_retry["bundle"],
+                            gpu_mapping=dict(_cache_retry["mapping"]),
+                            gpu_decision=_state["decision"],
+                            gpu_candidate=_state["candidate"],
+                            unit_progress=unit_progress,
+                            result_registry=result_registry,
+                            pending_cell_ids=[_retry_cell],
+                            host_tolerance_bytes=int(
+                                _cache_retry["tolerance"]
+                            ),
+                            host_hard_capacity_bytes=_cache_retry.get(
+                                "hard_capacity_bytes"
+                            ),
+                            recovery_attempt=int(_retries_used),
+                            recovery_retries=int(_retries_used),
+                            recovery_cell_id=_retry_cell,
+                            allow_partial_completion=True,
+                            cache_worker_override=int(
+                                _cache_retry["cache_workers"]
+                            ),
+                            # The retried Cell NEVER grows: no boundary hook for
+                            # this single-Cell attempt, only the commit notice.
+                            on_cell_committed=_note_cell_committed,
+                        )
+                    else:
+                        retried = _run_r55_active_gpu_units(
+                            gpu_bundle=_state["bundle"],
+                            gpu_mapping=dict(_state["mapping"]),
+                            gpu_decision=_state["decision"],
+                            gpu_candidate=_state["candidate"],
+                            unit_progress=unit_progress,
+                            result_registry=result_registry,
+                            pending_cell_ids=[_retry_cell],
+                            host_tolerance_bytes=int(_state["tolerance"]),
+                            host_hard_capacity_bytes=_state.get(
+                                "hard_capacity_bytes"
+                            ),
+                            recovery_attempt=int(_retries_used),
+                            recovery_retries=int(_retries_used),
+                            recovery_cell_id=_retry_cell,
+                            allow_partial_completion=True,
+                        )
                 except _R55GpuFallback as retry_gate_exc:
                     _tel = dict(retry_gate_exc.telemetry or {})
                     _rec = dict(
@@ -27882,6 +28806,9 @@ def _run_single(
                 _state["hard_capacity_bytes"] = None
                 _state["paging_permitted"] = False
                 _state["retry_cell"] = None
+                # Clear the producer retry plan BEFORE the remaining pending
+                # Cells run under the NORMAL admitted mapping.
+                _state["cache_retry"] = None
                 if result_registry is not None:
                     try:
                         snapshot = result_registry.snapshot()
@@ -27890,6 +28817,14 @@ def _run_single(
                             _state["pending"] = [str(x) for x in pending]
                     except Exception:
                         pass
+                # The failing Cell is durable now: it must NEVER be re-executed
+                # at the (possibly raised) boundary count.
+                _state["pending"] = [
+                    c for c in (_state["pending"] or []) if c != _retry_cell
+                ]
+                # The reduced count stays for the NEXT Cell; the per-Cell
+                # boundary hook below re-evaluates it before every following
+                # build (one rung per newly committed Cell).
                 return _run_r55_active_gpu_units(
                     gpu_bundle=_state["bundle"],
                     gpu_mapping=dict(_state["mapping"]),
@@ -27899,6 +28834,13 @@ def _run_single(
                     result_registry=result_registry,
                     pending_cell_ids=_state["pending"],
                     host_tolerance_bytes=0,
+                    # Boundary hysteresis result for the remaining Cells (None
+                    # = the admitted count; never above it).
+                    cache_worker_override=_state.get("cpu_worker_override"),
+                    # F2: evaluate ONE boundary rung per newly committed Cell,
+                    # priced with that Cell's own patch geometry.
+                    on_cell_boundary=_cell_boundary_workers,
+                    on_cell_committed=_note_cell_committed,
                 )
             return _run_r55_active_gpu_units(
                 gpu_bundle=_state["bundle"],
@@ -27943,9 +28885,20 @@ def _run_single(
                         if recovery.get("executed_tile_px") is not None
                         else unit.get("tile_px")
                     )
+                    _allocation_origin = str(
+                        recovery.get("allocation_origin")
+                        or zhar.ORIGIN_CONSUMER_WORKSPACE
+                    )
                     eligible = bool(
                         recovery.get("retry_eligible") is True
-                        and recovery.get("capture_stage") == "consumer"
+                        and (
+                            recovery.get("capture_stage") == "consumer"
+                            or (
+                                recovery.get("capture_stage") == "producer"
+                                and _allocation_origin
+                                == zhar.ORIGIN_CACHE_PREPARATION
+                            )
+                        )
                     )
                     # R2: detach the failed attempt's traceback/cause frames
                     # BEFORE the governing observation and re-admission. The
@@ -28073,18 +29026,56 @@ def _run_single(
                         .declared_ladder
                     )
                     used_for_cell = int(_attempts_by_cell.get(str(cell_id), 0))
-                    try:
-                        step = zhar.plan_decreasing_retry(
-                            current_tile_px=int(_state["tile"]),
-                            executed_tile_px=(
-                                None if executed is None else int(executed)
-                            ),
-                            ladder=ladder,
-                            attempts_used=int(used_for_cell),
+                    _cache_origin_retry = bool(
+                        _allocation_origin == zhar.ORIGIN_CACHE_PREPARATION
+                        and recovery.get("capture_stage") == "producer"
+                    )
+                    _cache_workers_current = recovery.get("cache_workers")
+                    _worker_step = None
+                    if _cache_origin_retry and _cache_workers_current is None:
+                        # No verified worker count: never guess a reduction.
+                        terminal = dict(recovery)
+                        terminal.update(
+                            {
+                                "exhausted": True,
+                                "retry_eligible": False,
+                                "failure": failure_dict,
+                                "capture_unit": unit,
+                                "cell_id": str(cell_id) if cell_id else None,
+                                "reason": "cache_worker_count_unknown",
+                                "paging_observed_bytes": None,
+                            }
                         )
+                        exc.telemetry = {
+                            **telemetry,
+                            "host_allocation_recovery": terminal,
+                        }
+                        zhar.release_exception_references(exc)
+                        gc.collect()
+                        raise
+                    try:
+                        if _cache_origin_retry:
+                            # Producer control: STRICTLY FEWER cache workers
+                            # for the SAME pending Cell/tile. The per-Cell
+                            # retry counter is SHARED with the consumer origin.
+                            _worker_step = zhar.plan_worker_reduction(
+                                current_workers=int(_cache_workers_current),
+                                attempts_used=int(used_for_cell),
+                            )
+                            step = None
+                        else:
+                            step = zhar.plan_decreasing_retry(
+                                current_tile_px=int(_state["tile"]),
+                                executed_tile_px=(
+                                    None if executed is None else int(executed)
+                                ),
+                                ladder=ladder,
+                                attempts_used=int(used_for_cell),
+                            )
                     except (
                         zhar.RetryExhaustedError,
                         zhar.RetryFloorError,
+                        zhar.RetryWorkerFloorError,
                     ) as retry_exc:
                         exc.telemetry = {
                             **telemetry,
@@ -28092,11 +29083,24 @@ def _run_single(
                                 "schema": zhar.SCHEMA,
                                 "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
                                 "origin": "host_allocation",
+                                "allocation_origin": str(_allocation_origin),
                                 "exhausted": True,
                                 "retry_eligible": False,
+                                "reason": (
+                                    "cache_worker_floor_or_quota"
+                                    if _cache_origin_retry
+                                    else "tile_floor_or_quota"
+                                ),
+                                "retry_error_type": type(retry_exc).__name__,
+                                "retry_error_message": str(retry_exc),
                                 "failure": failure_dict,
                                 "cell_id": str(cell_id),
                                 "executed_tile_px": executed,
+                                "cache_workers": recovery.get("cache_workers"),
+                                "inner_frame_index": recovery.get(
+                                    "inner_frame_index"
+                                ),
+                                "cache_stage": recovery.get("cache_stage"),
                                 "attempts_used": int(used_for_cell),
                                 "retries_by_cell": dict(_attempts_by_cell),
                                 "attempts": list(_attempt_records),
@@ -28105,13 +29109,29 @@ def _run_single(
                         }
                         zhar.release_exception_references(exc)
                         gc.collect()
-                        raise
+                        # Re-raise the ORIGINAL failure (now annotated as
+                        # exhausted). A bare ``raise`` here would leak the
+                        # planning refusal (RetryExhaustedError/FloorError)
+                        # instead of the typed bounded refusal the caller's
+                        # terminal guard consumes.
+                        raise exc
                     _attempts_by_cell[str(cell_id)] = used_for_cell + 1
                     _attempts_total += 1
                     try:
-                        retry_record = _rebuild_for_retry(
-                            str(cell_id), int(step.to_tile_px)
-                        )
+                        if _cache_origin_retry:
+                            retry_record = _rebuild_for_retry(
+                                str(cell_id),
+                                None,
+                                origin=zhar.ORIGIN_CACHE_PREPARATION,
+                                cache_workers=int(_worker_step.to_workers),
+                                current_cache_workers=int(
+                                    _cache_workers_current
+                                ),
+                            )
+                        else:
+                            retry_record = _rebuild_for_retry(
+                                str(cell_id), int(step.to_tile_px)
+                            )
                     except _R55GpuFallback as rebuild_exc:
                         rebuild_exc.telemetry = {
                             **(rebuild_exc.telemetry or {}),
@@ -28154,15 +29174,64 @@ def _run_single(
                             },
                         ) from persist_exc
                     _state["retry_cell"] = str(cell_id)
+                    if _cache_origin_retry:
+                        # The effective CPU worker count for the NEXT Cells
+                        # stays at the reduced value; a successful Cell
+                        # boundary may recover one ladder rung (never here, and
+                        # never inside this failing Cell).
+                        _state["cpu_worker_current"] = int(
+                            _worker_step.to_workers
+                        )
+                        _state["cpu_worker_override"] = int(
+                            _worker_step.to_workers
+                        )
                     _attempt_records.append(
                         {
                             "attempt": int(used_for_cell) + 1,
                             "cell_id": str(cell_id),
-                            "from_tile_px": int(step.from_tile_px),
-                            "to_tile_px": int(step.to_tile_px),
+                            "origin": str(_allocation_origin),
+                            "from_tile_px": int(
+                                retry_record["tile_px"]
+                                if _cache_origin_retry
+                                else step.from_tile_px
+                            ),
+                            "to_tile_px": int(
+                                retry_record["tile_px"]
+                                if _cache_origin_retry
+                                else step.to_tile_px
+                            ),
+                            "from_cache_workers": (
+                                int(_worker_step.from_workers)
+                                if _cache_origin_retry
+                                else None
+                            ),
+                            "to_cache_workers": (
+                                int(_worker_step.to_workers)
+                                if _cache_origin_retry
+                                else None
+                            ),
+                            "inner_frame_index": recovery.get(
+                                "inner_frame_index"
+                            ),
+                            "inner_frame_id": recovery.get("inner_frame_id"),
+                            "cache_stage": recovery.get("cache_stage"),
+                            "cache_workers_attempted": recovery.get(
+                                "cache_workers"
+                            ),
+                            "cache_pool_shutdown": recovery.get(
+                                "cache_pool_shutdown"
+                            ),
+                            "producer_task_index": (
+                                recovery.get("cache") or {}
+                            ).get("producer_task_index"),
+                            "outer_unit_index": (
+                                recovery.get("cache") or {}
+                            ).get("outer_unit_index"),
                             "failure": failure_dict,
                             "fresh": retry_record,
-                            "cap_persisted_before_execution": True,
+                            "cap_persisted_before_execution": bool(
+                                not _cache_origin_retry
+                            ),
                         }
                     )
                     if result_registry is not None:
@@ -28217,6 +29286,32 @@ def _run_single(
                         "paging_permitted": bool(paging_permitted),
                         "paging_observed_bytes": None,
                         "cpu_fallback": False,
+                        # Truthful per-Cell cache worker evidence for the retried
+                        # Cells only (the base mapping keeps the admitted depth).
+                        "cache_workers_by_cell": {
+                            str(item["cell_id"]): int(
+                                item["to_cache_workers"]
+                            )
+                            for item in _attempt_records
+                            if item.get("to_cache_workers") is not None
+                        },
+                        "allocation_origins_by_cell": {
+                            str(item["cell_id"]): str(item.get("origin"))
+                            for item in _attempt_records
+                        },
+                        # CPU cache workers are runtime knobs: the admitted
+                        # ceiling, the effective count and every boundary
+                        # decision are published; none is a scientific identity.
+                        "cpu_worker_ceiling": int(
+                            _state["cpu_worker_ceiling"]
+                        ),
+                        "cpu_worker_effective": int(
+                            _state["cpu_worker_current"]
+                        ),
+                        "cpu_worker_boundaries": list(
+                            _state["worker_boundaries"]
+                        ),
+                        "cpu_worker_within_cell_growth": False,
                     }
                     meta["host_allocation_recovery"] = record
                     telemetry_out["host_allocation_recovery"] = record
