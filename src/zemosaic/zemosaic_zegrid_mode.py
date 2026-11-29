@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import gc
 import hashlib
 import json
 import logging
@@ -123,6 +124,8 @@ from .core.zegrid import geometry as zg
 from .core.zegrid import gpu as zgpu
 from .core.zegrid import gpu_external as zgex
 from .core.zegrid import gpu_readiness as zgr
+from .core.zegrid import host_allocation_recovery as zhar
+from .core.zegrid import host_overhead as zho
 from .core.zegrid import storage_profile as zsp
 from .core.zegrid import rejection_sink as zrej
 from .core.zegrid import gpu_memory as zgm
@@ -13767,6 +13770,18 @@ def _r55_active_decide(
 
 _R55E2_GPU_MISSION = "ZM-ZEGRID-R55-E2-ACTIVE-GPU-PREFETCH-20261024"
 _R55E2_PREFETCH_LADDER = (0, 1, 2, 3, 4)
+
+#: ZM-HOST-OVERHEAD-TOLERANCE-RECOVERY: bounded, same-cell host-allocation
+#: recovery after a REAL NumPy/builtin host allocation failure. The reason is
+#: deliberately distinct from a VRAM refusal, a software credit refusal and a
+#: durable-commit failure.
+_R55_HOST_ALLOCATION_RECOVERY_MISSION = (
+    "ZM-HOST-OVERHEAD-TOLERANCE-RECOVERY-20261129"
+)
+_R55_HOST_ALLOCATION_FAILURE = "R55_HOST_ALLOCATION_FAILURE"
+_R55_HOST_ALLOCATION_EXHAUSTED = "R55_HOST_ALLOCATION_RECOVERY_EXHAUSTED"
+_R55_HOST_OVERHEAD_REFUSED = "R55_HOST_OVERHEAD_CREDIT_REFUSED"
+_R55_STORE_STATE_AMBIGUOUS = "R55_STORE_STATE_AMBIGUOUS"
 _R55E2_PREFETCH_DEFAULT = 2
 
 #: ZM-ZEGRID-R56-BOUNDED-PREFETCH: MEASUREMENT-ONLY prefetch cap.
@@ -16933,9 +16948,14 @@ def _r55_runtime_tile_check(
     host_budget_bytes: int,
     bundle,
     prefetch_units=None,
+    host_tolerance_bytes: int = 0,
+    host_hard_capacity_bytes: int | None = None,
 ) -> dict:
     """Evaluate ONE tile against the CURRENT facts (device AND exact host)."""
     tile = int(tile)
+    tolerance = int(host_tolerance_bytes)
+    if tolerance < 0:
+        raise ValueError("host_tolerance_bytes must be >= 0")
     peer = decision.device_peak_bytes_by_tile
     peak = int(peer[tile])
     vram = zgr.fresh_vram_revalidation(
@@ -16950,7 +16970,13 @@ def _r55_runtime_tile_check(
         )
     )
     device_ok = vram.action != "fallback_cpu"
-    host_ok = aggregate <= int(host_budget_bytes)
+    soft_ceiling = int(host_budget_bytes) + int(tolerance)
+    hard_ok = (
+        True
+        if host_hard_capacity_bytes is None
+        else aggregate <= int(host_hard_capacity_bytes)
+    )
+    host_ok = aggregate <= soft_ceiling and hard_ok
     return {
         "tile_px": int(tile),
         "device_peak_bytes": peak,
@@ -16960,8 +16986,16 @@ def _r55_runtime_tile_check(
         "vram_reason_code": str(vram.reason_code),
         "host_aggregate_bytes": aggregate,
         "host_budget_bytes": int(host_budget_bytes),
+        "host_tolerance_bytes": int(tolerance),
+        "host_soft_ceiling_bytes": int(soft_ceiling),
+        "host_hard_capacity_bytes": (
+            None
+            if host_hard_capacity_bytes is None
+            else int(host_hard_capacity_bytes)
+        ),
         "device_ok": bool(device_ok),
         "host_ok": bool(host_ok),
+        "host_hard_ok": bool(hard_ok),
         "eligible": bool(device_ok and host_ok),
     }
 
@@ -16974,6 +17008,8 @@ def _r55_runtime_tile_walk(
     host_budget_bytes: int,
     bundle,
     prefetch_units=None,
+    host_tolerance_bytes: int = 0,
+    host_hard_capacity_bytes: int | None = None,
 ) -> tuple[list[dict], int | None]:
     """Strictly SMALLER rungs of the admitted ladder, descending.
 
@@ -16997,6 +17033,8 @@ def _r55_runtime_tile_walk(
             # F1: the RUN check must price the ADMITTED depth (p0 after an
             # admission shrink), never the original PLAN choice.
             prefetch_units=prefetch_units,
+            host_tolerance_bytes=int(host_tolerance_bytes),
+            host_hard_capacity_bytes=host_hard_capacity_bytes,
         )
         attempts.append(attempt)
         if attempt["eligible"]:
@@ -25181,7 +25219,13 @@ def _run_single(
 
     def _run_r55_active_gpu_units(
         *, gpu_bundle, gpu_mapping, gpu_decision, gpu_candidate=None,
-        unit_progress=None, result_registry=None, pending_cell_ids=None
+        unit_progress=None, result_registry=None, pending_cell_ids=None,
+        host_tolerance_bytes: int = 0,
+        host_hard_capacity_bytes: int | None = None,
+        recovery_attempt: int = 0,
+        recovery_retries: int = 0,
+        recovery_cell_id: str | None = None,
+        allow_partial_completion: bool = False,
     ):
         """R55-E2: bounded CPU->GPU producer/consumer pipeline (single owner).
 
@@ -25864,6 +25908,102 @@ def _run_single(
             else:
                 tile_now = _current_tile()
             _run_mapping = _current_mapping()
+            # R1: the retry cache build can take minutes. Re-observe the
+            # physical + commit/cgroup/swap facts AT CONSUMPTION, recompute the
+            # hard/reserve model and re-validate the EXISTING approved loan
+            # against the FULL projected peak. The cached hard value from the
+            # rebuild never governs a delayed execution.
+            _host_hard_for_unit = host_hard_capacity_bytes
+            _host_refresh = None
+            if _host_tolerance > 0 and not payload.get("_empty_unit"):
+                _fresh_obs = zho.collect_host_observation()
+                if _fresh_obs is not None:
+                    _fresh_obs = replace(
+                        _fresh_obs,
+                        available_bytes=min(
+                            int(_fresh_obs.available_bytes), int(raw)
+                        ),
+                        observed_monotonic=time.monotonic(),
+                    )
+                _fresh_aggregate = int(
+                    _r55_gpu_host_aggregate_for_tile(
+                        _unit_decision,
+                        _gpu_current_bundle(),
+                        int(tile_now),
+                        prefetch_units=int(_run_mapping["prefetch_units"]),
+                    )
+                )
+                _fresh_hard, _fresh_hard_facts = (
+                    (None, {})
+                    if _fresh_obs is None
+                    else zho.effective_hard_capacity_bytes(
+                        _fresh_obs, demand_bytes=int(_fresh_aggregate)
+                    )
+                )
+                _fresh_probe = (
+                    None
+                    if _fresh_obs is None
+                    else zho.HostOverheadPolicy().evaluate(
+                        _fresh_obs,
+                        int(_host_tolerance),
+                        borrowed_bytes=0,
+                        base_bytes=int(budget),
+                        now=time.monotonic(),
+                    )
+                )
+                _fresh_ok = bool(
+                    _fresh_obs is not None
+                    and _fresh_hard is not None
+                    and _fresh_probe is not None
+                    and _fresh_probe.granted
+                    and int(_fresh_aggregate) <= int(_fresh_hard)
+                    and int(_fresh_aggregate)
+                    <= int(budget) + int(_host_tolerance)
+                )
+                _host_refresh = {
+                    "schema": "zegrid-host-overhead-fresh-consume-v1",
+                    "aggregate_bytes": int(_fresh_aggregate),
+                    "fresh_budget_bytes": int(budget),
+                    "approved_loan_bytes": int(_host_tolerance),
+                    "hard_capacity_bytes": _fresh_hard,
+                    "hard_capacity_facts": dict(_fresh_hard_facts),
+                    "probe_status": (
+                        None if _fresh_probe is None else _fresh_probe.status
+                    ),
+                    "probe_granted": (
+                        None if _fresh_probe is None else bool(_fresh_probe.granted)
+                    ),
+                    "paging_permitted": (
+                        None
+                        if _fresh_probe is None
+                        else bool(_fresh_probe.paging_permitted)
+                    ),
+                    "ok": bool(_fresh_ok),
+                }
+                if not _fresh_ok:
+                    raise _R55GpuFallback(
+                        _R55_HOST_OVERHEAD_REFUSED,
+                        "host-overhead loan failed FRESH consumption "
+                        "revalidation: "
+                        f"aggregate={_fresh_aggregate} "
+                        f"budget={budget} loan={_host_tolerance} "
+                        f"hard={_fresh_hard} "
+                        f"probe={None if _fresh_probe is None else _fresh_probe.status}",
+                        telemetry={
+                            "host_overhead_refresh": dict(_host_refresh),
+                            "host_allocation_recovery": {
+                                "schema": zhar.SCHEMA,
+                                "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
+                                "origin": "host_overhead_refresh",
+                                "exhausted": True,
+                                "retry_eligible": False,
+                                "reason": "fresh_consume_revalidation_refused",
+                                "fresh_revalidation": dict(_host_refresh),
+                                "paging_observed_bytes": None,
+                            },
+                        },
+                    )
+                _host_hard_for_unit = int(_fresh_hard)
             check = _r55_runtime_tile_check(
                 _unit_decision,
                 tile=int(tile_now),
@@ -25871,6 +26011,8 @@ def _run_single(
                 host_budget_bytes=int(budget),
                 bundle=_gpu_current_bundle(),
                 prefetch_units=int(_run_mapping["prefetch_units"]),
+                host_tolerance_bytes=int(_host_tolerance),
+                host_hard_capacity_bytes=_host_hard_for_unit,
             )
             shrink_attempts: list[dict] = []
             action = "continue"
@@ -25883,6 +26025,8 @@ def _run_single(
                     host_budget_bytes=int(budget),
                     bundle=_gpu_current_bundle(),
                     prefetch_units=int(_run_mapping["prefetch_units"]),
+                    host_tolerance_bytes=int(_host_tolerance),
+                    host_hard_capacity_bytes=_host_hard_for_unit,
                 )
                 if chosen is None:
                     refused = {
@@ -26028,6 +26172,8 @@ def _run_single(
                         host_budget_bytes=int(budget),
                         bundle=_gpu_current_bundle(),
                         prefetch_units=int(_run_mapping["prefetch_units"]),
+                        host_tolerance_bytes=int(_host_tolerance),
+                        host_hard_capacity_bytes=_host_hard_for_unit,
                     )
                     # Skip the run-wide candidate/mapping rebuild below.
                     _pcell_skip_apply = True
@@ -26116,6 +26262,8 @@ def _run_single(
                         host_budget_bytes=int(budget),
                         bundle=bundle_new,
                         prefetch_units=int(_shrink_prefetch),
+                        host_tolerance_bytes=int(_host_tolerance),
+                        host_hard_capacity_bytes=_host_hard_for_unit,
                     )
 
             peak_used = int(
@@ -26168,6 +26316,8 @@ def _run_single(
                     "after_unit": None,
                 },
             }
+            if _host_refresh is not None:
+                record["host_revalidation"] = dict(_host_refresh)
             with revalid_lock:
                 revalidations.append(record)
                 run_checkpoints.append(record)
@@ -26555,6 +26705,17 @@ def _run_single(
                 percell_reserves=_percell_reserves,
             )
         host_budget_val = int(host_capacity)
+        # ZM-HOST-OVERHEAD-TOLERANCE: an EXPLICIT bounded cumulative permit for
+        # ONE active cell, granted by the policy after a fresh observation. It
+        # is added to the ledger ceiling only for this attempt and is released
+        # with this pipeline. Zero keeps the historical byte-for-byte shape.
+        if isinstance(host_tolerance_bytes, bool) or not isinstance(
+            host_tolerance_bytes, int
+        ):
+            raise ValueError("host_tolerance_bytes must be a strict int")
+        _host_tolerance = int(host_tolerance_bytes)
+        if _host_tolerance < 0:
+            raise ValueError("host_tolerance_bytes must be >= 0")
         pipeline = zpar.BoundedPipeline(
             tasks=indexed,
             produce=lambda item: dict(
@@ -26565,6 +26726,7 @@ def _run_single(
             release=_release,
             prefetch_units=prefetch,
             host_budget_bytes=int(host_budget_val),
+            host_tolerance_bytes=int(_host_tolerance),
             device_budget_bytes=int(max(device_budget, initial_device_peak)),
             disk_budget_bytes=int(disk_budget),
             disk_enabled=True,
@@ -26727,6 +26889,43 @@ def _run_single(
             # record. The pipeline's generic wrapper (when one exists) is kept
             # as ``surfaced_exception`` so both layers remain auditable.
             _primary_exc = _captured.get("exception") or exc
+            _host_failure = zhar.classify_host_allocation_failure(
+                _primary_exc, allow_chain=False
+            )
+            _capture_stage = _captured.get("stage")
+            _retry_eligible = bool(
+                _host_failure is not None and _capture_stage == "consumer"
+            )
+            if _host_failure is not None:
+                # ZM-HOST-OVERHEAD-TOLERANCE-RECOVERY: a REAL host allocation
+                # failure is its OWN origin. It is never relabelled as a VRAM,
+                # software-credit, disk or science failure. Only a DIRECT
+                # consumer failure is retry-eligible; a commit/accept/
+                # persistence or producer failure is terminal without a retry.
+                _generic_reason = str(_R55_HOST_ALLOCATION_FAILURE)
+                _category = "host_allocation_failure"
+            _host_recovery = (
+                None
+                if _host_failure is None
+                else {
+                    "schema": zhar.SCHEMA,
+                    "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
+                    "origin": "host_allocation",
+                    "failure": _host_failure.to_dict(),
+                    "unit": dict(_captured.get("unit") or {}),
+                    "capture_stage": _capture_stage,
+                    "retry_eligible": bool(_retry_eligible),
+                    "exhausted": bool(not _retry_eligible),
+                    "attempt": int(recovery_attempt),
+                    "retries_used": int(recovery_retries),
+                    "cell_id": (
+                        None
+                        if recovery_cell_id is None
+                        else str(recovery_cell_id)
+                    ),
+                    "paging_observed_bytes": None,
+                }
+            )
             _surfaced = None
             if _primary_exc is not exc:
                 _surfaced = _r55_exception_chain(exc)
@@ -26757,6 +26956,7 @@ def _run_single(
                     "capture_stage": _captured.get("stage"),
                     "capture_timestamp": _captured.get("captured_at"),
                     "surfaced_exception": _surfaced,
+                    "host_allocation": _host_recovery,
                     "producer_error": _generic_pipeline.get(
                         "producer_error"
                     ),
@@ -26769,6 +26969,11 @@ def _run_single(
             _generic_path = _r55_write_gpu_failure_diagnostics(
                 output_dir, _generic_diag
             )
+            # Release the capture dict: its exception/traceback references can
+            # keep the failed attempt's temporary arrays alive. The lightweight
+            # telemetry above is the durable record.
+            with failure_lock:
+                failure_capture.clear()
             raise _R55GpuFallback(
                 _generic_reason,
                 f"{type(_primary_exc).__name__}: {_primary_exc}",
@@ -26783,6 +26988,7 @@ def _run_single(
                     # wrapper even when the pipeline's live index is cleared.
                     "capture_stage": _captured.get("stage"),
                     "capture_unit": _captured.get("unit"),
+                    "host_allocation_recovery": _host_recovery,
                 },
             ) from exc
         wall = time.perf_counter() - t0
@@ -26796,16 +27002,23 @@ def _run_single(
             # EXECUTED subset above is the sparse pending set.
             _store_ids = [t[0].cell_id for t in canonical_tasks]
             _store = _store_state["store"]
-            # COMPLETE sparse coverage (not a boolean, not attempts>0) BEFORE
-            # any lazy durable-results consumer, diagnostics included.
-            if _store is not None and _r55_durable_cell_coverage(
-                _store_state, _store_ids, context="GPU completion"
-            ) is not None:
-                results = _bounded_store_results(
-                    _store, _store_ids, store_state=_store_state
-                )
+            if allow_partial_completion:
+                # Bounded host-allocation recovery: this call stacked the ONE
+                # retried Cell only. Full coverage is enforced by the caller's
+                # final attempt, never by a partial phase (which must not claim
+                # a complete run).
+                results = []
             else:
-                results = result_registry.ordered_payloads(_store_ids)
+                # COMPLETE sparse coverage (not a boolean, not attempts>0)
+                # BEFORE any lazy durable-results consumer, diagnostics included.
+                if _store is not None and _r55_durable_cell_coverage(
+                    _store_state, _store_ids, context="GPU completion"
+                ) is not None:
+                    results = _bounded_store_results(
+                        _store, _store_ids, store_state=_store_state
+                    )
+                else:
+                    results = result_registry.ordered_payloads(_store_ids)
         with tile_lock:
             tile_state["final_cause"] = "gpu_completed"
         # --- R55-E11 effective execution -------------------------------------
@@ -27319,6 +27532,697 @@ def _run_single(
             int(len(_r55_active_trail)),
             1,
         )
+
+    def _run_r55_active_gpu_units_with_host_recovery(
+        *, gpu_bundle, gpu_mapping, gpu_decision, gpu_candidate=None,
+        unit_progress=None, result_registry=None, pending_cell_ids=None,
+    ):
+        """Bounded same-cell recovery after a REAL host allocation failure.
+
+        Only a frozen per-Cell plan with a live durable store is retried: that
+        is the class whose shrink cap can be persisted BEFORE re-execution
+        (the existing D3 mechanism). Every other class keeps the historical
+        path byte for byte. CUDA OOM, software credit refusals, disk errors,
+        science errors and durable-commit failures are never retried here.
+        """
+        _plan = getattr(gpu_decision, "percell_plan", None)
+        _store = _store_state.get("store")
+        if (
+            _plan is None
+            or _store is None
+            or not bool(_store_state.get("publishing"))
+        ):
+            return _run_r55_active_gpu_units(
+                gpu_bundle=gpu_bundle,
+                gpu_mapping=gpu_mapping,
+                gpu_decision=gpu_decision,
+                gpu_candidate=gpu_candidate,
+                unit_progress=unit_progress,
+                result_registry=result_registry,
+                pending_cell_ids=pending_cell_ids,
+            )
+
+        _initial_bundle = gpu_bundle
+        _base_decision = gpu_decision
+        _state = {
+            "plan": _plan,
+            "caps": {},
+            "bundle": gpu_bundle,
+            "mapping": dict(gpu_mapping),
+            "decision": gpu_decision,
+            "candidate": gpu_candidate,
+            "tile": int(gpu_mapping["gpu_streaming_tile"]),
+            "tolerance": 0,
+            "pending": (
+                None
+                if pending_cell_ids is None
+                else [str(cid) for cid in pending_cell_ids]
+            ),
+            "credit": None,
+            "granted_total_bytes": 0,
+            "paging_permitted": False,
+            "hard_capacity_bytes": None,
+        }
+        try:
+            _state["caps"] = _read_percell_shrink_caps(
+                _store.root,
+                plan=_plan,
+                run_id=str(_store.run_id),
+                expected_cell_ids={entry.cell_id for entry in _plan.entries},
+            )
+        except Exception:
+            # A malformed cap document is NOT a licence to invent one; the
+            # attempt still starts from the frozen plan and the writer will
+            # fail closed if a retry actually needs to persist a new cap.
+            _state["caps"] = {}
+        _loan = zho.HostOverheadLoanBook(cell_id=None)
+        _retry_facts_root = _r55_run_disk_root(cache_root, output_dir)
+        _attempts_by_cell: dict[str, int] = {}
+        _attempts_total = 0
+        _attempt_records: list[dict] = []
+
+        def _fresh_observation_or_none(raw: int):
+            obs = zho.collect_host_observation()
+            if obs is None:
+                return None
+            # ONE governing sample: never let a more favourable collector
+            # value exceed the checkpoint raw used for the same admission.
+            return replace(
+                obs,
+                available_bytes=min(int(obs.available_bytes), int(raw)),
+                observed_monotonic=time.monotonic(),
+            )
+
+        def _rebuild_for_retry(cell_id: str, tile_px: int) -> dict:
+            caps = zpercell.merge_shrink_cap(
+                _state["plan"], _state["caps"], cell_id, int(tile_px)
+            )
+            # PERSIST BEFORE EXECUTION (D3). A failure here is terminal: no
+            # retry may run with a cap that would not survive a restart.
+            _write_percell_shrink_caps(
+                _store.root,
+                plan=_state["plan"],
+                run_id=str(_store.run_id),
+                caps=caps,
+            )
+            new_plan = _state["plan"].with_caps(caps)
+            new_decision = zpercell.attach_percell(
+                _base_decision, new_plan
+            )
+            new_mapping = dict(_state["mapping"])
+            new_mapping["gpu_streaming_tile"] = int(
+                max(int(entry.tile_px) for entry in new_plan.entries)
+            )
+            facts = _r55_run_checkpoint_sample(_retry_facts_root)
+            fresh = zrt.validate_checkpoint_facts(facts)
+            raw = int(fresh["host"]["raw_available_bytes"])
+            budget = int(fresh["host"]["budget_bytes"])
+            new_bundle = _r55_active_gpu_apply(
+                _initial_bundle,
+                mapping=dict(new_mapping),
+                decision=new_decision,
+                stage="host_allocation_retry",
+                plan_raw_available_bytes=int(raw),
+                plan_factor_num=int(rcontract.ADMIT_FACTOR_NUM),
+                plan_factor_den=int(rcontract.ADMIT_FACTOR_DEN),
+                plan_budget_bytes=int(budget),
+            )
+            # The RETRIED CELL's own projected peak, never another pending or
+            # committed Cell's maximum. The production runtime check uses the
+            # same per-Cell context.
+            _retry_entry = new_plan.entry_for(str(cell_id))
+            _retry_context = _r55_percell_runtime_context(
+                new_decision, _retry_entry
+            )
+            aggregate = int(
+                _r55_gpu_host_aggregate_for_tile(
+                    _retry_context,
+                    new_bundle,
+                    int(tile_px),
+                    prefetch_units=int(new_mapping["prefetch_units"]),
+                )
+            )
+            need = max(0, int(aggregate) - int(budget))
+            obs = _fresh_observation_or_none(int(raw))
+            hard_capacity, hard_facts = zho.effective_hard_capacity_bytes(
+                obs, demand_bytes=int(aggregate)
+            )
+            credit = None
+            paging_permitted = bool(_state.get("paging_permitted", False))
+            if need <= 0:
+                if _loan.borrowed_bytes:
+                    _loan.release(
+                        _loan.borrowed_bytes,
+                        reason="retry_fits_normal_budget",
+                    )
+                tolerance = 0
+                paging_permitted = False
+                _state["paging_permitted"] = False
+            else:
+                if _loan.borrowed_bytes > need:
+                    _loan.release(
+                        _loan.borrowed_bytes - need,
+                        reason="retry_needs_less_overhead",
+                    )
+                delta = int(need) - int(_loan.borrowed_bytes)
+                if delta > 0:
+                    credit = _loan.request(
+                        obs,
+                        int(delta),
+                        base_bytes=int(budget),
+                        now=time.monotonic(),
+                        reason="host_allocation_retry",
+                    )
+                else:
+                    credit = None
+                if credit is not None and not credit.granted:
+                    raise _R55GpuFallback(
+                        _R55_HOST_OVERHEAD_REFUSED,
+                        "bounded host-overhead credit refused after a fresh "
+                        f"observation: {credit.status} "
+                        f"({', '.join(credit.reasons)})",
+                        telemetry={
+                            "host_overhead_credit": credit.to_dict(),
+                            "host_allocation_recovery": {
+                                "schema": zhar.SCHEMA,
+                                "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
+                                "origin": "host_overhead_policy",
+                                "exhausted": True,
+                                "retry_eligible": False,
+                                "reason": "host_overhead_credit_refused",
+                                "attempt": int(
+                                    _attempts_by_cell.get(str(cell_id), 0)
+                                ),
+                                "cell_id": str(cell_id),
+                                "tile_px": int(tile_px),
+                                "fresh_raw_available_bytes": int(raw),
+                                "fresh_budget_bytes": int(budget),
+                                "aggregate_bytes": int(aggregate),
+                                "hard_capacity_bytes": hard_capacity,
+                                "hard_capacity_facts": dict(hard_facts),
+                                "requested_credit_bytes": int(delta),
+                                "paging_observed_bytes": None,
+                            },
+                        },
+                    )
+                tolerance = int(_loan.borrowed_bytes)
+                if credit is not None:
+                    paging_permitted = bool(credit.paging_permitted)
+                    _state["granted_total_bytes"] = int(
+                        _state.get("granted_total_bytes", 0)
+                    ) + int(credit.granted_bytes)
+                    if credit.hard_capacity_bytes is not None:
+                        hard_capacity = int(credit.hard_capacity_bytes)
+                        hard_facts["decision_hard_capacity_bytes"] = int(
+                            credit.hard_capacity_bytes
+                        )
+                _state["paging_permitted"] = bool(paging_permitted)
+            # EXPLICIT real re-admission of the RETRIED CELL: the projected
+            # peak must fit the fresh soft budget + the bounded granted loan,
+            # AND the absolute observed hard capacity (when paging/commit facts
+            # are required). A plan that only fits by `replace` is refused.
+            soft_ceiling = int(budget) + int(tolerance)
+            if int(aggregate) > int(soft_ceiling):
+                raise _R55GpuFallback(
+                    _R55_HOST_OVERHEAD_REFUSED,
+                    "retried Cell projected peak exceeds the fresh soft "
+                    f"budget + loan: aggregate={aggregate} "
+                    f"soft_ceiling={soft_ceiling}",
+                    telemetry={
+                        "host_allocation_recovery": {
+                            "schema": zhar.SCHEMA,
+                            "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
+                            "origin": "host_overhead_policy",
+                            "exhausted": True,
+                            "retry_eligible": False,
+                            "cell_id": str(cell_id),
+                            "tile_px": int(tile_px),
+                            "aggregate_bytes": int(aggregate),
+                            "soft_ceiling_bytes": int(soft_ceiling),
+                            "paging_observed_bytes": None,
+                        },
+                    },
+                )
+            if int(tolerance) > 0 and (
+                hard_capacity is None or int(aggregate) > int(hard_capacity)
+            ):
+                raise _R55GpuFallback(
+                    _R55_HOST_OVERHEAD_REFUSED,
+                    "retried Cell projected peak cannot be validated against "
+                    f"the absolute observed hard capacity: "
+                    f"aggregate={aggregate} hard={hard_capacity}",
+                    telemetry={
+                        "host_overhead_credit": (
+                            None if credit is None else credit.to_dict()
+                        ),
+                        "host_allocation_recovery": {
+                            "schema": zhar.SCHEMA,
+                            "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
+                            "origin": "host_overhead_policy",
+                            "exhausted": True,
+                            "retry_eligible": False,
+                            "cell_id": str(cell_id),
+                            "tile_px": int(tile_px),
+                            "aggregate_bytes": int(aggregate),
+                            "hard_capacity_bytes": hard_capacity,
+                            "hard_capacity_facts": dict(hard_facts),
+                            "paging_observed_bytes": None,
+                        },
+                    },
+                )
+            _state["hard_capacity_bytes"] = hard_capacity
+            _state.update(
+                {
+                    "plan": new_plan,
+                    "caps": caps,
+                    "decision": new_decision,
+                    "mapping": new_mapping,
+                    "bundle": new_bundle,
+                    "tile": int(tile_px),
+                    "tolerance": int(tolerance),
+                    "credit": None if credit is None else credit.to_dict(),
+                }
+            )
+            return {
+                "cell_id": str(cell_id),
+                "tile_px": int(tile_px),
+                "fresh_raw_available_bytes": int(raw),
+                "fresh_budget_bytes": int(budget),
+                "aggregate_bytes": int(aggregate),
+                "overhead_needed_bytes": int(need),
+                "tolerance_bytes": int(tolerance),
+                "hard_capacity_bytes": hard_capacity,
+                "hard_capacity_facts": dict(hard_facts),
+                "paging_permitted": bool(paging_permitted),
+                "credit": None if credit is None else credit.to_dict(),
+            }
+
+        def _attempt() -> tuple:
+            if _state.get("retry_cell"):
+                # The tolerance is for the ONE retried active cell only. Stack
+                # that Cell alone, release the permit, then let the remaining
+                # pending Cells run under the NORMAL fresh admission.
+                _retry_cell = str(_state["retry_cell"])
+                _retries_used = int(_attempts_by_cell.get(_retry_cell, 0))
+                try:
+                    retried = _run_r55_active_gpu_units(
+                        gpu_bundle=_state["bundle"],
+                        gpu_mapping=dict(_state["mapping"]),
+                        gpu_decision=_state["decision"],
+                        gpu_candidate=_state["candidate"],
+                        unit_progress=unit_progress,
+                        result_registry=result_registry,
+                        pending_cell_ids=[_retry_cell],
+                        host_tolerance_bytes=int(_state["tolerance"]),
+                        host_hard_capacity_bytes=_state.get(
+                            "hard_capacity_bytes"
+                        ),
+                        recovery_attempt=int(_retries_used),
+                        recovery_retries=int(_retries_used),
+                        recovery_cell_id=_retry_cell,
+                        allow_partial_completion=True,
+                    )
+                except _R55GpuFallback as retry_gate_exc:
+                    _tel = dict(retry_gate_exc.telemetry or {})
+                    _rec = dict(
+                        _tel.get("host_allocation_recovery") or {}
+                    )
+                    if _rec.get("retry_eligible") is True:
+                        # Another DIRECT consumer allocation failure of the
+                        # SAME Cell: the outer bounded loop owns its next
+                        # strictly smaller retry (per-Cell quota).
+                        raise
+                    # Any OTHER software gate refusal DURING the recovery
+                    # episode is terminal for this Cell: it must never become a
+                    # whole-batch CPU rerun (mixed backend).
+                    _rec.update(
+                        {
+                            "schema": zhar.SCHEMA,
+                            "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
+                            "origin": _rec.get(
+                                "origin", "host_allocation_retry_gate"
+                            ),
+                            "exhausted": True,
+                            "retry_eligible": False,
+                            "cell_id": _retry_cell,
+                            "retries_by_cell": dict(_attempts_by_cell),
+                            "retry_gate_reason": str(
+                                retry_gate_exc.reason_code
+                            ),
+                            "paging_observed_bytes": None,
+                        }
+                    )
+                    retry_gate_exc.telemetry = {
+                        **_tel,
+                        "host_allocation_recovery": _rec,
+                    }
+                    raise
+                _loan.release_all(reason="retried_cell_committed")
+                _state["tolerance"] = 0
+                _state["hard_capacity_bytes"] = None
+                _state["paging_permitted"] = False
+                _state["retry_cell"] = None
+                if result_registry is not None:
+                    try:
+                        snapshot = result_registry.snapshot()
+                        pending = snapshot.get("pending_cell_ids")
+                        if pending is not None:
+                            _state["pending"] = [str(x) for x in pending]
+                    except Exception:
+                        pass
+                return _run_r55_active_gpu_units(
+                    gpu_bundle=_state["bundle"],
+                    gpu_mapping=dict(_state["mapping"]),
+                    gpu_decision=_state["decision"],
+                    gpu_candidate=_state["candidate"],
+                    unit_progress=unit_progress,
+                    result_registry=result_registry,
+                    pending_cell_ids=_state["pending"],
+                    host_tolerance_bytes=0,
+                )
+            return _run_r55_active_gpu_units(
+                gpu_bundle=_state["bundle"],
+                gpu_mapping=dict(_state["mapping"]),
+                gpu_decision=_state["decision"],
+                gpu_candidate=_state["candidate"],
+                unit_progress=unit_progress,
+                result_registry=result_registry,
+                pending_cell_ids=_state["pending"],
+                host_tolerance_bytes=int(_state["tolerance"]),
+            )
+
+        try:
+            while True:
+                try:
+                    result = _attempt()
+                except BaseException as exc:  # noqa: BLE001 - classified below
+                    telemetry = dict(getattr(exc, "telemetry", None) or {})
+                    recovery = dict(
+                        telemetry.get("host_allocation_recovery") or {}
+                    )
+                    if not recovery:
+                        # Provenance is the AUTHORITY for retry eligibility.
+                        # A bare MemoryError chain without a captured consumer
+                        # allocation record is never guessed into a retry.
+                        raise
+                    # Recognition may use the chain, but retry eligibility comes
+                    # ONLY from the captured provenance below.
+                    failure = zhar.classify_host_allocation_failure(exc)
+                    failure_dict = dict(
+                        recovery.get("failure")
+                        or ({} if failure is None else failure.to_dict())
+                    )
+                    unit = dict(
+                        telemetry.get("capture_unit")
+                        or recovery.get("unit")
+                        or {}
+                    )
+                    cell_id = recovery.get("cell_id") or unit.get("cell_id")
+                    executed = (
+                        recovery.get("executed_tile_px")
+                        if recovery.get("executed_tile_px") is not None
+                        else unit.get("tile_px")
+                    )
+                    eligible = bool(
+                        recovery.get("retry_eligible") is True
+                        and recovery.get("capture_stage") == "consumer"
+                    )
+                    # R2: detach the failed attempt's traceback/cause frames
+                    # BEFORE the governing observation and re-admission. The
+                    # lightweight failure facts above are already extracted.
+                    zhar.release_exception_references(exc)
+                    gc.collect()
+                    accepted_ids: set[str] = set()
+                    if result_registry is not None:
+                        try:
+                            accepted_ids = {
+                                str(x)
+                                for x in (
+                                    result_registry.snapshot().get(
+                                        "accepted_cell_ids"
+                                    )
+                                    or []
+                                )
+                            }
+                        except BaseException as registry_exc:
+                            # A registry snapshot failure must NOT weaken the
+                            # uncommitted proof: terminal, no retry.
+                            terminal = dict(recovery)
+                            terminal.update(
+                                {
+                                    "exhausted": True,
+                                    "retry_eligible": False,
+                                    "failure": failure_dict,
+                                    "cell_id": (
+                                        str(cell_id) if cell_id else None
+                                    ),
+                                    "reason": "registry_state_ambiguous",
+                                    "registry_error_type": type(
+                                        registry_exc
+                                    ).__name__,
+                                    "registry_error_message": str(
+                                        registry_exc
+                                    ),
+                                    "paging_observed_bytes": None,
+                                }
+                            )
+                            raise _R55GpuFallback(
+                                _R55_STORE_STATE_AMBIGUOUS,
+                                "registry state is ambiguous after a host "
+                                "allocation failure; no retry is authorized",
+                                telemetry={
+                                    "host_allocation_recovery": terminal,
+                                },
+                            ) from None
+                    committed_already = False
+                    if cell_id:
+                        try:
+                            _store.commit_record(str(cell_id))
+                            committed_already = True
+                        except zrs.StoreNotFoundError:
+                            committed_already = False
+                        except BaseException as store_exc:
+                            # StoreFormatError / IO / index ambiguity is NOT
+                            # "not committed": terminal with the correct cause,
+                            # no retry and no new commit.
+                            terminal = dict(recovery)
+                            terminal.update(
+                                {
+                                    "exhausted": True,
+                                    "retry_eligible": False,
+                                    "failure": failure_dict,
+                                    "cell_id": (
+                                        str(cell_id) if cell_id else None
+                                    ),
+                                    "reason": "store_state_ambiguous",
+                                    "store_error_type": type(
+                                        store_exc
+                                    ).__name__,
+                                    "store_error_message": str(store_exc),
+                                    "paging_observed_bytes": None,
+                                }
+                            )
+                            raise _R55GpuFallback(
+                                _R55_STORE_STATE_AMBIGUOUS,
+                                "durable store state is ambiguous after a "
+                                "host allocation failure; no retry is "
+                                "authorized",
+                                telemetry={
+                                    "host_allocation_recovery": terminal,
+                                },
+                            ) from None
+                    if (
+                        not cell_id
+                        or str(cell_id) not in _state["plan"].entries_by_cell
+                        or str(cell_id) in accepted_ids
+                        or committed_already
+                        or not eligible
+                    ):
+                        # Terminal, no retry and no guessed Cell. The caller
+                        # guard turns this into a bounded refusal, never the
+                        # whole-batch CPU fallback.
+                        terminal = dict(recovery)
+                        terminal.update(
+                            {
+                                "exhausted": True,
+                                "retry_eligible": False,
+                                "failure": failure_dict,
+                                "capture_unit": unit,
+                                "cell_id": str(cell_id) if cell_id else None,
+                                "reason": recovery.get("reason")
+                                or (
+                                    "non_consumer_origin"
+                                    if recovery.get("capture_stage")
+                                    != "consumer"
+                                    else "cell_already_committed_or_unknown"
+                                ),
+                                "paging_observed_bytes": None,
+                            }
+                        )
+                        exc.telemetry = {
+                            **telemetry,
+                            "host_allocation_recovery": terminal,
+                        }
+                        zhar.release_exception_references(exc)
+                        gc.collect()
+                        raise
+                    ladder = tuple(
+                        int(t)
+                        for t in _state["plan"]
+                        .entry_for(str(cell_id))
+                        .declared_ladder
+                    )
+                    used_for_cell = int(_attempts_by_cell.get(str(cell_id), 0))
+                    try:
+                        step = zhar.plan_decreasing_retry(
+                            current_tile_px=int(_state["tile"]),
+                            executed_tile_px=(
+                                None if executed is None else int(executed)
+                            ),
+                            ladder=ladder,
+                            attempts_used=int(used_for_cell),
+                        )
+                    except (
+                        zhar.RetryExhaustedError,
+                        zhar.RetryFloorError,
+                    ) as retry_exc:
+                        exc.telemetry = {
+                            **telemetry,
+                            "host_allocation_recovery": {
+                                "schema": zhar.SCHEMA,
+                                "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
+                                "origin": "host_allocation",
+                                "exhausted": True,
+                                "retry_eligible": False,
+                                "failure": failure_dict,
+                                "cell_id": str(cell_id),
+                                "executed_tile_px": executed,
+                                "attempts_used": int(used_for_cell),
+                                "retries_by_cell": dict(_attempts_by_cell),
+                                "attempts": list(_attempt_records),
+                                "paging_observed_bytes": None,
+                            },
+                        }
+                        zhar.release_exception_references(exc)
+                        gc.collect()
+                        raise
+                    _attempts_by_cell[str(cell_id)] = used_for_cell + 1
+                    _attempts_total += 1
+                    try:
+                        retry_record = _rebuild_for_retry(
+                            str(cell_id), int(step.to_tile_px)
+                        )
+                    except _R55GpuFallback as rebuild_exc:
+                        rebuild_exc.telemetry = {
+                            **(rebuild_exc.telemetry or {}),
+                            "host_allocation_recovery": {
+                                **(rebuild_exc.telemetry or {}).get(
+                                    "host_allocation_recovery", {}
+                                ),
+                                "exhausted": True,
+                                "retry_eligible": False,
+                                "failure": failure_dict,
+                                "cell_id": str(cell_id),
+                                "retries_by_cell": dict(_attempts_by_cell),
+                                "attempts": list(_attempt_records),
+                            },
+                        }
+                        zhar.release_exception_references(exc)
+                        gc.collect()
+                        raise
+                    except BaseException as persist_exc:
+                        # A cap-persistence failure is TERMINAL: a retry must
+                        # never run with a cap that would not survive restart.
+                        raise _R55GpuFallback(
+                            _R55_HOST_ALLOCATION_EXHAUSTED,
+                            "per-Cell shrink cap could not be persisted before "
+                            f"retry: {type(persist_exc).__name__}: "
+                            f"{persist_exc}",
+                            telemetry={
+                                "host_allocation_recovery": {
+                                    "schema": zhar.SCHEMA,
+                                    "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
+                                    "origin": "host_allocation",
+                                    "exhausted": True,
+                                    "retry_eligible": False,
+                                    "failure": failure_dict,
+                                    "cell_id": str(cell_id),
+                                    "retries_by_cell": dict(_attempts_by_cell),
+                                    "attempts": list(_attempt_records),
+                                    "paging_observed_bytes": None,
+                                }
+                            },
+                        ) from persist_exc
+                    _state["retry_cell"] = str(cell_id)
+                    _attempt_records.append(
+                        {
+                            "attempt": int(used_for_cell) + 1,
+                            "cell_id": str(cell_id),
+                            "from_tile_px": int(step.from_tile_px),
+                            "to_tile_px": int(step.to_tile_px),
+                            "failure": failure_dict,
+                            "fresh": retry_record,
+                            "cap_persisted_before_execution": True,
+                        }
+                    )
+                    if result_registry is not None:
+                        try:
+                            snapshot = result_registry.snapshot()
+                            pending = snapshot.get("pending_cell_ids")
+                            if pending is not None:
+                                _state["pending"] = [str(x) for x in pending]
+                        except Exception:
+                            pass
+                    # D/E: release the failed attempt's traceback/cause frames
+                    # (which can retain the temporary arrays) BEFORE the retry.
+                    # gc/empty_pool alone is not proof; this is an explicit
+                    # reference drop, followed by a collection.
+                    zhar.release_exception_references(exc)
+                    gc.collect()
+                    continue
+                else:
+                    out = list(result)
+                    meta = out[1]
+                    telemetry_out = out[3]
+                    loan_snapshot = _loan.snapshot()
+                    paging_permitted = any(
+                        bool((item.get("fresh") or {}).get("paging_permitted"))
+                        for item in _attempt_records
+                    )
+                    record = {
+                        "schema": zhar.SCHEMA,
+                        "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
+                        "origin": "host_allocation",
+                        "exhausted": False,
+                        "attempts_used": int(_attempts_total),
+                        "retries_by_cell": dict(_attempts_by_cell),
+                        "max_retries": int(zhar.MAX_RETRIES),
+                        "attempts": list(_attempt_records),
+                        "overhead_granted_total_bytes": int(
+                            _state.get("granted_total_bytes", 0)
+                        ),
+                        "overhead_peak_bytes": int(
+                            loan_snapshot["peak_borrowed_bytes"]
+                        ),
+                        "overhead_released_bytes": int(
+                            loan_snapshot["released_bytes"]
+                        ),
+                        "overhead_outstanding_bytes": int(
+                            loan_snapshot["borrowed_bytes"]
+                        ),
+                        "effective_tile_px_by_cell": {
+                            str(entry.cell_id): int(entry.tile_px)
+                            for entry in _state["plan"].entries
+                        },
+                        "paging_permitted": bool(paging_permitted),
+                        "paging_observed_bytes": None,
+                        "cpu_fallback": False,
+                    }
+                    meta["host_allocation_recovery"] = record
+                    telemetry_out["host_allocation_recovery"] = record
+                    return tuple(out)
+        finally:
+            _loan.release_all(reason="host_allocation_episode_end")
 
     runtime_gpu_fallback = None
     _r55_run_block = None
@@ -28246,7 +29150,7 @@ def _run_single(
                 _r55_active_mapping,
                 _r55_run_shrink_count,
                 _r55_run_wave_count,
-            ) = _run_r55_active_gpu_units(
+            ) = _run_r55_active_gpu_units_with_host_recovery(
                 gpu_bundle=_r55_active_bundle,
                 gpu_mapping=_r55_active_mapping,
                 gpu_decision=_r55_active_gpu_decision,
@@ -28256,6 +29160,85 @@ def _run_single(
                 pending_cell_ids=_resume_pending_ids,
             )
         except _R55GpuFallback as _gpu_exc:
+            # ZM-HOST-OVERHEAD-TOLERANCE-RECOVERY: a bounded host-allocation
+            # episode that exhausted its retries/floor is TERMINAL. It must
+            # never trigger the whole-batch CPU rerun (mixed backends) nor be
+            # relabelled as a VRAM/credit failure. Committed Cells stay durable
+            # and the pending set stays resumable.
+            _host_rec = dict(
+                (_gpu_exc.telemetry or {}).get("host_allocation_recovery") or {}
+            )
+            if _host_rec.get("exhausted"):
+                _host_snapshot = (
+                    result_registry.snapshot()
+                    if result_registry is not None
+                    else {}
+                )
+                _host_store = _store_state.get("store")
+                _host_durable = bool(
+                    _host_store is not None
+                    and _store_state.get("publishing")
+                    and _store_state.get("degraded_reason") is None
+                )
+                _host_complete = 0
+                if _host_durable:
+                    try:
+                        _host_complete = int(
+                            _host_store.report()
+                            .get("counts", {})
+                            .get("cells", 0)
+                        )
+                    except Exception:
+                        _host_complete = int(
+                            _store_state.get("commits", 0) or 0
+                        )
+                _host_pending = max(
+                    0, int(len(_initial_bundle.cell_tasks)) - int(_host_complete)
+                )
+                _host_record = {
+                    "schema": zrt.RUN_CONTROL_SCHEMA,
+                    "mission": _R55_HOST_ALLOCATION_RECOVERY_MISSION,
+                    "status": "refused",
+                    "reason_code": str(_gpu_exc.reason_code),
+                    "category": "host_allocation_failure",
+                    "detail": str(_gpu_exc.detail),
+                    "host_allocation_recovery": _host_rec,
+                    "host_overhead_credit": (
+                        (_gpu_exc.telemetry or {}).get(
+                            "host_overhead_credit"
+                        )
+                    ),
+                    "host_overhead_refresh": (
+                        (_gpu_exc.telemetry or {}).get(
+                            "host_overhead_refresh"
+                        )
+                    ),
+                    "result_registry": _host_snapshot,
+                    "durable": bool(_host_durable),
+                    "durable_complete_cells": int(_host_complete),
+                    "durable_pending_cells": int(_host_pending),
+                    "cpu_fallback": False,
+                    "publication": {
+                        "fits": False,
+                        "manifest": False,
+                        "assembly": False,
+                    },
+                }
+                _emit(
+                    "ZeGrid: bounded host-allocation recovery stopped "
+                    f"({_gpu_exc.reason_code}: "
+                    f"{_r55_bounded_text(_gpu_exc.detail, 600)}). The failing "
+                    "Cell was not committed; every earlier commit is retained "
+                    f"({_host_complete} durable, {_host_pending} pending). "
+                    "No CPU fallback, no mixed backend, no publication.",
+                    lvl="WARN",
+                    callback=progress_callback,
+                )
+                raise _R55RunRefused(
+                    str(_gpu_exc.reason_code),
+                    str(_gpu_exc.detail),
+                    record=_host_record,
+                ) from _gpu_exc
             # EXACT whole-batch CPU fallback from a CLEAN state. Every GPU
             # result is discarded (none were returned) and every per-cell
             # cache is removed before re-observation; the CPU plan is admitted

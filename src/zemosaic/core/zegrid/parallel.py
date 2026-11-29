@@ -3227,11 +3227,20 @@ class BufferLedger:
         host_budget_bytes: int,
         device_budget_bytes: int,
         disk_budget_bytes: int = 0,
+        host_tolerance_bytes: int = 0,
         clock=time.monotonic,
     ) -> None:
-        self.host_budget_bytes = _pipeline_int(
+        self.host_base_budget_bytes = _pipeline_int(
             host_budget_bytes, "host_budget_bytes", minimum=1
         )
+        # ZM-HOST-OVERHEAD-TOLERANCE: an EXPLICIT, caller-approved cumulative
+        # transient overhead permit for the ONE active cell. It widens the host
+        # ceiling only; every lease is still charged in this ledger and the
+        # peak includes the real usage. Zero keeps the historical shape.
+        self.host_tolerance_bytes = _pipeline_int(
+            host_tolerance_bytes, "host_tolerance_bytes", minimum=0
+        )
+        self.host_budget_bytes = int(self.host_base_budget_bytes)
         self.device_budget_bytes = _pipeline_int(
             device_budget_bytes, "device_budget_bytes", minimum=1
         )
@@ -3259,7 +3268,7 @@ class BufferLedger:
 
     def _capacity(self, kind: str) -> int:
         if kind == "host":
-            return int(self.host_budget_bytes)
+            return int(self.host_budget_bytes) + int(self.host_tolerance_bytes)
         if kind == "device":
             return int(self.device_budget_bytes)
         if kind == "disk":
@@ -3465,6 +3474,22 @@ class BufferLedger:
             return {
                 "schema": PIPELINE_SCHEMA_V2,
                 "host_budget_bytes": int(self.host_budget_bytes),
+                **(
+                    {
+                        "host_base_budget_bytes": int(
+                            self.host_base_budget_bytes
+                        ),
+                        "host_tolerance_bytes": int(
+                            self.host_tolerance_bytes
+                        ),
+                        "host_capacity_bytes": int(
+                            self.host_base_budget_bytes
+                            + self.host_tolerance_bytes
+                        ),
+                    }
+                    if int(self.host_tolerance_bytes) > 0
+                    else {}
+                ),
                 "device_budget_bytes": int(self.device_budget_bytes),
                 "disk_budget_bytes": int(self.disk_budget_bytes),
                 "host_used_bytes": int(self._host_used),
@@ -3533,6 +3558,7 @@ class BoundedPipeline:
         host_budget_bytes: int,
         device_budget_bytes: int,
         disk_budget_bytes: int = 0,
+        host_tolerance_bytes: int = 0,
         disk_enabled: bool | None = None,
         cleanup_task=None,
         host_bytes=lambda payload: 0,
@@ -3620,6 +3646,7 @@ class BoundedPipeline:
             host_budget_bytes=host_budget_bytes,
             device_budget_bytes=device_budget_bytes,
             disk_budget_bytes=disk_budget_bytes,
+            host_tolerance_bytes=host_tolerance_bytes,
             clock=clock,
         )
         self._queue: "queue.Queue" = queue.Queue(maxsize=self._queue_max)
@@ -4333,6 +4360,27 @@ class BoundedPipeline:
                 / float(self._queue_depth_samples)
             ),
             "ledger": ledger,
+            # ZM-HOST-OVERHEAD-TOLERANCE: explicit permit telemetry. Reported
+            # ONLY when granted, so every existing payload is byte-identical.
+            **(
+                {
+                    "host_tolerance": {
+                        "enabled": True,
+                        "granted_bytes": int(self._ledger.host_tolerance_bytes),
+                        "base_budget_bytes": int(
+                            self._ledger.host_base_budget_bytes
+                        ),
+                        "effective_capacity_bytes": int(
+                            self._ledger.host_base_budget_bytes
+                            + self._ledger.host_tolerance_bytes
+                        ),
+                        "paging_observed_bytes": None,
+                        "basis": "one_active_cell_cumulative_permit",
+                    }
+                }
+                if int(self._ledger.host_tolerance_bytes) > 0
+                else {}
+            ),
             "transfers": int(self._transfers),
             # ZM-IC63-RESUME: the CONSUMER-side resident credit actually
             # acquired (one lease per consuming unit). Published ONLY when the
