@@ -157,7 +157,7 @@ def test_registry_close_all(tmp_path):
 
 
 def test_set_run_id(tmp_path):
-    rec = _make(tmp_path, run_id_reason="pending_native_run")
+    rec = _make(tmp_path, run_id_reason="pending_durable_run")
     assert rec.run_id is None
     rec.set_run_id("zegrid-123")
     assert rec.run_id == "zegrid-123"
@@ -165,6 +165,64 @@ def test_set_run_id(tmp_path):
     rows = _records(rec)
     assert rows[0]["run_id"] == "zegrid-123"
     assert rows[0]["run_id_reason"] is None
+
+
+def test_three_way_identity_canvas_vs_durable_run(tmp_path):
+    """T1: canvas_id (geometric) and run_id (durable) are DISTINCT identities."""
+    rec = _make(tmp_path, run_id_reason="pending_durable_run")
+    assert rec.canvas_id is None
+    assert rec.run_id is None
+
+    # Geometric canvas identity is bound first, BEFORE the durable run exists.
+    rec.set_canvas_id("f91da261c99509cb")
+    assert rec.canvas_id == "f91da261c99509cb"
+    assert rec.run_id is None  # canvas id must NEVER become the run id
+
+    # The durable run identity is bound later (registry/store), distinct value.
+    rec.set_run_id("zegrid-2026-12-03T21-31-35-0100-single-123")
+    assert rec.run_id == "zegrid-2026-12-03T21-31-35-0100-single-123"
+    assert rec.canvas_id == "f91da261c99509cb"  # canvas id is preserved
+    assert rec.run_id != rec.canvas_id
+
+    rec.emit("phase", phase_index=0)
+    rows = _records(rec)
+    assert rows[0]["canvas_id"] == "f91da261c99509cb"
+    assert rows[0]["run_id"] == "zegrid-2026-12-03T21-31-35-0100-single-123"
+    assert rows[0]["run_id_reason"] is None
+
+
+def test_durable_run_id_preferred_over_canvas_id(tmp_path):
+    """T1: the durable run id is the ``run_id``; canvas id is only ``canvas_id``."""
+    rec = _make(tmp_path, run_id_reason="pending_durable_run")
+    rec.set_canvas_id("canvas-abc")
+    rec.set_run_id("durable-xyz")
+    rec.emit("run_identity", attempt_id="a1", canvas_id="canvas-abc",
+             run_id="durable-xyz", run_id_reason=None)
+    rec.close("done")
+
+    summary = json.loads(
+        (rec.attempt_dir / "summary.json").read_text(encoding="utf-8")
+    )
+    assert summary["canvas_id"] == "canvas-abc"
+    assert summary["run_id"] == "durable-xyz"
+    assert summary["run_id"] != summary["canvas_id"]
+    assert summary["run_id_reason"] is None
+    # The durable id is what ``run_id`` carries; the canvas id is never
+    # substituted for it.
+    assert summary["run_id"] == "durable-xyz"
+
+
+def test_run_identity_event_carries_canvas_id(tmp_path):
+    """T1: the run_identity event carries canvas_id + run_id + reason + attempt."""
+    rec = _make(tmp_path, run_id_reason="pending_durable_run")
+    rec.set_canvas_id("canvas-abc")
+    rec.emit("run_identity", attempt_id="a1", canvas_id="canvas-abc",
+             run_id=None, run_id_reason="pending_durable_run")
+    rows = _records(rec)
+    assert rows[0]["event"] == "run_identity"
+    assert rows[0]["canvas_id"] == "canvas-abc"
+    assert rows[0]["run_id"] is None
+    assert rows[0]["run_id_reason"] == "pending_durable_run"
 
 
 def test_sample_process_tree_labels(tmp_path):

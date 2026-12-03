@@ -20653,7 +20653,7 @@ def _run_single(
                 output_dir,
                 attempt_id=_deep_attempt_id,
                 pass_label=pass_label,
-                run_id_reason="pending_native_run",
+                run_id_reason="pending_durable_run",
             )
             zdeep.register(_deep)
             _deep.emit(
@@ -20662,8 +20662,9 @@ def _run_single(
                 pass_label=pass_label,
                 scheduler_mode=str(scheduler_mode),
                 halo_px=int(halo_px),
+                canvas_id=None,
                 run_id=None,
-                run_id_reason="pending_native_run",
+                run_id_reason="pending_durable_run",
             )
         except Exception:  # noqa: BLE001 - observer never fatal
             _deep = None
@@ -21313,22 +21314,25 @@ def _run_single(
             canvas = _resume_geometry[0]
         else:
             canvas = zg.build_canvas(descs)
-    # ZM-ZEGRID-INSTRUMENTED-BETA (T1): bind the REAL native ZeGrid run id into
-    # the deep observer as soon as it exists. The canvas identity IS the native
-    # manifest run id (``canvas.canvas_id``, published in ``r55_scheduler.run_id``
-    # and ``canvas.id``). Events before this point keep the explicit
-    # ``pending_native_run`` reason; none is backdated. ``attempt_id`` stays a
-    # separate observer-attempt identity.
+    # ZM-ZEGRID-INSTRUMENTED-BETA (T1): bind the GEOMETRIC canvas identity into
+    # the deep observer as soon as the canvas exists. ``canvas.canvas_id`` is a
+    # deterministic-per-canvas identity shared by EVERY run of the same corpus;
+    # it is therefore emitted as ``canvas_id`` and MUST NOT be used as the
+    # durable ``run_id`` (that is the registry/store identity, bound later, once
+    # the durable store/registry exists). Events before that point keep the
+    # explicit ``pending_durable_run`` reason; none is backdated. ``attempt_id``
+    # stays a separate observer-attempt identity.
     if _deep is not None:
         try:
-            _native_run_id = str(getattr(canvas, "canvas_id", "") or "")
-            if _native_run_id:
-                _deep.set_run_id(_native_run_id)
+            _canvas_id = str(getattr(canvas, "canvas_id", "") or "")
+            if _canvas_id:
+                _deep.set_canvas_id(_canvas_id)
                 _deep.emit(
                     "run_identity",
                     attempt_id=_deep_attempt_id,
-                    run_id=_native_run_id,
-                    run_id_reason=None,
+                    canvas_id=_canvas_id,
+                    run_id=None,
+                    run_id_reason="pending_durable_run",
                 )
         except Exception:  # noqa: BLE001 - observer never fatal
             pass
@@ -30749,6 +30753,33 @@ def _run_single(
                 f"{bool((_store.report().get('lock_info') or {}).get('orphan_recovered'))}",
                 callback=progress_callback,
             )
+    # ZM-ZEGRID-INSTRUMENTED-BETA (T1): bind the DURABLE run id into the deep
+    # observer once the durable store/registry exists. The durable identity is
+    # the store's ``run_id`` (``zegrid-<iso>-single-<id>``, persisted in
+    # run.json) when the store opened, else the in-memory registry ``run_id``.
+    # It is DISTINCT from the geometric ``canvas_id`` already bound at setup.
+    # Events before this point keep the explicit ``pending_durable_run`` reason;
+    # none is backdated. No deep event is emitted between the registry creation
+    # and this point, so the durable id is bound before the first cell executes.
+    if _deep is not None:
+        try:
+            _durable_run_id = None
+            _durable_store = _store_state.get("store")
+            if _durable_store is not None:
+                _durable_run_id = getattr(_durable_store, "run_id", None)
+            if not _durable_run_id and result_registry is not None:
+                _durable_run_id = getattr(result_registry, "run_id", None)
+            if _durable_run_id:
+                _deep.set_run_id(_durable_run_id)
+                _deep.emit(
+                    "run_identity",
+                    attempt_id=_deep_attempt_id,
+                    canvas_id=_deep.canvas_id,
+                    run_id=_durable_run_id,
+                    run_id_reason=None,
+                )
+        except Exception:  # noqa: BLE001 - observer never fatal
+            pass
     # M5-A REWORK-2: refuse an incompatible diagnostic-capture REQUEST right
     # after the store is known and BEFORE any expensive run work (and before the
     # R40 capture context is built). Pure predicate: no store/identity change,

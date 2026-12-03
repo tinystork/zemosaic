@@ -91,9 +91,9 @@ TOKEN_NOT_YET_AVAILABLE = "not_yet_available"
 # ---------------------------------------------------------------------------
 
 _RUN_START_KEYS = frozenset(
-    {"attempt_id", "pass_label", "scheduler_mode", "halo_px", "run_id", "run_id_reason"}
+    {"attempt_id", "pass_label", "scheduler_mode", "halo_px", "canvas_id", "run_id", "run_id_reason"}
 )
-_RUN_IDENTITY_KEYS = frozenset({"attempt_id", "run_id", "run_id_reason"})
+_RUN_IDENTITY_KEYS = frozenset({"attempt_id", "canvas_id", "run_id", "run_id_reason"})
 
 # VRAM high-water fields are attached to the final per-cell phase record AND to
 # every periodic cadence record; shared so the two schemas cannot diverge.
@@ -344,6 +344,7 @@ class DeepTelemetryRecorder:
         attempt_id: str,
         run_id: str | None = None,
         run_id_reason: str | None = None,
+        canvas_id: str | None = None,
         pass_label: str | None = None,
         max_events: int = DEFAULT_MAX_EVENTS,
         max_bytes: int = DEFAULT_MAX_BYTES,
@@ -351,6 +352,7 @@ class DeepTelemetryRecorder:
         self._root = Path(root_dir) / _FOLDER_NAME
         self._attempt_id = str(attempt_id)
         self._attempt_dir = self._root / f"attempt-{self._attempt_id}"
+        self._canvas_id = None if canvas_id is None else str(canvas_id)
         self._run_id = None if run_id is None else str(run_id)
         self._run_id_reason = None if self._run_id is not None else (
             str(run_id_reason)[:_MAX_STR_LEN] if run_id_reason else TOKEN_NOT_YET_AVAILABLE
@@ -392,14 +394,38 @@ class DeepTelemetryRecorder:
 
     # -- identity ----------------------------------------------------------
     def set_run_id(self, run_id: str | None) -> None:
+        """Bind the DURABLE run id (registry/store) once it exists.
+
+        Distinct from :meth:`set_canvas_id`: ``canvas_id`` is the geometric
+        canvas identity (stable per canvas, shared by every run of the same
+        corpus), while ``run_id`` is the unique durable run identity
+        (``r55_result_registry.run_id`` / ``r55_durable_store.store.run_id``).
+        Binding the durable id clears the pending reason; clearing it restores
+        the explicit not-yet-available reason.
+        """
         if self._closed:
             return
         self._run_id = None if run_id is None else str(run_id)
         self._run_id_reason = None if self._run_id is not None else TOKEN_NOT_YET_AVAILABLE
 
+    def set_canvas_id(self, canvas_id: str | None) -> None:
+        """Bind the GEOMETRIC canvas identity (``canvas.canvas_id``).
+
+        Always available once the canvas is built, but never the durable run
+        identity: it is stable per canvas and shared by every run of the same
+        corpus, so it must never be emitted as ``run_id``.
+        """
+        if self._closed:
+            return
+        self._canvas_id = None if canvas_id is None else str(canvas_id)
+
     @property
     def attempt_id(self) -> str:
         return self._attempt_id
+
+    @property
+    def canvas_id(self) -> str | None:
+        return self._canvas_id
 
     @property
     def run_id(self) -> str | None:
@@ -472,6 +498,7 @@ class DeepTelemetryRecorder:
                     "ts_mono": time.monotonic(),
                     "event": str(event)[:64],
                     "attempt_id": self._attempt_id,
+                    "canvas_id": self._canvas_id,
                     "run_id": self._run_id,
                     "run_id_reason": self._run_id_reason,
                     "data": data,
@@ -523,6 +550,7 @@ class DeepTelemetryRecorder:
         summary = {
             "schema": "zemosaic-deep-telemetry-summary-v1",
             "attempt_id": self._attempt_id,
+            "canvas_id": self._canvas_id,
             "run_id": self._run_id,
             "run_id_reason": self._run_id_reason,
             "pass_label": self._pass_label,

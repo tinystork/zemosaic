@@ -265,26 +265,48 @@ def test_native_run_id_and_no_null_only_phase_and_tile_correlation(tmp_path, mon
     )
     canvas_id = (manifest.get("canvas") or {}).get("id")
     assert canvas_id
+    # The durable run identity is the store's run.json ``run_id`` — the unique
+    # durable run id, NOT the deterministic-per-canvas canvas id.
+    durable_run_id = json.loads(
+        (out / "zegrid-durable" / "run.json").read_text(encoding="utf-8")
+    )["run_id"]
+    assert durable_run_id
 
-    # T1: summary carries the TRUE native manifest run id.
-    assert summary["run_id"] == canvas_id
+    # T1: summary carries the THREE-WAY identity: canvas_id (geometric) and
+    # run_id (durable) are DISTINCT, both truthfully present.
+    assert summary["canvas_id"] == canvas_id
+    assert summary["run_id"] == durable_run_id
+    assert summary["run_id"] != summary["canvas_id"]
     assert summary["run_id_reason"] is None
 
     # run_start precedes identity and keeps the explicit pending reason.
     run_start = [r for r in events if r["event"] == "run_start"]
     assert run_start and run_start[0]["run_id"] is None
-    assert run_start[0]["run_id_reason"] == "pending_native_run"
+    assert run_start[0]["run_id_reason"] == "pending_durable_run"
 
-    # run_identity binds the native id; every subsequent substantive event
-    # carries it (attempt_id remains a separate observer-attempt identity).
+    # run_identity events: the FIRST binds the geometric canvas id (run still
+    # pending); the LAST binds the durable run id. attempt_id stays a separate
+    # observer-attempt identity throughout.
     identity = [r for r in events if r["event"] == "run_identity"]
-    assert identity and identity[0]["run_id"] == canvas_id
-    assert identity[0]["attempt_id"] == summary["attempt_id"]
+    assert len(identity) >= 2, identity
+    first_id = identity[0]
+    assert first_id["canvas_id"] == canvas_id
+    assert first_id["run_id"] is None
+    assert first_id["run_id_reason"] == "pending_durable_run"
+    assert first_id["attempt_id"] == summary["attempt_id"]
+    last_id = identity[-1]
+    assert last_id["run_id"] == durable_run_id
+    assert last_id["canvas_id"] == canvas_id
+    assert last_id["run_id_reason"] is None
+    # The durable run id is bound BEFORE any cell executes: consumer events
+    # (which run after the durable store/registry exists) carry it.
     substantive = [
         r for r in events
-        if r["event"] in ("phase", "plan_admission", "consumer_start", "consumer_end")
+        if r["event"] in ("consumer_start", "consumer_end", "producer_start", "producer_end")
     ]
-    assert all(r["run_id"] == canvas_id for r in substantive)
+    assert substantive
+    assert all(r["run_id"] == durable_run_id for r in substantive)
+    assert all(r["canvas_id"] == canvas_id for r in substantive)
 
     # T4: no null-only phase record survives; useful phases remain.
     phases = [r for r in events if r["event"] == "phase"]
