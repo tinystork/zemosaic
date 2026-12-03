@@ -20360,6 +20360,13 @@ def _run_single(
     # (``_normalize_gauge_import_option``); ``None`` keeps today's behaviour.
     gauge_import=None,
     stop_channel=None,
+    # ZM-ZEGRID-INSTRUMENTED-BETA (GUI): run-scoped native deep instrumentation
+    # flag. The worker derives this from the already-transported GUI logging
+    # level (``logging_level_config == "DEBUG"``) and passes it explicitly;
+    # the engine combines it with the ZEMOSAIC_DEEP_TELEMETRY env override at
+    # the activation seam below (explicit OR env). Selecting DEBUG in the GUI
+    # logging dropdown therefore implies deep instrumentation for that run.
+    deep_telemetry: bool = False,
 ):
     _gauge_import_option = gauge_import
     # ZM-GAUGE-SWAP-G2A: the execution policy is read from the EXISTING worker
@@ -20413,14 +20420,20 @@ def _run_single(
     _output_dir_existed = output_dir.exists()
     output_dir.mkdir(parents=True, exist_ok=True)
     # ZM-ZEGRID-INSTRUMENTED-BETA: deep native observation (passive, default
-    # OFF). Enabled ONLY by the ZEMOSAIC_DEEP_TELEMETRY env switch. OFF allocates
+    # OFF). Enabled by the run-scoped ``deep_telemetry`` flag (GUI logging level
+    # DEBUG) OR the explicit ZEMOSAIC_DEEP_TELEMETRY env switch. OFF allocates
     # no folder/thread; ON creates ONE bounded sanitized diagnostic folder under
     # this pass output and copies already-computed facts. Never a decision input
     # and never fatal (guarded). Closed by ``_run_single_guarded``'s finally via
     # the module registry (same pattern as the per-run VRAM sampler).
     _deep = None
     _deep_attempt_id = f"a{time.time_ns()}_{os.getpid()}"
-    if zdeep.deep_telemetry_enabled():
+    # GUI logging level DEBUG implies native deep instrumentation (product
+    # contract); the env switch remains the intentionally process-scoped
+    # expert/headless override. The GUI-derived flag itself is run-scoped, so a
+    # later INFO/WARN/ERROR run cannot inherit DEBUG activation when that
+    # explicit env override is absent.
+    if deep_telemetry or zdeep.deep_telemetry_enabled():
         try:
             _deep = zdeep.DeepTelemetryRecorder(
                 output_dir,
@@ -34268,6 +34281,12 @@ def run_zegrid_mode(
     r40_seam_capture_disk_budget_bytes: int | None = None,
     telemetry: object | None = None,
     stop_channel: object | None = None,
+    # ZM-ZEGRID-INSTRUMENTED-BETA (GUI): run-scoped native deep instrumentation
+    # intent. The worker derives this from the already-transported GUI logging
+    # level (``logging_level_config == "DEBUG"``) and passes it explicitly;
+    # the engine combines it with the ZEMOSAIC_DEEP_TELEMETRY env override at
+    # the ``_run_single`` activation seam (explicit OR env).
+    deep_telemetry: bool | None = None,
 ) -> None:
     # Validated (never guessed) BEFORE any directory, lock, state or output is
     # created: a malformed import option can never leave a partial run behind.
@@ -34755,6 +34774,11 @@ def run_zegrid_mode(
         this ``finally`` is the safety net for a science failure, a
         cancellation (``BaseException``) or any unexpected escape.
         """
+        # ZM-ZEGRID-INSTRUMENTED-BETA (GUI): thread the run-scoped deep
+        # instrumentation flag (GUI logging level DEBUG) into every pass. The
+        # explicit ZEMOSAIC_DEEP_TELEMETRY env switch is still OR-ed inside
+        # ``_run_single``, so direct/headless runs keep the expert override.
+        kwargs.setdefault("deep_telemetry", bool(deep_telemetry))
         try:
             return _run_single(*args, **kwargs)
         finally:

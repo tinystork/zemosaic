@@ -31473,6 +31473,18 @@ def run_hierarchical_mosaic(
                 csv_path=_zg_csv_path,
                 log_and_callback=_log_and_callback,
             )
+            # ZM-ZEGRID-INSTRUMENTED-BETA (GUI): the existing GUI logging
+            # dropdown value DEBUG implicitly enables native deep
+            # instrumentation for this ZeGrid run (product contract). This is
+            # a run-scoped explicit bool derived from the already-transported
+            # ``logging_level_config``; the explicit ZEMOSAIC_DEEP_TELEMETRY
+            # env switch stays the expert/headless override (OR-ed inside the
+            # engine). No shell/environment preparation is required for a GUI
+            # DEBUG run, and no process-global is set here, so a later
+            # INFO/WARN/ERROR run in the same process cannot inherit it.
+            _deep_telemetry = (
+                str(logging_level_config or "").strip().upper() == "DEBUG"
+            )
             try:
                 run_zegrid_mode(
                         input_folder=input_folder,
@@ -31512,6 +31524,7 @@ def run_hierarchical_mosaic(
                     zegrid_gauge_import=zegrid_gauge_import,
                     zconfig=zconfig,
                     telemetry=_zg_telemetry,
+                    deep_telemetry=_deep_telemetry,
                 )
             finally:
                 _zg_telemetry.close()
