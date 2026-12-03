@@ -2278,7 +2278,7 @@ def _heartbeat_interval(value) -> float:
     return interval
 
 
-def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, initargs=(), emit=None, meta=None, serial_fallback: bool = True, heartbeat=None, heartbeat_interval_s: float = 5.0, consume=None, state_cb=None, on_fatal=None):
+def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, initargs=(), emit=None, meta=None, serial_fallback: bool = True, heartbeat=None, heartbeat_interval_s: float = 5.0, consume=None, state_cb=None, on_fatal=None, observe=None, observe_interval_s: float = 0.5):
     """Run ``worker`` over ``tasks`` in order; returns a list of results.
 
     ``worker`` must be a module-level (picklable-by-reference) pure function of
@@ -2577,6 +2577,26 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
         # failure, because the store contract refuses every later intake anyway
         # and blindly consuming would only manufacture silent non-commits.
         consume_state = {"enabled": consume is not None, "stop_reason": None}
+
+        # ZM-ZEGRID-INSTRUMENTED-BETA: optional live observation callback,
+        # invoked at a bounded cadence WHILE the pool children are alive (never
+        # once before spawn or after join). Pure observation; never fatal and
+        # never delays/submits/retries work to obtain a sample.
+        _observe_last = None
+
+        def _maybe_observe(now):
+            nonlocal _observe_last
+            if observe is None:
+                return
+            if _observe_last is not None and (
+                now - _observe_last
+            ) < float(observe_interval_s):
+                return
+            _observe_last = now
+            try:
+                observe()
+            except Exception:  # noqa: BLE001 - observation never fatal
+                pass
 
         def _call_heartbeat(now):
             nonlocal last_call
@@ -2931,14 +2951,22 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
         if submit_failure is not None:
             _raise_submit_failure(submit_failure, tasks)
         pending = set(futures)
+        _maybe_observe(time.monotonic())
         while pending:
-            if heartbeat is None:
+            _maybe_observe(time.monotonic())
+            if heartbeat is None and observe is None:
                 done, pending = concurrent.futures.wait(
                     pending, return_when=concurrent.futures.FIRST_COMPLETED
                 )
             else:
                 now = time.monotonic()
-                timeout = max(0.0, interval_s - (now - last_call))
+                if heartbeat is not None:
+                    timeout = max(0.0, interval_s - (now - last_call))
+                else:
+                    # ZM-ZEGRID-INSTRUMENTED-BETA: bounded observation deadline
+                    # so a long in-flight wait still samples before first
+                    # completion (never delays/retries/blocks scientific work).
+                    timeout = max(0.0, float(observe_interval_s))
                 done, pending = concurrent.futures.wait(
                     pending,
                     timeout=timeout,

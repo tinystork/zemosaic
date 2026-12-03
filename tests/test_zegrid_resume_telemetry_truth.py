@@ -56,8 +56,15 @@ class _TelemetryRecorder:
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
-    def maybe_emit_stats(self, ctx) -> None:
+    def emit_stats(self, ctx, *, force: bool = False) -> dict:
+        """Mirror the controller's ``emit_stats`` surface (ZM-ZEGRID-DISK-TELEMETRY)."""
         self.calls.append(dict(ctx))
+        return dict(ctx)
+
+    def maybe_emit_stats(self, ctx) -> None:
+        # Legacy seam kept for compatibility; the product now publishes via
+        # ``emit_stats``.
+        self.emit_stats(ctx)
 
 
 def _run_with_telemetry(tmp_path, monkeypatch, *, use_gpu, resume_mode="never",
@@ -65,6 +72,10 @@ def _run_with_telemetry(tmp_path, monkeypatch, *, use_gpu, resume_mode="never",
     """Same product run as ``RERUN._run``, with an optional telemetry sink."""
     if use_gpu:
         RERUN.R55._fake_gpu_available(monkeypatch)
+        # SIMULATED GPU KERNEL: same seam as ``RERUN._run``. The fresh-run
+        # attribution test drives the real GPU path with CPU math (no CuPy),
+        # so the run must succeed to reach the telemetry/manifest assertions.
+        RERUN._cpu_math(monkeypatch)
     corpus = RERUN._corpus(tmp_path)
     out = tmp_path / "out"
     store = out / "zegrid-durable"

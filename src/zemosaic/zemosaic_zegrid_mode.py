@@ -154,9 +154,25 @@ from .core.zegrid import tile_checkpoints as ztcp
 from .core.zegrid import prepare_pipeline as zprep
 from .core.zegrid import memory_peak as zmem
 from .core.zegrid import sweep as zsw
+from .core.zegrid import deep_telemetry as zdeep
 from .core.zegrid.executor import ExecutorConfig
 
 logger = logging.getLogger("ZeMosaicWorker").getChild("zegrid_mode")
+
+
+def _deep_emit(event, **facts):
+    """Copy already-computed scalar facts into the deep observer (if active).
+
+    Pure observation, guarded, never a decision input and never fatal. Used from
+    module-level producer/consumer functions that cannot see the ``_run_single``
+    closure variable directly (the recorder is resolved via the module registry).
+    """
+    try:
+        recorder = zdeep.current()
+        if recorder is not None:
+            recorder.emit(event, **facts)
+    except Exception:  # noqa: BLE001 - observer never fatal
+        pass
 
 ProgressCallback = Optional[Callable[[str, object, str], None]]
 
@@ -1842,8 +1858,28 @@ def _build_one_cell_cache(
         )
     _pmap_meta: dict = {}
     try:
+        # ZM-ZEGRID-INSTRUMENTED-BETA: live producer observation while the cache
+        # pool children are alive (bounded cadence, parent + live children). The
+        # callback is built only when deep observation is active; otherwise
+        # ``None`` keeps the historical call shape byte-for-byte.
+        _observe = None
+        _deep_rec = zdeep.current()
+        if _deep_rec is not None:
+            _cid = getattr(cell, "cell_id", None)
+            _cap = int(workers)
+
+            def _observe():
+                try:
+                    _deep_rec.sample(
+                        "producer_sample",
+                        cell_id=_cid,
+                        **zdeep.sample_process_tree(planned_worker_cap=_cap),
+                    )
+                except Exception:  # noqa: BLE001 - observer never fatal
+                    pass
         results = zpar.pmap(
-            _cell_cache_frame_worker, tasks, workers, meta=_pmap_meta
+            _cell_cache_frame_worker, tasks, workers, meta=_pmap_meta,
+            observe=_observe,
         )
     except BaseException as _exc:
         # Only a VERIFIED cache-worker host allocation becomes a producer
@@ -7082,6 +7118,17 @@ def _prepare_stack_cell(task, *, cache_workers=None, recovery_attempt=0):
         }}
     cache_dir = Path(cache_dir)
 
+    # ZM-ZEGRID-INSTRUMENTED-BETA: producer START (real cache-build window).
+    _deep_emit(
+        "producer_start",
+        cell_id=cid,
+        n_frames=len(mem.patch_ids),
+        patch_hw="x".join(str(int(v)) for v in _patch_shape_hw),
+        cache_workers_cap=int(cache_workers) if cache_workers is not None else None,
+        recovery_attempt=int(recovery_attempt),
+        storage_profile=str(storage_profile),
+    )
+
     # Build the cell cache (parallel reproject; the worker count is bounded by
     # the joint planner — full budget when only one cell is active, cpu//K for K
     # concurrent cells, so the total never explodes to K x cache_build_workers).
@@ -7117,6 +7164,13 @@ def _prepare_stack_cell(task, *, cache_workers=None, recovery_attempt=0):
             recovery_attempt=int(recovery_attempt),
         )
     cache_build_s = time.perf_counter() - t0
+    # ZM-ZEGRID-INSTRUMENTED-BETA: producer END (real cache-build window closed).
+    _deep_emit(
+        "producer_end",
+        cell_id=cid,
+        cache_build_s=round(float(cache_build_s), 6),
+        n_frames=len(mem.patch_ids),
+    )
     _live_progress(
         {
             "cell_id": cid,
@@ -7271,6 +7325,16 @@ def _release_unit_cache(payload):
     if cache_dir is None:
         return False
     _safe_rmtree(cache_dir, None)
+    # ZM-ZEGRID-INSTRUMENTED-BETA: resource release decision (reservation-release
+    # fact). Observation only; fires even when no science manifest is written.
+    _cell_obj = payload.get("cell")
+    _deep_emit(
+        "decision",
+        kind="release",
+        status="released",
+        cell_id=str(getattr(_cell_obj, "cell_id", "")) or None,
+        reservation_source="aligned_cache_dir_released",
+    )
     return True
 
 
@@ -7311,6 +7375,41 @@ def _consume_stack_cell(prepared, *, tile_size=None):
     cid = cell.cell_id
 
     t0 = time.perf_counter()
+    # ZM-ZEGRID-INSTRUMENTED-BETA: consumer START (real stack window) with actual
+    # N/patch/provider/sink/workspace facts copied from the prepared cell.
+    _deep_emit(
+        "consumer_start",
+        cell_id=cid,
+        backend=str(getattr(_STACK_CONFIG, "backend", "cpu")),
+        mode=str(mode),
+        tile_px=int(tile_size) if tile_size is not None else None,
+        storage_profile=str(storage_profile),
+        n_frames=int(len(mem.patch_ids)) if hasattr(mem, "patch_ids") else None,
+        patch_hw="x".join(str(int(v)) for v in patch_shape_hw),
+        provider=(
+            "MemmapCanonicalProvider"
+            if zsp.is_bounded(storage_profile)
+            else "in_memory"
+        ),
+        sink=(
+            "BoundedCountingRejectionSink"
+            if zsp.is_bounded(storage_profile)
+            else "dense_rejection_mask"
+        ),
+        workspace_bytes=int(bound) if isinstance(bound, int) else None,
+    )
+    # ZM-ZEGRID-INSTRUMENTED-BETA: one bounded consumer-side sweep at the stack
+    # window (covers any concurrent producer overlap). Observation only.
+    try:
+        _crec = zdeep.current()
+        if _crec is not None:
+            _crec.sample(
+                "consumer_sample",
+                cell_id=cid,
+                **zdeep.sample_process_tree(),
+            )
+    except Exception:  # noqa: BLE001 - observer never fatal
+        pass
     _phase_profiler = (
         zspp.StackPhaseProfiler(
             backend=str(getattr(_STACK_CONFIG, "backend", "cpu"))
@@ -7445,6 +7544,24 @@ def _consume_stack_cell(prepared, *, tile_size=None):
                 prepared["_tile_prefetch_producer_alive_after_join"] = True
             raise
     stack_s = time.perf_counter() - t0
+    # ZM-ZEGRID-INSTRUMENTED-BETA: consumer END (real stack window closed).
+    _deep_emit(
+        "consumer_end",
+        cell_id=cid,
+        stack_s=round(float(stack_s), 6),
+        backend=str(getattr(_STACK_CONFIG, "backend", "cpu")),
+        n_frames=int(manifest.get("n_frames", 0)) if isinstance(manifest, dict) else None,
+        provider=(
+            "MemmapCanonicalProvider"
+            if zsp.is_bounded(storage_profile)
+            else "in_memory"
+        ),
+        sink=(
+            "BoundedCountingRejectionSink"
+            if zsp.is_bounded(storage_profile)
+            else "dense_rejection_mask"
+        ),
+    )
     if mode != "external":
         # The RAM/stream path has no tile spool: ONE honest phase pair.
         _live_progress(
@@ -7668,6 +7785,16 @@ def _consume_stack_cell(prepared, *, tile_size=None):
     # best-effort; a failure is reported so the parent can WARN + record.
     cleanup_failed = (
         False if source_context is not None else not _safe_rmtree(cache_dir, None)
+    )
+    # ZM-ZEGRID-INSTRUMENTED-BETA: per-cell cache release (resource-release fact
+    # for the serial/CPU consumer path; the GPU pipeline releases via
+    # ``_release_unit_cache``). Observation only.
+    _deep_emit(
+        "decision",
+        kind="release",
+        status="released",
+        cell_id=cid,
+        reservation_source="aligned_cache_dir_released",
     )
 
     result = {
@@ -20285,6 +20412,34 @@ def _run_single(
     # pre-run state (and can never delete a folder the user already had).
     _output_dir_existed = output_dir.exists()
     output_dir.mkdir(parents=True, exist_ok=True)
+    # ZM-ZEGRID-INSTRUMENTED-BETA: deep native observation (passive, default
+    # OFF). Enabled ONLY by the ZEMOSAIC_DEEP_TELEMETRY env switch. OFF allocates
+    # no folder/thread; ON creates ONE bounded sanitized diagnostic folder under
+    # this pass output and copies already-computed facts. Never a decision input
+    # and never fatal (guarded). Closed by ``_run_single_guarded``'s finally via
+    # the module registry (same pattern as the per-run VRAM sampler).
+    _deep = None
+    _deep_attempt_id = f"a{time.time_ns()}_{os.getpid()}"
+    if zdeep.deep_telemetry_enabled():
+        try:
+            _deep = zdeep.DeepTelemetryRecorder(
+                output_dir,
+                attempt_id=_deep_attempt_id,
+                pass_label=pass_label,
+                run_id_reason="pending_native_run",
+            )
+            zdeep.register(_deep)
+            _deep.emit(
+                "run_start",
+                attempt_id=_deep_attempt_id,
+                pass_label=pass_label,
+                scheduler_mode=str(scheduler_mode),
+                halo_px=int(halo_px),
+                run_id=None,
+                run_id_reason="pending_native_run",
+            )
+        except Exception:  # noqa: BLE001 - observer never fatal
+            _deep = None
     # ZM-ZEGRID-R53: ONE validated effective halo width for this run. The product
     # entry (``run_zegrid_mode``) resolves and validates it BEFORE any expensive
     # work and passes it explicitly; this defensive re-validation never changes a
@@ -20765,6 +20920,21 @@ def _run_single(
         tiles_total: int | None = None,
         extra: dict | None = None,
     ) -> None:
+        # ZM-ZEGRID-INSTRUMENTED-BETA: deep phase facts are emitted INDEPENDENT of
+        # the legacy ``telemetry`` controller, so a deep-ON run without a legacy
+        # controller still records phase boundaries. Pure observation; guarded.
+        if _deep is not None:
+            try:
+                _deep.emit(
+                    "phase",
+                    phase_name=phase_name,
+                    phase_index=phase_index,
+                    tiles_done=tiles_done,
+                    tiles_total=tiles_total,
+                    **(extra or {}),
+                )
+            except Exception:  # noqa: BLE001 - observer never fatal
+                pass
         if telemetry is None:
             return
         try:
@@ -22589,6 +22759,14 @@ def _run_single(
         try:
             _adm, _final = _admit(_initial_bundle)
         except rcontract.AdmissionExhausted as _adm_exc:
+            # ZM-ZEGRID-INSTRUMENTED-BETA: copy the refusal decision (stable
+            # reason code, no exception text).
+            _deep_emit(
+                "decision",
+                kind="admit",
+                status="refused",
+                reason_code="AdmissionExhausted",
+            )
             _emit(
                 "ZeGrid refused: the executable plan could not be admitted under "
                 f"{rcontract.ADMIT_FACTOR_NUM}/{rcontract.ADMIT_FACTOR_DEN} of the freshly "
@@ -23015,6 +23193,59 @@ def _run_single(
             callback=progress_callback,
         )
 
+    # ZM-ZEGRID-INSTRUMENTED-BETA: copy the FINAL admitted plan facts AFTER the
+    # effective backend adoption (requested vs selected vs executed kept
+    # separate). Observation only; never a decision input.
+    if _deep is not None:
+        try:
+            _cell_res = getattr(_final, "cell_reservations", {}) or {}
+            _res_total = 0
+            if isinstance(_cell_res, dict):
+                _res_total = sum(
+                    int(v) for v in _cell_res.values()
+                    if isinstance(v, int)
+                )
+            _deep.emit(
+                "plan_admission",
+                backend_requested=_requested_backend,
+                backend_selected=("gpu" if _gpu_selected_by_host else "cpu"),
+                backend_executed=_effective_backend,
+                available_now_bytes=available_now,
+                per_cell_budget_bytes=per_cell_budget,
+                cells_total=int(total_cells),
+                cell_reservations_count=len(_cell_res) if isinstance(_cell_res, dict) else 0,
+                reservation_bytes=(_res_total or None),
+                mode=str(chosen_mode) if chosen_mode is not None else None,
+                cells_in_flight=cells_in_flight,
+                cache_workers_per_cell=cache_workers_per_cell,
+                gpu_tile_px=gpu_ctx.get("gpu_streaming_tile"),
+                vram_budget_bytes=gpu_ctx.get("vram_budget_bytes"),
+            )
+            # Reserve decision: the FINAL admitted per-cell reservations.
+            if isinstance(_cell_res, dict) and _cell_res:
+                for _rid, _rbytes in _cell_res.items():
+                    _deep.emit(
+                        "decision",
+                        kind="reserve",
+                        status="reserved",
+                        cell_id=str(_rid),
+                        reservation_bytes=(
+                            int(_rbytes) if isinstance(_rbytes, int) else None
+                        ),
+                        backend=_effective_backend,
+                    )
+            # Run decision: the FINAL admitted bundle is about to execute.
+            _deep.emit(
+                "decision",
+                kind="run",
+                status="accepted",
+                backend=_effective_backend,
+                cells_total=int(total_cells),
+                mode=str(chosen_mode) if chosen_mode is not None else None,
+            )
+        except Exception:  # noqa: BLE001 - observer never fatal
+            pass
+
     # Per-cell bounds of the FINAL bundle (the values the workers really use).
     for (_row, _col, _cell, _patch, _mem), _spec in zip(cell_ctxs, _final.cell_specs):
         _inmem_b, _stream_b, _gpu_b = _spec[4], _spec[5], _spec[6]
@@ -23032,6 +23263,34 @@ def _run_single(
                 if _gpu_b is not None else ""
             ),
             callback=progress_callback,
+        )
+        # ZM-ZEGRID-INSTRUMENTED-BETA: per-cell plan facts (N/patch/core/workspace/
+        # provider/sink) copied from the final bundle. Observation only.
+        _deep_emit(
+            "decision",
+            kind="plan_cell",
+            status="accepted",
+            cell_id=str(_cell.cell_id),
+            n_frames=int(_n),
+            patch_hw="x".join(
+                str(int(v)) for v in (
+                    int(_patch.patch.height), int(_patch.patch.width)
+                )
+            ),
+            workspace_bytes=(
+                int(_stream_b) if _stream_b is not None else int(_inmem_b)
+            ),
+            provider=(
+                "MemmapCanonicalProvider"
+                if zsp.is_bounded(_final.storage_profile)
+                else "in_memory"
+            ),
+            sink=(
+                "BoundedCountingRejectionSink"
+                if zsp.is_bounded(_final.storage_profile)
+                else "dense_rejection_mask"
+            ),
+            backend=_effective_backend,
         )
 
     _emit(
@@ -23111,6 +23370,42 @@ def _run_single(
     )
 
     task_cids = [t[0].cell_id for t in cell_tasks]
+    # ZM-ZEGRID-INSTRUMENTED-BETA: admit decision facts (already computed) copied
+    # from the native RAM contract objects. Observation only; never a decision.
+    if _deep is not None:
+        try:
+            _cell_res_final = getattr(_final, "cell_reservations", {}) or {}
+            _res_final_total = (
+                sum(int(v) for v in _cell_res_final.values() if isinstance(v, int))
+                if isinstance(_cell_res_final, dict)
+                else None
+            )
+            _deep.emit(
+                "decision",
+                kind="admit",
+                status="accepted",
+                backend=_effective_backend,
+                cells_total=int(total_cells),
+                plan_budget_bytes=int(_final.envelope.budget_bytes),
+                admit_budget_bytes=int(_adm.final_observation.budget_bytes),
+                reservation_bytes=(_res_final_total or None),
+                attempt=int(getattr(_adm, "replans", 0)),
+                reservation_source=(
+                    "reservation_bytes" if _cell_res_final else "model"
+                ),
+            )
+            # Refusal / replan / retry decision ledger from the bounded admission.
+            if int(getattr(_adm, "replans", 0)):
+                _deep.emit(
+                    "decision",
+                    kind="replan",
+                    status="retry",
+                    retry_count=int(_adm.replans),
+                    backend=_effective_backend,
+                    cells_total=int(total_cells),
+                )
+        except Exception:  # noqa: BLE001 - observer never fatal
+            pass
     # ZM-GAUGE-SWAP-G2b (O2): ONE structured, JSON-safe manifest block for the
     # gauge memory policy. ``None`` for every ram_only run, so the pre-G2b
     # manifest is preserved byte for byte. Diagnostic only: never an input.
@@ -24046,6 +24341,14 @@ def _run_single(
             )
             _live_run_id = getattr(_live_store, "run_id", None)
         _live_run_id = str(_live_run_id or f"pid{os.getpid()}")
+        # ZM-ZEGRID-INSTRUMENTED-BETA: bind the native run id into the deep
+        # observer once actually known (honest pid-fallback is already a run id).
+        if _deep is not None:
+            try:
+                _deep.set_run_id(_live_run_id)
+                _deep.emit("run_identity", attempt_id=_deep_attempt_id, run_id=_live_run_id, run_id_reason=None)
+            except Exception:  # noqa: BLE001 - observer never fatal
+                pass
         _live_dir = Path(disk_root) / zcs.LIVE_DIR_NAME
         _live_states = zcs.LiveCellStates()
         try:
@@ -25539,6 +25842,26 @@ def _run_single(
                             ).isoformat(),
                         }
                     )
+                    # ZM-ZEGRID-INSTRUMENTED-BETA: copy the refusal/failure
+                    # scalar facts (never the exception text) into the observer.
+                    _deep_emit(
+                        "decision",
+                        kind=f"{stage}_failure",
+                        status="failed",
+                        cell_id=(unit or {}).get("cell_id") if unit else None,
+                        tile_px=(unit or {}).get("tile_px") if unit else None,
+                        attempt=int(recovery_retries),
+                        retry_count=int(recovery_retries),
+                    )
+                    if str(stage) == "consumer":
+                        # Structured consumer-failure event (stable token, no
+                        # exception text, never masks the primary error).
+                        _deep_emit(
+                            "consumer_failure",
+                            cell_id=(unit or {}).get("cell_id") if unit else None,
+                            stage=str(stage),
+                            error_token="cell_stack_failed",
+                        )
             except Exception:
                 # Diagnostics capture must NEVER interfere with the failure path.
                 pass
@@ -34437,6 +34760,23 @@ def run_zegrid_mode(
         finally:
             try:
                 zvh.stop_all_active_vram_samplers(reason="run_exit")
+            except Exception:
+                pass
+            # ZM-ZEGRID-INSTRUMENTED-BETA: structured cleanup/close decision
+            # before the recorder is closed (reservation-release facts).
+            try:
+                _crec = zdeep.current()
+                if _crec is not None:
+                    _crec.emit(
+                        "decision",
+                        kind="cleanup",
+                        status="closed",
+                        run_id=_crec.run_id,
+                    )
+            except Exception:
+                pass
+            try:
+                zdeep.close_all("run_exit")
             except Exception:
                 pass
 
