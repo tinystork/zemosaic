@@ -45,6 +45,7 @@ __all__ = (
     "counter_labeling",
     "DeepTelemetryRecorder",
     "sample_process_tree",
+    "sample_parent_rss",
     "register",
     "close_all",
     "current",
@@ -62,6 +63,9 @@ _MAX_STR_LEN = 256
 MAX_PROCESS_ROWS = 128
 _MAX_LIST_LEN = 128
 _MAX_KEYS = 64
+# Bounded field-name diagnostics: at most this many distinct dropped field
+# names are retained in the summary (a single "<more>" bucket absorbs overflow).
+_DROPPED_FIELD_NAME_CAP = 64
 
 _FOLDER_NAME = "deep-telemetry"
 _EVENTS_FILE = "events.jsonl"
@@ -90,17 +94,57 @@ _RUN_START_KEYS = frozenset(
     {"attempt_id", "pass_label", "scheduler_mode", "halo_px", "run_id", "run_id_reason"}
 )
 _RUN_IDENTITY_KEYS = frozenset({"attempt_id", "run_id", "run_id_reason"})
+
+# VRAM high-water fields are attached to the final per-cell phase record AND to
+# every periodic cadence record; shared so the two schemas cannot diverge.
+_VRAM_HIGH_WATER_KEYS = frozenset(
+    {
+        "vram_high_water_sampled_mb", "vram_high_water_label",
+        "vram_high_water_sample_count", "vram_high_water_interval_s",
+        "vram_reservation_mb", "vram_high_water_source",
+        "vram_high_water_effective_cadence_degraded",
+        "vram_high_water_unavailable_reason",
+    }
+)
+# Resume telemetry-truth fields attached to the final per-cell phase record.
+_RESUME_TRUTH_KEYS = frozenset(
+    {"executed_this_attempt", "restored_durable_cells", "historical_restored_cells"}
+)
 _PHASE_KEYS = frozenset(
     {"phase_name", "phase_index", "tiles_done", "tiles_total", "use_gpu", "cell_id"}
-)
+).union(_VRAM_HIGH_WATER_KEYS).union(_RESUME_TRUTH_KEYS)
 _PLAN_ADMISSION_KEYS = frozenset(
     {
         "backend_requested", "backend_selected", "backend_executed",
         "available_now_bytes", "per_cell_budget_bytes", "cells_total",
         "cell_reservations_count", "gpu_tile_px", "vram_budget_bytes",
-        "mode", "cells_in_flight", "cache_workers_per_cell", "reservation_bytes",
+        "mode", "cells_in_flight", "cache_workers_per_cell",
+        "reservation_inventory_bytes", "runtime_aggregate_bytes",
     }
 )
+
+# Lightweight per-tile-boundary observation (T5): OWN-process RSS only, never a
+# process-tree PSS/USS sweep. ``tile_index`` is monotonically increasing within
+# one cell's stacking window; ``parent_rss_*`` states clearly it is the stacking
+# process's own resident set, not an allocation measurement.
+_TILE_SAMPLE_KEYS = frozenset(
+    {
+        "cell_id", "tile_index", "tiles_total",
+        "parent_rss_bytes", "parent_rss_source", "parent_rss_label",
+        "parent_rss_unavailable_reason",
+    }
+)
+
+# The existing ~1.5 s periodic cadence (VRAM high-water sampler) publishes this
+# instead of a null-only ``phase`` record: active cell/tile correlation plus the
+# parent's OWN lightweight RSS and the sampled VRAM high-water fields.
+_PERIODIC_KEYS = frozenset(
+    {
+        "cell_id", "tile_index", "tiles_total",
+        "parent_rss_bytes", "parent_rss_source", "parent_rss_label",
+        "parent_rss_unavailable_reason",
+    }
+).union(_VRAM_HIGH_WATER_KEYS)
 _PRODUCER_KEYS = frozenset(
     {"cell_id", "n_frames", "patch_hw", "cache_workers_cap", "recovery_attempt", "storage_profile"}
 )
@@ -108,7 +152,8 @@ _PRODUCER_END_KEYS = frozenset({"cell_id", "cache_build_s", "n_frames"})
 _CONSUMER_START_KEYS = frozenset(
     {
         "cell_id", "backend", "mode", "tile_px", "storage_profile",
-        "n_frames", "patch_hw", "core_hw", "provider", "sink", "workspace_bytes",
+        "n_frames", "patch_hw", "core_hw",
+        "planned_provider", "planned_sink", "model_bound_bytes",
     }
 )
 _CONSUMER_END_KEYS = frozenset(
@@ -118,8 +163,11 @@ _CONSUMER_FAILURE_KEYS = frozenset({"cell_id", "stage", "error_token"})
 _DECISION_KEYS = frozenset(
     {
         "cell_id", "kind", "status", "reason_code", "tile_px",
-        "reservation_bytes", "backend", "attempt", "retry_count",
-        "n_frames", "patch_hw", "core_hw", "provider", "sink", "workspace_bytes",
+        "reservation_declared_bytes", "reservation_inventory_bytes",
+        "runtime_aggregate_bytes", "model_bound_bytes",
+        "backend", "attempt", "retry_count",
+        "n_frames", "patch_hw", "core_hw",
+        "planned_provider", "planned_sink",
         "reservation_source", "plan_budget_bytes", "admit_budget_bytes",
         "cells_total", "mode", "run_id",
     }
@@ -136,6 +184,8 @@ EVENT_SCHEMAS: dict[str, frozenset[str]] = {
     "consumer_end": _CONSUMER_END_KEYS,
     "consumer_failure": _CONSUMER_FAILURE_KEYS,
     "decision": _DECISION_KEYS,
+    "tile_sample": _TILE_SAMPLE_KEYS,
+    "periodic": _PERIODIC_KEYS,
 }
 
 # Events that carry the structured sweep payload in addition to scalar fields.
@@ -313,6 +363,7 @@ class DeepTelemetryRecorder:
         self._events_written = 0
         self._bytes_written = 0
         self._dropped_fields = 0
+        self._dropped_field_names: dict[str, int] = {}
         self._truncated = False
         self._truncated_reason: str | None = None
         self._closed = False
@@ -322,6 +373,22 @@ class DeepTelemetryRecorder:
         self._fh_pid = None
         self._last_seq = 0
         self._error_token: str | None = None
+
+    def _note_dropped_field(self, name: str) -> None:
+        """Count one dropped/unmapped field with a bounded name diagnostic."""
+        self._dropped_fields += 1
+        try:
+            key = str(name)[:_MAX_STR_LEN]
+            if len(self._dropped_field_names) < _DROPPED_FIELD_NAME_CAP:
+                self._dropped_field_names[key] = (
+                    self._dropped_field_names.get(key, 0) + 1
+                )
+            else:
+                self._dropped_field_names["<more>"] = (
+                    self._dropped_field_names.get("<more>", 0) + 1
+                )
+        except Exception:  # noqa: BLE001 - observer never fatal
+            pass
 
     # -- identity ----------------------------------------------------------
     def set_run_id(self, run_id: str | None) -> None:
@@ -386,16 +453,16 @@ class DeepTelemetryRecorder:
                     allowed = EVENT_SCHEMAS.get(event)
                     if allowed is None:
                         # Unknown event family: drop entirely, never invent.
-                        self._dropped_fields += 1
+                        self._note_dropped_field(f"event:{event}")
                         return
                     data = {}
                     for key, value in facts.items():
                         if key not in allowed:
-                            self._dropped_fields += 1
+                            self._note_dropped_field(key)
                             continue
                         scalar = _scalar(value)
                         if scalar is None and value is not None:
-                            self._dropped_fields += 1
+                            self._note_dropped_field(key)
                             continue
                         data[key] = scalar
                 self._last_seq += 1
@@ -464,6 +531,7 @@ class DeepTelemetryRecorder:
             "events_written": self._events_written,
             "bytes_written": self._bytes_written,
             "dropped_fields": self._dropped_fields,
+            "dropped_fields_by_name": dict(self._dropped_field_names),
             "truncated": self._truncated,
             "truncated_reason": self._truncated_reason,
             "error_token": self._error_token,
@@ -709,6 +777,32 @@ def sample_process_tree(
     out["sweep_start_mono"] = sweep_start
     out["sweep_end_mono"] = time.monotonic()
     out["sweep_duration_s"] = out["sweep_end_mono"] - sweep_start
+    return out
+
+
+def sample_parent_rss() -> dict:
+    """Lightweight OWN-process RSS (never a process-tree PSS/USS sweep).
+
+    This is the per-tile-boundary memory observation (T5). It reads ONLY the
+    calling process's resident set via ``psutil`` (one call, no child scan, no
+    ``/proc/*/smaps`` walk) and labels it explicitly as the process's own RSS —
+    not process-tree consumption and not an allocation measurement. An
+    unavailable counter is ``None`` + reason, never a synthetic 0.
+    """
+    out: dict = {
+        "parent_rss_bytes": None,
+        "parent_rss_source": None,
+        "parent_rss_label": "process_own_rss_not_process_tree_consumption",
+        "parent_rss_unavailable_reason": None,
+    }
+    try:
+        import psutil  # local import: absent psutil is a reason, not a crash
+
+        mi = psutil.Process().memory_info()
+        out["parent_rss_bytes"] = int(mi.rss)
+        out["parent_rss_source"] = "psutil_memory_info_rss_own_process"
+    except Exception as exc:  # noqa: BLE001
+        out["parent_rss_unavailable_reason"] = f"psutil_unavailable:{type(exc).__name__}"
     return out
 
 

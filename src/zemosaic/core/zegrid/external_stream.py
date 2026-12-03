@@ -2293,6 +2293,7 @@ def run_cell_streaming_external(
     checkpoint_policy: str = "recompute_corrupt",
     checkpoint_out: dict | None = None,
     gpu_probe=None,
+    tile_observe=None,
 ) -> CanonicalStackResult:
     """External-working-set execution of ONE canonical request.
 
@@ -2312,6 +2313,11 @@ def run_cell_streaming_external(
     never with an image, mask or dtype. The CALLER owns the rate limit/coalescing
     (see :mod:`zemosaic.core.zegrid.cell_status`); every call is wrapped so a
     telemetry failure can never change a single scientific value.
+
+    ``tile_observe`` (ZM-ZEGRID-TILE-OBS): OPTIONAL ``(tile_index, tiles_total)
+    -> None`` callback invoked once per tile boundary (monotonic, 0-based
+    ``tile_index``) for lightweight own-process memory observation. Default
+    ``None`` adds no work and never changes the science output.
 
     ``checkpoint_root`` (ZM-M33 lot 2, default ``None`` = historical path)
     enables durable completed-tile checkpoints in that explicit Cell directory.
@@ -2794,6 +2800,14 @@ def run_cell_streaming_external(
         for _tile_index, (y0, y1, x0, x1) in enumerate(
             _iter_tiles(h, w, tile_size), start=1
         ):
+            # ZM-ZEGRID-TILE-OBS (R3): optional per-tile-boundary observer
+            # (monotonic 0-based index, matching the RAM-stream executor). Pure
+            # observation; a failure is never fatal and never changes science.
+            if tile_observe is not None:
+                try:
+                    tile_observe(_tile_index - 1, _tile_total)
+                except Exception:  # noqa: BLE001 - observer never fatal
+                    pass
             # ZM-M33 REWORK2: revalidate the admission at EVERY tile boundary,
             # AFTER the previous reduce and BEFORE any new provider/pool. A
             # downgrade is STICKY: the remaining tiles run the historical

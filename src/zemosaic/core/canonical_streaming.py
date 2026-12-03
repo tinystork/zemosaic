@@ -1280,7 +1280,7 @@ def _fixed_phase1(
 # Phase 2 — per-tile rejection / combine / support
 # ---------------------------------------------------------------------------
 
-def _phase2(provider, p1: _Phase1, request: CanonicalStackRequest, tile_size, backend="cpu", rejection_sink=None, phase_profiler=None, tile_prefetch_plan=None) -> CanonicalStackResult:
+def _phase2(provider, p1: _Phase1, request: CanonicalStackRequest, tile_size, backend="cpu", rejection_sink=None, phase_profiler=None, tile_prefetch_plan=None, tile_observe=None) -> CanonicalStackResult:
     n = p1.n_frames
     h = p1.height
     w = p1.width
@@ -1351,12 +1351,14 @@ def _phase2(provider, p1: _Phase1, request: CanonicalStackRequest, tile_size, ba
         rejection_mask = rejection_sink
         rejection_mask_out = None
 
+    _tile_bounds = list(_iter_tiles(h, w, tile_size))
+    _tiles_total = len(_tile_bounds)
     _prefetcher = None
     if tile_prefetch_plan is not None and int(tile_prefetch_plan.get("effective", 0)) == 1:
         # Capacity-1 pipeline: ONE prepared spatial tile ahead of the consumer.
         _prefetcher = _TilePrefetcher(
             provider,
-            list(_iter_tiles(h, w, tile_size)),
+            _tile_bounds,
             n, h, w, halo,
             timed=bool(_pf is not None),
         )
@@ -1364,7 +1366,7 @@ def _phase2(provider, p1: _Phase1, request: CanonicalStackRequest, tile_size, ba
     try:
         if _prefetcher is not None:
             _prefetcher.start()
-        for (y0, y1, x0, x1) in _iter_tiles(h, w, tile_size):
+        for _tile_index, (y0, y1, x0, x1) in enumerate(_tile_bounds):
             # Extended tile bounds (with halo, clipped to the patch).
             ey0 = max(0, y0 - halo)
             ey1 = min(h, y1 + halo)
@@ -1672,6 +1674,14 @@ def _phase2(provider, p1: _Phase1, request: CanonicalStackRequest, tile_size, ba
                 )
             if _pf is not None:
                 _pf.count_tile(n)
+            # ZM-ZEGRID-TILE-OBS: optional per-tile-boundary observer (default
+            # None). Pure observation; a failure is never fatal and never
+            # changes the science. ``tile_index`` is monotonic within one cell.
+            if tile_observe is not None:
+                try:
+                    tile_observe(_tile_index, _tiles_total)
+                except Exception:  # noqa: BLE001 - observer never fatal
+                    pass
 
             # ZM-ZEGRID-R22 (H3 rework-1) / R55-E11: release the per-tile device
             # workspace between tiles. The temporaries are unreachable now (bounded
@@ -1860,6 +1870,7 @@ def run_canonical_stack_streaming(
     tile_prefetch_budget_bytes=None,
     tile_prefetch_base_aggregate_bytes=None,
     tile_prefetch_host_budget_bytes=None,
+    tile_observe=None,
 ) -> CanonicalStackResult:
     """Bounded-memory canonical stack, bit-equivalent to ``run_canonical_stack``.
 
@@ -1900,6 +1911,11 @@ def run_canonical_stack_streaming(
     de-weighted in every Cell, even a Cell whose per-Cell footprint would have
     kept it. This is a deliberate behaviour change vs the per-Cell exclusions of
     the non-fixed path and is what makes the science layout-independent.
+
+    ``tile_observe`` (ZM-ZEGRID-TILE-OBS): optional ``(tile_index, tiles_total)
+    -> None`` callback invoked once per tile boundary (monotonic ``tile_index``)
+    for lightweight memory observation. Default ``None`` adds NO branch beyond a
+    single ``is None`` check per tile and never changes the science output.
     """
     if not isinstance(request, CanonicalStackRequest):
         raise CanonicalStackValidationError(
@@ -1967,6 +1983,7 @@ def run_canonical_stack_streaming(
     (science, weight_sum, valid_mask, surviving, support_w1, support_w2, n_eff, agg) = _phase2(
         provider, p1, request, tile_size, backend=token, rejection_sink=rejection_sink,
         phase_profiler=phase_profiler, tile_prefetch_plan=tile_prefetch_plan,
+        tile_observe=tile_observe,
     )
 
     return finalize_streaming_result(

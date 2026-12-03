@@ -53,6 +53,11 @@ def test_f1_success_path_decision_and_consumer_wiring(tmp_path, monkeypatch):
     assert "backend_selected" in plan[0]["data"]
     assert "backend_requested" in plan[0]["data"]
     assert "backend_executed" in plan[0]["data"]
+    # T3: reservation INVENTORY and the active runtime aggregate are explicit
+    # (never a bare, ambiguous ``reservation_bytes``).
+    assert "reservation_inventory_bytes" in plan[0]["data"]
+    assert "runtime_aggregate_bytes" in plan[0]["data"]
+    assert "reservation_bytes" not in plan[0]["data"]
 
     decisions = [r["data"] for r in events if r["event"] == "decision"]
     kinds = {d["kind"] for d in decisions}
@@ -69,27 +74,44 @@ def test_f1_success_path_decision_and_consumer_wiring(tmp_path, monkeypatch):
     assert "cleanup" in kinds and any(
         d.get("kind") == "cleanup" and d.get("status") == "closed" for d in decisions
     )
-    # plan_cell carries actual N/patch/provider/sink/workspace facts.
+    # plan_cell carries PLANNED/EXPECTED provider/sink + model-bound facts (R2).
     plan_cells = [d for d in decisions if d["kind"] == "plan_cell"]
     assert len(plan_cells) == 4
     for d in plan_cells:
-        assert d["cell_id"] and d["n_frames"] and d["provider"] and d["sink"]
-    # reserve carries per-cell reservation bytes.
+        assert d["cell_id"] and d["n_frames"]
+        assert d["planned_provider"] and d["planned_sink"]
+        assert "model_bound_bytes" in d
+        assert "workspace_bytes" not in d
+        assert "provider" not in d and "sink" not in d
+    # reserve carries the per-cell reservation DECLARATION (not inventory).
     reserves = [d for d in decisions if d["kind"] == "reserve"]
     assert reserves and all(d.get("cell_id") for d in reserves)
+    assert all("reservation_declared_bytes" in d for d in reserves)
+    assert all("reservation_bytes" not in d for d in reserves)
 
     # consumer_sample now exists (bounded consumer-side sweep) with cell_id.
     samples = [r for r in events if r["event"] == "consumer_sample"]
     assert len(samples) == 4
     assert all(r["data"].get("cell_id") for r in samples)
 
-    # consumer_end now carries actual provider/sink/n_frames facts.
+    # consumer_end now carries the ACTUAL instantiated provider/sink (R2).
+    # The tiny corpus runs DENSE stream cells: the file-backed memmap provider
+    # with NO sink object -> explicit in-memory rejection mask semantic.
     ends = [r for r in events if r["event"] == "consumer_end"]
     assert len(ends) == 4
     for r in ends:
-        assert r["data"].get("provider") in ("MemmapCanonicalProvider", "in_memory")
-        assert r["data"].get("sink") in ("BoundedCountingRejectionSink", "dense_rejection_mask")
+        assert r["data"].get("provider") == "MemmapCanonicalProvider"
+        assert r["data"].get("sink") == "in_memory_rejection_mask"
         assert r["data"].get("n_frames") is not None
+    # consumer_start carries PLANNED provider/sink + explicit model bound (T3).
+    starts = [r for r in events if r["event"] == "consumer_start"]
+    assert len(starts) == 4
+    for r in starts:
+        assert r["data"].get("planned_provider") == "MemmapCanonicalProvider"
+        assert r["data"].get("planned_sink") == "dense_rejection_mask"
+        assert "model_bound_bytes" in r["data"]
+        assert "workspace_bytes" not in r["data"]
+        assert "provider" not in r["data"] and "sink" not in r["data"]
 
     # Science still committed (observer never changes decisions).
     assert len(RERUN._commits(store)) == 4

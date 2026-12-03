@@ -174,6 +174,117 @@ def _deep_emit(event, **facts):
     except Exception:  # noqa: BLE001 - observer never fatal
         pass
 
+
+# ---------------------------------------------------------------------------
+# ZM-ZEGRID-TILE-OBS (T5): lightweight active cell/tile correlation context.
+#
+# The per-tile stacking worker updates this tiny context at every tile boundary
+# (own-process RSS only); the existing ~1.5 s periodic cadence reads it so the
+# periodic record can carry the ACTIVE cell id and monotonically increasing tile
+# index. Pure observation: never consulted by planning/admission/execution.
+# ---------------------------------------------------------------------------
+_ACTIVE_TILE: dict[str, object] = {
+    "cell_id": None, "tile_index": None, "tiles_total": None,
+}
+_ACTIVE_TILE_LOCK = threading.Lock()
+
+
+def _note_active_tile(cell_id, tile_index, tiles_total) -> None:
+    """Publish the current stacking tile (atomic replace, never mutated)."""
+    global _ACTIVE_TILE
+    try:
+        snapshot = {
+            "cell_id": None if cell_id is None else str(cell_id),
+            "tile_index": None if tile_index is None else int(tile_index),
+            "tiles_total": None if tiles_total is None else int(tiles_total),
+        }
+        with _ACTIVE_TILE_LOCK:
+            _ACTIVE_TILE = snapshot
+    except Exception:  # noqa: BLE001 - observer never fatal
+        pass
+
+
+def _active_tile_snapshot() -> dict:
+    """Consistent copy of the last published tile context (observation only)."""
+    with _ACTIVE_TILE_LOCK:
+        return dict(_ACTIVE_TILE)
+
+
+def _clear_active_tile() -> None:
+    """Clear the active cell/tile context (R1): called in the guaranteed
+    ``finally`` of the consumer so a periodic record can never report a stale
+    completed cell/tile. Pure observation.
+    """
+    global _ACTIVE_TILE
+    try:
+        with _ACTIVE_TILE_LOCK:
+            _ACTIVE_TILE = {
+                "cell_id": None, "tile_index": None, "tiles_total": None,
+            }
+    except Exception:  # noqa: BLE001 - observer never fatal
+        pass
+
+
+def _actual_execution_identity(storage_info) -> tuple:
+    """Extract the ACTUAL instantiated provider/sink from the executor's own
+    storage info (R2), never from the profile/mode naming helpers.
+
+    Returns ``(provider_name, sink_name)``. ``provider_name`` is
+    ``type(actual_provider).__name__`` (independently ``None`` when not
+    recorded). ``sink_name`` is ``type(actual_sink).__name__`` when a sink
+    OBJECT exists, or the explicit semantic ``in_memory_rejection_mask`` ONLY
+    when the executor RECORDED a present ``sink`` key with value ``None`` (its
+    explicit "no sink object" evidence). Missing/partial storage info (``{}``,
+    ``None``, or a dict WITHOUT a ``sink`` key) yields sink UNKNOWN (``None``)
+    and never fabricates a mask.
+    """
+    info = storage_info if isinstance(storage_info, dict) else {}
+    provider = info.get("provider")
+    if "sink" not in info:
+        # No sink evidence was recorded: sink is UNKNOWN, never a fabricated
+        # in-memory mask.
+        return provider, None
+    sink = info.get("sink")
+    if isinstance(sink, dict):
+        sink_name = sink.get("type")
+    elif sink is None:
+        sink_name = "in_memory_rejection_mask"
+    else:
+        sink_name = None
+    return provider, sink_name
+
+
+def _deep_tile_sample(cell_id, tile_index, tiles_total) -> None:
+    """Emit ONE lightweight parent-RSS tile-boundary sample (never a tree sweep)."""
+    try:
+        recorder = zdeep.current()
+        if recorder is not None:
+            recorder.emit(
+                "tile_sample",
+                cell_id=cell_id,
+                tile_index=tile_index,
+                tiles_total=tiles_total,
+                **zdeep.sample_parent_rss(),
+            )
+    except Exception:  # noqa: BLE001 - observer never fatal
+        pass
+
+
+def _make_tile_observe(cell_id):
+    """Build the per-tile observer for one cell, or ``None`` when deep OFF.
+
+    ``None`` keeps the stacking executor's hot loop byte-identical to the
+    historical path (no RSS read, no branch beyond ``is None``).
+    """
+    if zdeep.current() is None:
+        return None
+
+    def _observe(tile_index, tiles_total):
+        _note_active_tile(cell_id, tile_index, tiles_total)
+        _deep_tile_sample(cell_id, tile_index, tiles_total)
+
+    return _observe
+
 ProgressCallback = Optional[Callable[[str, object, str], None]]
 
 # Disk cache directory name (under the per-mount output folder). NEVER /tmp.
@@ -4083,6 +4194,83 @@ def _build_cell_sres(result, frame_ids):
     )
 
 
+def _cell_provider_type_name(storage_profile, *, source_backed=False, mode=None):
+    """Truthful provider type for the deep observer (T2), matching
+    :func:`_make_cell_provider` and the in-memory execution path exactly.
+
+    * ``inmem`` mode executes through ``InMemoryCanonicalProvider``;
+    * source-backed bounded cells use ``WindowedCanonicalProvider``;
+    * aligned-cache bounded cells use ``BoundedMemmapCanonicalProvider``;
+    * dense streaming uses ``MemmapCanonicalProvider`` (file-backed memmap, NOT
+      in-memory).
+
+    This is observation-only: it never selects or changes the provider.
+    """
+    profile = zsp.normalize_storage_profile(storage_profile)
+    if str(mode) == "inmem":
+        return "InMemoryCanonicalProvider"
+    if source_backed:
+        return "WindowedCanonicalProvider"
+    if zsp.is_bounded(profile):
+        return "BoundedMemmapCanonicalProvider"
+    return "MemmapCanonicalProvider"
+
+
+def _cell_sink_type_name(storage_profile, *, mode=None):
+    """Truthful rejection-sink label for the deep observer (T2).
+
+    Bounded streaming/external execution uses the ``BoundedCountingRejectionSink``;
+    dense streaming and the in-memory path keep the in-memory boolean rejection
+    mask (no sink object). Observation-only.
+    """
+    profile = zsp.normalize_storage_profile(storage_profile)
+    if str(mode) == "inmem":
+        return "dense_rejection_mask"
+    if zsp.is_bounded(profile):
+        return "BoundedCountingRejectionSink"
+    return "dense_rejection_mask"
+
+
+def _emit_plan_cell_decision(
+    *,
+    cell_id,
+    n_frames,
+    patch_hw,
+    model_bound_bytes,
+    storage_profile,
+    task,
+    mode,
+    backend,
+):
+    """Emit ONE observation-only ``decision kind=plan_cell`` event (single
+    narrow surface used by the real per-cell plan loop).
+
+    The PLANNED provider is derived from the frozen task's input-strategy marker
+    (``_task_uses_windowed_sources``) — never from ``is_bounded(profile)`` — so a
+    source-backed windowed task plans ``WindowedCanonicalProvider`` and a legacy
+    aligned-cache bounded tuple plans ``BoundedMemmapCanonicalProvider``. Pure
+    observation; never a decision input and never fatal.
+    """
+    _deep_emit(
+        "decision",
+        kind="plan_cell",
+        status="accepted",
+        cell_id=str(cell_id),
+        n_frames=int(n_frames),
+        patch_hw=str(patch_hw),
+        model_bound_bytes=(
+            int(model_bound_bytes) if model_bound_bytes is not None else None
+        ),
+        planned_provider=_cell_provider_type_name(
+            storage_profile,
+            source_backed=_task_uses_windowed_sources(task),
+            mode=mode,
+        ),
+        planned_sink=_cell_sink_type_name(storage_profile, mode=mode),
+        backend=backend,
+    )
+
+
 def _make_cell_provider(
     cache_dir, storage_profile, *, source_context=None, cache_budget_bytes=None,
 ):
@@ -4111,7 +4299,8 @@ def _make_cell_provider(
 
 
 def _run_cell_inmem(cache_dir, patch, config, progress_callback, fixed=None, tile_size=None,
-                    storage_profile=None, phase_profiler=None):
+                    storage_profile=None, phase_profiler=None, cell_id=None,
+                    storage_info=None):
     """In-memory cell run: aligned frames resident, single-tile streaming executor.
 
     ZM-ZEGRID-R11: the in-memory path now goes through
@@ -4148,10 +4337,16 @@ def _run_cell_inmem(cache_dir, patch, config, progress_callback, fixed=None, til
         # (Windows: an open .npy cannot be deleted -> WinError 32).
         provider.close()
     inmem_provider = InMemoryCanonicalProvider(images, supports)
+    # R2: record the ACTUAL instantiated provider (and no sink object -> the
+    # in-memory rejection mask semantic) so consumer_end is truthful.
+    if storage_info is not None:
+        storage_info["provider"] = type(inmem_provider).__name__
+        storage_info["sink"] = None
     request = zstream.build_streaming_request(config, inmem_provider.n_frames)
     result = run_canonical_stack_streaming(
         inmem_provider, request, tile_size=tile_size, fixed=fixed,
         phase_profiler=phase_profiler,
+        tile_observe=_make_tile_observe(cell_id),
     )
     sres = _build_cell_sres(result, frame_ids)
     mt = za.extract_minitile(patch, sres)
@@ -4164,7 +4359,8 @@ def _run_cell_stream(cache_dir, patch, config, progress_callback, tile_size=STRE
                      tile_prefetch_available_bytes=None,
                      tile_prefetch_budget_bytes=None,
                      tile_prefetch_base_aggregate_bytes=None,
-                     tile_prefetch_host_budget_bytes=None, source_context=None):
+                     tile_prefetch_host_budget_bytes=None, source_context=None,
+                     cell_id=None):
     _profile = zsp.normalize_storage_profile(
         storage_profile if storage_profile is not None else _STACK_STORAGE_PROFILE
     )
@@ -4191,6 +4387,7 @@ def _run_cell_stream(cache_dir, patch, config, progress_callback, tile_size=STRE
                 tile_prefetch_budget_bytes=tile_prefetch_budget_bytes,
                 tile_prefetch_base_aggregate_bytes=tile_prefetch_base_aggregate_bytes,
                 tile_prefetch_host_budget_bytes=tile_prefetch_host_budget_bytes,
+                tile_observe=_make_tile_observe(cell_id),
             )
         else:
             result = run_canonical_stack_streaming(
@@ -4201,6 +4398,7 @@ def _run_cell_stream(cache_dir, patch, config, progress_callback, tile_size=STRE
                 tile_prefetch_budget_bytes=tile_prefetch_budget_bytes,
                 tile_prefetch_base_aggregate_bytes=tile_prefetch_base_aggregate_bytes,
                 tile_prefetch_host_budget_bytes=tile_prefetch_host_budget_bytes,
+                tile_observe=_make_tile_observe(cell_id),
             )
         if storage_info is not None:
             _prefetch_prov = result.provenance.get("tile_prefetch")
@@ -4219,6 +4417,12 @@ def _run_cell_stream(cache_dir, patch, config, progress_callback, tile_size=STRE
                     "bytes_read_semantics": "prepared_aligned_bytes_not_source_io",
                     # ZM-M33 lot 1: honest windowed-source proof counters.
                     "source_window": provider.window_telemetry(),
+                    # T6: prepared_count is a LOGICAL window-preparation count
+                    # (frames x tiles), not full FITS decodes / physical reads.
+                    "prepared_count_semantics": (
+                        "logical_window_preparations_scale_as_frames_times_tiles_"
+                        "not_full_fits_decodes_or_physical_disk_reads"
+                    ),
                 } if isinstance(provider, zfp.WindowedCanonicalProvider) else {}),
                 "open_count": getattr(provider, "open_count", None),
                 "open_failures": getattr(provider, "open_failures", None),
@@ -4718,6 +4922,9 @@ def _run_cell_external(
                 memory_probe=(
                     _mem_tracker.mark if _mem_tracker is not None else None
                 ),
+                # R3: external per-tile-boundary deep observation (own-process
+                # RSS only; None keeps the executor byte-identical when OFF).
+                tile_observe=_make_tile_observe(cell_id),
                 **({
                     "provider_factory": _prep_factory,
                     "preparation_budget": _prep_budget,
@@ -4776,6 +4983,12 @@ def _run_cell_external(
                 } if isinstance(provider, zfp.WindowedCanonicalProvider) else {}),
                 "open_count": getattr(provider, "open_count", None),
                 "open_failures": getattr(provider, "open_failures", None),
+                # R2: the external executor ALWAYS instantiates the bounded
+                # counting sink; record its actual type (never inferred).
+                "sink": None if sink is None else {
+                    "type": type(sink).__name__,
+                    "storage_domain": getattr(sink, "storage_domain", None),
+                },
                 "working_set": WORKING_SET_EXTERNAL,
                 "external": {
                     "tile_size": int(tile_size),
@@ -7375,482 +7588,483 @@ def _consume_stack_cell(prepared, *, tile_size=None):
     cid = cell.cell_id
 
     t0 = time.perf_counter()
-    # ZM-ZEGRID-INSTRUMENTED-BETA: consumer START (real stack window) with actual
-    # N/patch/provider/sink/workspace facts copied from the prepared cell.
-    _deep_emit(
-        "consumer_start",
-        cell_id=cid,
-        backend=str(getattr(_STACK_CONFIG, "backend", "cpu")),
-        mode=str(mode),
-        tile_px=int(tile_size) if tile_size is not None else None,
-        storage_profile=str(storage_profile),
-        n_frames=int(len(mem.patch_ids)) if hasattr(mem, "patch_ids") else None,
-        patch_hw="x".join(str(int(v)) for v in patch_shape_hw),
-        provider=(
-            "MemmapCanonicalProvider"
-            if zsp.is_bounded(storage_profile)
-            else "in_memory"
-        ),
-        sink=(
-            "BoundedCountingRejectionSink"
-            if zsp.is_bounded(storage_profile)
-            else "dense_rejection_mask"
-        ),
-        workspace_bytes=int(bound) if isinstance(bound, int) else None,
-    )
-    # ZM-ZEGRID-INSTRUMENTED-BETA: one bounded consumer-side sweep at the stack
-    # window (covers any concurrent producer overlap). Observation only.
+    # T5: publish the active cell BEFORE the stack window so the periodic cadence
+    # and per-tile samples can correlate tile index with this cell id. Cleared in
+    # the guaranteed finally below (R1) on success AND failure, every mode.
+    _note_active_tile(cid, None, None)
     try:
-        _crec = zdeep.current()
-        if _crec is not None:
-            _crec.sample(
-                "consumer_sample",
-                cell_id=cid,
-                **zdeep.sample_process_tree(),
-            )
-    except Exception:  # noqa: BLE001 - observer never fatal
-        pass
-    _phase_profiler = (
-        zspp.StackPhaseProfiler(
-            backend=str(getattr(_STACK_CONFIG, "backend", "cpu"))
-        )
-        if _STACK_PHASE_PROFILING
-        else None
-    )
-    storage_info = {}
-    external_info = prepared.get("external_info")
-    source_context = prepared.get("source_context")
-    source_kwargs = (
-        {"source_context": source_context} if source_context is not None else {}
-    )
-    # F2: RUN-boundary prefetch admission facts (None on paths without them).
-    _pf_available = None
-    _pf_budget = None
-    _pf_base = None
-    _pf_host = None
-    if mode == "inmem" and zsp.is_bounded(storage_profile):
-        raise RuntimeError(
-            "storage_profile='bounded' received an in-memory cell task; the "
-            "admitted storage model requires the file-backed streaming path"
-        )
-    if mode != "external":
-        # A real worker START of the RAM/stream stacking phase (the external
-        # executor below emits its own write/reduce/finalize phases instead).
-        _live_progress({"cell_id": cid, "phase": "stack", "force": True})
-    if mode == "external":
-        # The external executor reports its OWN write/reduce/finalize phases
-        # (including tile and block counters); do not duplicate them here.
-        _ext = dict(external_info or {})
-        if not _ext:
-            raise RuntimeError(
-                "external cell task is missing its working-set contract"
-            )
-        mt, sres = _run_cell_external(
-            cache_dir, patch, _STACK_CONFIG, None,
-            tile_size=int(_ext["tile_size"]),
-            column_batch=int(_ext["column_batch"]),
-            spool_root=str(_ext["spool_root"]),
-            fixed=cell_fixed,
-            storage_profile=storage_profile,
-            storage_info=storage_info,
+        # ZM-ZEGRID-INSTRUMENTED-BETA: consumer START (real stack window) carries
+        # the PLANNED/EXPECTED provider/sink (T2: the actual instantiated objects
+        # are only known after the executor constructs them; consumer_end reports
+        # those) plus the explicit model bound (T3).
+        _src_ctx = prepared.get("source_context")
+        _deep_emit(
+            "consumer_start",
             cell_id=cid,
-            attempt_id=_ext.get("attempt_id"),
-            required_free_bytes=int(_ext.get("disk_envelope_bytes") or 0),
-            owner_token=_ext.get("owner_token"),
-            owner_record=_ext.get("owner_record"),
-            retain_for_commit=bool(_EXTERNAL_RETAIN_FOR_COMMIT),
-            cache_budget_bytes=int(_ext.get("cache_budget_bytes") or 0),
-            checkpoint_root=_ext.get("checkpoint_root"),
-            checkpoint_run_id=_ext.get("checkpoint_run_id"),
-            checkpoint_source_binding=_ext.get("checkpoint_source_binding"),
-            backend=_ext.get("backend"),
-            gpu_admission=_ext.get("gpu"),
-            device_probe=(
-                zgpu.probe_gpu_backend
-                if str(_ext.get("backend") or "") == "gpu"
-                else None
+            backend=str(getattr(_STACK_CONFIG, "backend", "cpu")),
+            mode=str(mode),
+            tile_px=int(tile_size) if tile_size is not None else None,
+            storage_profile=str(storage_profile),
+            n_frames=int(len(mem.patch_ids)) if hasattr(mem, "patch_ids") else None,
+            patch_hw="x".join(str(int(v)) for v in patch_shape_hw),
+            planned_provider=_cell_provider_type_name(
+                storage_profile, source_backed=(_src_ctx is not None), mode=mode
             ),
-            **source_kwargs,
+            planned_sink=_cell_sink_type_name(storage_profile, mode=mode),
+            model_bound_bytes=int(bound) if isinstance(bound, int) else None,
         )
-    elif mode == "inmem":
-        # ZM-ZEGRID-R22: when the cell runs on the GPU, use the VRAM-bounded tile
-        # size (never a single N x full-cell tile); CPU keeps the legacy
-        # single-tile full-patch behaviour.
-        _effective_tile = int(
-            _STACK_TILE_SIZE if tile_size is None else tile_size
-        )
-        inmem_tile = (
-            _effective_tile
-            if getattr(_STACK_CONFIG, "backend", "cpu") == "gpu"
-            else None
-        )
-        mt, sres = _run_cell_inmem(cache_dir, patch, _STACK_CONFIG, None,
-                                   fixed=cell_fixed, tile_size=inmem_tile,
-                                   phase_profiler=_phase_profiler)
-    else:
-        # ZM-PHASE3-TILE-PREFETCH: only the ZeGrid GPU file-backed path requests
-        # intra-cell prefetch, and only as ``auto``. F2 (rework R1): admission
-        # uses the AUTHORITATIVE RUN-boundary facts carried in the payload:
-        # the same-checkpoint raw MemAvailable, the admitted host aggregate and
-        # the 90 % host budget. There is no late re-read of MemAvailable and no
-        # admission on raw RAM alone. Missing facts => the executor fails closed
-        # to the historical path (never a silent bypass of the budget).
-        _gpu_prefetch = (
-            _gpu_tile_prefetch_request()
-            if source_context is None
-            and str(getattr(_STACK_CONFIG, "backend", "cpu")).strip().lower() == "gpu"
-            else None
-        )
-        _pf_available = (
-            prepared.get("_tile_prefetch_raw_available_bytes")
-            if isinstance(prepared, dict) else None
-        )
-        _pf_budget = (
-            prepared.get("_tile_prefetch_budget_bytes")
-            if isinstance(prepared, dict) else None
-        )
-        _pf_base = (
-            prepared.get("_tile_prefetch_base_aggregate_bytes")
-            if isinstance(prepared, dict) else None
-        )
-        _pf_host = (
-            prepared.get("_tile_prefetch_host_budget_bytes")
-            if isinstance(prepared, dict) else None
-        )
+        # ZM-ZEGRID-INSTRUMENTED-BETA: one bounded consumer-side sweep at the stack
+        # window (covers any concurrent producer overlap). Observation only.
         try:
-            mt, sres = _run_cell_stream(
+            _crec = zdeep.current()
+            if _crec is not None:
+                _crec.sample(
+                    "consumer_sample",
+                    cell_id=cid,
+                    **zdeep.sample_process_tree(),
+                )
+        except Exception:  # noqa: BLE001 - observer never fatal
+            pass
+        _phase_profiler = (
+            zspp.StackPhaseProfiler(
+                backend=str(getattr(_STACK_CONFIG, "backend", "cpu"))
+            )
+            if _STACK_PHASE_PROFILING
+            else None
+        )
+        storage_info = {}
+        external_info = prepared.get("external_info")
+        source_context = prepared.get("source_context")
+        source_kwargs = (
+            {"source_context": source_context} if source_context is not None else {}
+        )
+        # F2: RUN-boundary prefetch admission facts (None on paths without them).
+        _pf_available = None
+        _pf_budget = None
+        _pf_base = None
+        _pf_host = None
+        if mode == "inmem" and zsp.is_bounded(storage_profile):
+            raise RuntimeError(
+                "storage_profile='bounded' received an in-memory cell task; the "
+                "admitted storage model requires the file-backed streaming path"
+            )
+        if mode != "external":
+            # A real worker START of the RAM/stream stacking phase (the external
+            # executor below emits its own write/reduce/finalize phases instead).
+            _live_progress({"cell_id": cid, "phase": "stack", "force": True})
+        if mode == "external":
+            # The external executor reports its OWN write/reduce/finalize phases
+            # (including tile and block counters); do not duplicate them here.
+            _ext = dict(external_info or {})
+            if not _ext:
+                raise RuntimeError(
+                    "external cell task is missing its working-set contract"
+                )
+            mt, sres = _run_cell_external(
                 cache_dir, patch, _STACK_CONFIG, None,
-                tile_size=int(_STACK_TILE_SIZE if tile_size is None else tile_size),
+                tile_size=int(_ext["tile_size"]),
+                column_batch=int(_ext["column_batch"]),
+                spool_root=str(_ext["spool_root"]),
                 fixed=cell_fixed,
                 storage_profile=storage_profile,
                 storage_info=storage_info,
-                phase_profiler=_phase_profiler,
-                tile_prefetch=_gpu_prefetch,
-                tile_prefetch_available_bytes=_pf_available,
-                tile_prefetch_budget_bytes=_pf_budget,
-                tile_prefetch_base_aggregate_bytes=_pf_base,
-                tile_prefetch_host_budget_bytes=_pf_host,
+                cell_id=cid,
+                attempt_id=_ext.get("attempt_id"),
+                required_free_bytes=int(_ext.get("disk_envelope_bytes") or 0),
+                owner_token=_ext.get("owner_token"),
+                owner_record=_ext.get("owner_record"),
+                retain_for_commit=bool(_EXTERNAL_RETAIN_FOR_COMMIT),
+                cache_budget_bytes=int(_ext.get("cache_budget_bytes") or 0),
+                checkpoint_root=_ext.get("checkpoint_root"),
+                checkpoint_run_id=_ext.get("checkpoint_run_id"),
+                checkpoint_source_binding=_ext.get("checkpoint_source_binding"),
+                backend=_ext.get("backend"),
+                gpu_admission=_ext.get("gpu"),
+                device_probe=(
+                    zgpu.probe_gpu_backend
+                    if str(_ext.get("backend") or "") == "gpu"
+                    else None
+                ),
                 **source_kwargs,
             )
-        except BaseException:
-            # F4 (rework R2): a live producer owns the provider AND the cache.
-            # Propagate a structured marker so the pipeline release NEVER deletes
-            # the cache of a unit whose prefetch thread may still be reading it.
-            if storage_info.get("tile_prefetch_deferred_cleanup"):
-                prepared["_tile_prefetch_deferred_cleanup"] = True
-                prepared[
-                    "_tile_prefetch_cache_retained_due_live_prefetch"
-                ] = True
-                prepared["_tile_prefetch_producer_alive_after_join"] = True
-            raise
-    stack_s = time.perf_counter() - t0
-    # ZM-ZEGRID-INSTRUMENTED-BETA: consumer END (real stack window closed).
-    _deep_emit(
-        "consumer_end",
-        cell_id=cid,
-        stack_s=round(float(stack_s), 6),
-        backend=str(getattr(_STACK_CONFIG, "backend", "cpu")),
-        n_frames=int(manifest.get("n_frames", 0)) if isinstance(manifest, dict) else None,
-        provider=(
-            "MemmapCanonicalProvider"
-            if zsp.is_bounded(storage_profile)
-            else "in_memory"
-        ),
-        sink=(
-            "BoundedCountingRejectionSink"
-            if zsp.is_bounded(storage_profile)
-            else "dense_rejection_mask"
-        ),
-    )
-    if mode != "external":
-        # The RAM/stream path has no tile spool: ONE honest phase pair.
-        _live_progress(
-            {
-                "cell_id": cid,
-                "phase": "finalize",
-                "elapsed_s": stack_s,
-                "force": True,
-            }
+        elif mode == "inmem":
+            # ZM-ZEGRID-R22: when the cell runs on the GPU, use the VRAM-bounded tile
+            # size (never a single N x full-cell tile); CPU keeps the legacy
+            # single-tile full-patch behaviour.
+            _effective_tile = int(
+                _STACK_TILE_SIZE if tile_size is None else tile_size
+            )
+            inmem_tile = (
+                _effective_tile
+                if getattr(_STACK_CONFIG, "backend", "cpu") == "gpu"
+                else None
+            )
+            mt, sres = _run_cell_inmem(cache_dir, patch, _STACK_CONFIG, None,
+                                       fixed=cell_fixed, tile_size=inmem_tile,
+                                       phase_profiler=_phase_profiler,
+                                       cell_id=cid, storage_info=storage_info)
+        else:
+            # ZM-PHASE3-TILE-PREFETCH: only the ZeGrid GPU file-backed path requests
+            # intra-cell prefetch, and only as ``auto``. F2 (rework R1): admission
+            # uses the AUTHORITATIVE RUN-boundary facts carried in the payload:
+            # the same-checkpoint raw MemAvailable, the admitted host aggregate and
+            # the 90 % host budget. There is no late re-read of MemAvailable and no
+            # admission on raw RAM alone. Missing facts => the executor fails closed
+            # to the historical path (never a silent bypass of the budget).
+            _gpu_prefetch = (
+                _gpu_tile_prefetch_request()
+                if source_context is None
+                and str(getattr(_STACK_CONFIG, "backend", "cpu")).strip().lower() == "gpu"
+                else None
+            )
+            _pf_available = (
+                prepared.get("_tile_prefetch_raw_available_bytes")
+                if isinstance(prepared, dict) else None
+            )
+            _pf_budget = (
+                prepared.get("_tile_prefetch_budget_bytes")
+                if isinstance(prepared, dict) else None
+            )
+            _pf_base = (
+                prepared.get("_tile_prefetch_base_aggregate_bytes")
+                if isinstance(prepared, dict) else None
+            )
+            _pf_host = (
+                prepared.get("_tile_prefetch_host_budget_bytes")
+                if isinstance(prepared, dict) else None
+            )
+            try:
+                mt, sres = _run_cell_stream(
+                    cache_dir, patch, _STACK_CONFIG, None,
+                    tile_size=int(_STACK_TILE_SIZE if tile_size is None else tile_size),
+                    fixed=cell_fixed,
+                    storage_profile=storage_profile,
+                    storage_info=storage_info,
+                    phase_profiler=_phase_profiler,
+                    tile_prefetch=_gpu_prefetch,
+                    tile_prefetch_available_bytes=_pf_available,
+                    tile_prefetch_budget_bytes=_pf_budget,
+                    tile_prefetch_base_aggregate_bytes=_pf_base,
+                    tile_prefetch_host_budget_bytes=_pf_host,
+                    cell_id=cid,
+                    **source_kwargs,
+                )
+            except BaseException:
+                # F4 (rework R2): a live producer owns the provider AND the cache.
+                # Propagate a structured marker so the pipeline release NEVER deletes
+                # the cache of a unit whose prefetch thread may still be reading it.
+                if storage_info.get("tile_prefetch_deferred_cleanup"):
+                    prepared["_tile_prefetch_deferred_cleanup"] = True
+                    prepared[
+                        "_tile_prefetch_cache_retained_due_live_prefetch"
+                    ] = True
+                    prepared["_tile_prefetch_producer_alive_after_join"] = True
+                raise
+        stack_s = time.perf_counter() - t0
+        # ZM-ZEGRID-INSTRUMENTED-BETA: consumer END (real stack window closed) with
+        # the ACTUAL instantiated provider/sink (R2), read from the executor's own
+        # storage info (never re-derived from profile/mode).
+        _actual_provider, _actual_sink = _actual_execution_identity(storage_info)
+        _deep_emit(
+            "consumer_end",
+            cell_id=cid,
+            stack_s=round(float(stack_s), 6),
+            backend=str(getattr(_STACK_CONFIG, "backend", "cpu")),
+            n_frames=int(manifest.get("n_frames", 0)) if isinstance(manifest, dict) else None,
+            provider=_actual_provider,
+            sink=_actual_sink,
         )
-    if source_context is not None:
-        storage_info.update({
-            "input_strategy": _CELL_INPUT_WINDOWED,
-            "aligned_cache_bytes_written": 0,
-            "source_frames": len(source_context.planned),
-            "tile_prefetch_policy": "off_until_source_workspace_qualified",
-        })
-        # Source preparation happens lazily during gauge AND stack, not just
-        # before the gauge as with the historical cache.
-        reproject = zxe.get_reproject_path_stats().to_dict()
-
-    core = za.crop_all_planes_to_core(mt)
-    # ZM-ZEGRID-BATCH-TRUTH-AND-USAGE: the per-cell memory telemetry now (a)
-    # reports a TRUE peak on every platform (never a post-hoc current-RSS
-    # sample) and (b) NAMES the process it measured. The external class runs
-    # its reduction in whichever process executes the cell task; this label
-    # makes that explicit instead of leaving a reader to guess.
-    peak_rss, peak_rss_source = zsw.peak_rss_kib_with_source()
-    _peak_pid = int(os.getpid())
-    _parent_proc = mp.parent_process()
-    _peak_role = "coordinator" if _parent_proc is None else "cell_worker"
-    _peak_parent_pid = (
-        None if _parent_proc is None else int(_parent_proc.pid)
-    )
-
-    prov = _reference_provenance(
-        _STACK_GLOBAL_REF, cell_frame_ids, sres.reference_frame_id,
-        per_cell=(cell_gauge_mode == zphot.CELL_GAUGE_MODE_PER_CELL),
-    )
-    # ZM-M33 lot 3: the per-Cell backend evidence is the EXTERNAL executor's
-    # effective backend when this is an external Cell (a GPU cell that fell back
-    # must never be recorded as a GPU success). Non-external Cells keep the
-    # historical process-global backend fact byte-for-byte.
-    _record_backend = getattr(_STACK_CONFIG, "backend", "cpu")
-    _external_backend_block = None
-    if mode == "external":
-        _external_backend_block = dict(
-            (storage_info.get("external") or {}).get("backend") or {}
-        )
-        if _external_backend_block.get("effective"):
-            _record_backend = str(_external_backend_block["effective"])
-    record = {
-        **(
-            {"percell_tile_px": int(tile_size)}
-            if prepared.get("_percell") is True and tile_size is not None
-            else {}
-        ),
-        "cell_id": cid, "row": cell.row, "col": cell.col, "status": "complete",
-        "mode": mode, "n_contributors": len(mem.patch_ids),
-        "n_patch_contributors": len(mem.patch_ids),
-        "patch_bounds": patch_bounds,
-        "patch_shape_hw": patch_shape_hw,
-        "cell_gauge_mode": cell_gauge_mode,
-        "backend_used": _record_backend,
-        "reference_frame_id": sres.reference_frame_id,
-        "reference_frame_role": prov["reference_frame_role"],
-        "bookkeeping_reference_frame_id": prov["bookkeeping_reference_frame_id"],
-        "excluded": [list(e) for e in sres.excluded],
-        "bound_bytes": int(bound),
-    }
-    if zsp.is_bounded(storage_profile):
-        record["storage_profile"] = storage_profile
-        record["storage"] = dict(storage_info)
-    if mode == "external":
-        record["working_set"] = WORKING_SET_EXTERNAL
-        record["external"] = {
-            "tile_size": int((external_info or {}).get("tile_size")),
-            "column_batch": int((external_info or {}).get("column_batch")),
-            # ZM-M33 rework-1: requested vs effective batch, and whether the
-            # interior surface actually clamped it (additive; never a refusal
-            # for a value merely larger than the tile).
-            "requested_column_batch": int(
-                (external_info or {}).get(
-                    "requested_column_batch",
-                    (external_info or {}).get("column_batch", 0),
-                )
-            ),
-            "effective_column_batch": int(
-                (external_info or {}).get(
-                    "effective_column_batch",
-                    (external_info or {}).get("column_batch", 0),
-                )
-            ),
-            "column_batch_clamped": bool(
-                (external_info or {}).get("column_batch_clamped", False)
-            ),
-            # ZM-ZEGRID-BATCH-TRUTH-AND-USAGE: the value the executor REALLY
-            # received (the resolved, priced batch) and the block geometry it
-            # measured. ``column_batch`` above stays the frozen/identity value.
-            "executed_column_batch": int(
-                dict(storage_info.get("external") or {}).get(
-                    "executed_column_batch",
-                    (external_info or {}).get("column_batch", 0),
-                )
-            ),
-            "executed_column_batch_clamped_by_tile": bool(
-                dict(storage_info.get("external") or {}).get(
-                    "executed_column_batch_clamped_by_tile", False
-                )
-            ),
-            # Measured by the reducer itself (one entry per tile).
-            "executed_batch": (
-                None
-                if not isinstance(storage_info.get("external_spool"), dict)
-                else dict(
-                    storage_info["external_spool"].get("executed_batch") or {}
-                ) or None
-            ),
-            "spool_root": str((external_info or {}).get("spool_root")),
-            "backend": (
-                None
-                if _external_backend_block is None
-                else dict(_external_backend_block)
-            ),
-        }
-        # The external Cell's headline memory number must name its process and
-        # its provenance, so a reader can never mistake the coordinator's RSS
-        # for the reducer's (or a current sample for a peak).
-        record["memory_peak"] = {
-            "schema": "zemosaic-cell-memory-peak-v1",
-            "peak_rss_kib": int(peak_rss),
-            "source": str(peak_rss_source),
-            "pid": int(_peak_pid),
-            "role": str(_peak_role),
-            "parent_pid": _peak_parent_pid,
-            "is_true_peak": bool(
-                str(peak_rss_source) in (
-                    "resource_ru_maxrss", "psutil_peak_wset",
-                    "proc_status_VmHWM",
-                )
-            ),
-        }
-        # ZM-ZEGRID-PEAK-ATTRIBUTION: the headline number above is a WORKING
-        # SET. Publish its decomposition additively: OWNED (anonymous/private)
-        # vs FILE-BACKED mapped pages (spool tiles, mapped source windows). The
-        # two component maxima are NOT summed (they can occur at different
-        # instants); ``at_total_peak_kib`` is the single observed instant.
-        _mem_components = dict(
-            (storage_info or {}).get("memory_peak_components") or {}
-        )
-        if _mem_components:
-            def _kib(value):
-                return None if value is None else int(int(value) // 1024)
-
-            _at_peak = dict(_mem_components.get("at_total_peak") or {})
-            _caps = dict(_mem_components.get("capability") or {})
-            record["memory_peak"].update({
-                "observation_domain": "process_working_set_decomposed",
-                "total_peak_kib": _kib(
-                    _mem_components.get("total_peak_bytes")
-                ),
-                "owned_peak_kib": _kib(
-                    _mem_components.get("owned_peak_bytes")
-                ),
-                "file_backed_peak_kib": _kib(
-                    _mem_components.get("file_backed_peak_bytes")
-                ),
-                "shared_peak_kib": _kib(
-                    _mem_components.get("shared_peak_bytes")
-                ),
-                "at_total_peak_kib": {
-                    "total": _kib(_at_peak.get("total_bytes")),
-                    "owned": _kib(_at_peak.get("owned_bytes")),
-                    "file_backed": _kib(_at_peak.get("file_backed_bytes")),
-                    "shared": _kib(_at_peak.get("shared_bytes")),
-                    "unaccounted": _kib(_at_peak.get("unaccounted_bytes")),
-                    "phase": _at_peak.get("phase"),
-                },
-                "component_sources": {
-                    "owned": _caps.get("owned_source"),
-                    "file_backed": _caps.get("file_backed_source"),
-                    "total": _caps.get("total_source"),
-                },
-                "missing_instruments": list(
-                    _mem_components.get("missing_instruments") or []
-                ),
-                "phases": dict(_mem_components.get("phases") or {}),
-                "sampling": {
-                    "samples": int(_mem_components.get("samples", 0)),
-                    "interval_s": float(
-                        _mem_components.get("interval_s", 0.0)
-                    ),
-                },
+        if mode != "external":
+            # The RAM/stream path has no tile spool: ONE honest phase pair.
+            _live_progress(
+                {
+                    "cell_id": cid,
+                    "phase": "finalize",
+                    "elapsed_s": stack_s,
+                    "force": True,
+                }
+            )
+        if source_context is not None:
+            storage_info.update({
+                "input_strategy": _CELL_INPUT_WINDOWED,
+                "aligned_cache_bytes_written": 0,
+                "source_frames": len(source_context.planned),
+                "tile_prefetch_policy": "off_until_source_workspace_qualified",
             })
-    # Additive, request-only: honest intra-cell prefetch ledger. Absent on the
-    # CPU path and on every run that did not request it (byte-identical record).
-    if storage_info.get("tile_prefetch") is not None:
-        _pf_ledger = dict(storage_info["tile_prefetch"])
-        if _pf_base is not None:
-            _pf_ledger.setdefault("base_aggregate_bytes", int(_pf_base))
-            _pf_ledger.setdefault(
-                "host_budget_bytes",
-                None if _pf_host is None else int(_pf_host),
-            )
-            _pf_ledger.setdefault(
-                "budget_headroom_bytes",
-                None if _pf_budget is None else int(_pf_budget),
-            )
-            _pf_ledger.setdefault(
-                "projected_aggregate_bytes",
-                int(_pf_base)
-                + (
-                    int(_pf_ledger.get("required_bytes") or 0)
-                    if int(_pf_ledger.get("effective") or 0)
-                    else 0
-                ),
-            )
-        record["tile_prefetch"] = _pf_ledger
+            # Source preparation happens lazily during gauge AND stack, not just
+            # before the gauge as with the historical cache.
+            reproject = zxe.get_reproject_path_stats().to_dict()
 
-    # Per-cell temp reuse: delete the cache after stacking (bounded disk). R15
-    # best-effort; a failure is reported so the parent can WARN + record.
-    cleanup_failed = (
-        False if source_context is not None else not _safe_rmtree(cache_dir, None)
-    )
-    # ZM-ZEGRID-INSTRUMENTED-BETA: per-cell cache release (resource-release fact
-    # for the serial/CPU consumer path; the GPU pipeline releases via
-    # ``_release_unit_cache``). Observation only.
-    _deep_emit(
-        "decision",
-        kind="release",
-        status="released",
-        cell_id=cid,
-        reservation_source="aligned_cache_dir_released",
-    )
+        core = za.crop_all_planes_to_core(mt)
+        # ZM-ZEGRID-BATCH-TRUTH-AND-USAGE: the per-cell memory telemetry now (a)
+        # reports a TRUE peak on every platform (never a post-hoc current-RSS
+        # sample) and (b) NAMES the process it measured. The external class runs
+        # its reduction in whichever process executes the cell task; this label
+        # makes that explicit instead of leaving a reader to guess.
+        peak_rss, peak_rss_source = zsw.peak_rss_kib_with_source()
+        _peak_pid = int(os.getpid())
+        _parent_proc = mp.parent_process()
+        _peak_role = "coordinator" if _parent_proc is None else "cell_worker"
+        _peak_parent_pid = (
+            None if _parent_proc is None else int(_parent_proc.pid)
+        )
 
-    result = {
-        "cell_id": cid, "status": "complete", "core": core, "record": record,
-        "backend_used": _record_backend,
-        "n_frames": int(manifest.get("n_frames", 0)),
-        "total_bytes": int(manifest.get("total_bytes", 0)),
-        "cache_build_s": cache_build_s, "stack_s": stack_s,
-        "peak_rss_kib": peak_rss, "cleanup_failed": cleanup_failed,
-        "peak_rss_source": str(peak_rss_source),
-        "peak_rss_pid": int(_peak_pid),
-        "peak_rss_role": str(_peak_role),
-        "peak_rss_parent_pid": _peak_parent_pid,
-        "reproject": reproject,
-        "cache_dir": str(cache_dir),
-        **(
-            {"storage_profile": storage_profile}
-            if zsp.is_bounded(storage_profile) else {}
-        ),
-        # ZM-GPU-PERCELL-PRODUCT: the ACTUAL per-Cell tile this unit executed
-        # (present only when the experimental option drove the unit). It is the
-        # durable evidence a restart uses to forbid re-growth after a shrink.
-        **(
-            {"percell_tile_px": int(tile_size)}
-            if prepared.get("_percell") is True and tile_size is not None
-            else {}
-        ),
-        # R34D: in per_cell mode the parent needs the PATCH planes (core + halo)
-        # to measure the inter-cell overlaps and to feather-blend. Global mode
-        # returns only the core (byte-unchanged payload).
-        "patch": (
-            {
-                "bounds": (patch.patch.y0, patch.patch.y1, patch.patch.x0, patch.patch.x1),
-                "core_slice": (
-                    patch.core_slice.y0, patch.core_slice.y1,
-                    patch.core_slice.x0, patch.core_slice.x1,
+        prov = _reference_provenance(
+            _STACK_GLOBAL_REF, cell_frame_ids, sres.reference_frame_id,
+            per_cell=(cell_gauge_mode == zphot.CELL_GAUGE_MODE_PER_CELL),
+        )
+        # ZM-M33 lot 3: the per-Cell backend evidence is the EXTERNAL executor's
+        # effective backend when this is an external Cell (a GPU cell that fell back
+        # must never be recorded as a GPU success). Non-external Cells keep the
+        # historical process-global backend fact byte-for-byte.
+        _record_backend = getattr(_STACK_CONFIG, "backend", "cpu")
+        _external_backend_block = None
+        if mode == "external":
+            _external_backend_block = dict(
+                (storage_info.get("external") or {}).get("backend") or {}
+            )
+            if _external_backend_block.get("effective"):
+                _record_backend = str(_external_backend_block["effective"])
+        record = {
+            **(
+                {"percell_tile_px": int(tile_size)}
+                if prepared.get("_percell") is True and tile_size is not None
+                else {}
+            ),
+            "cell_id": cid, "row": cell.row, "col": cell.col, "status": "complete",
+            "mode": mode, "n_contributors": len(mem.patch_ids),
+            "n_patch_contributors": len(mem.patch_ids),
+            "patch_bounds": patch_bounds,
+            "patch_shape_hw": patch_shape_hw,
+            "cell_gauge_mode": cell_gauge_mode,
+            "backend_used": _record_backend,
+            "reference_frame_id": sres.reference_frame_id,
+            "reference_frame_role": prov["reference_frame_role"],
+            "bookkeeping_reference_frame_id": prov["bookkeeping_reference_frame_id"],
+            "excluded": [list(e) for e in sres.excluded],
+            "bound_bytes": int(bound),
+        }
+        if zsp.is_bounded(storage_profile):
+            record["storage_profile"] = storage_profile
+            record["storage"] = dict(storage_info)
+        if mode == "external":
+            record["working_set"] = WORKING_SET_EXTERNAL
+            record["external"] = {
+                "tile_size": int((external_info or {}).get("tile_size")),
+                "column_batch": int((external_info or {}).get("column_batch")),
+                # ZM-M33 rework-1: requested vs effective batch, and whether the
+                # interior surface actually clamped it (additive; never a refusal
+                # for a value merely larger than the tile).
+                "requested_column_batch": int(
+                    (external_info or {}).get(
+                        "requested_column_batch",
+                        (external_info or {}).get("column_batch", 0),
+                    )
                 ),
-                "science": mt.science,
-                "valid_mask": mt.valid_mask,
-                "surviving": mt.surviving_sample_count,
+                "effective_column_batch": int(
+                    (external_info or {}).get(
+                        "effective_column_batch",
+                        (external_info or {}).get("column_batch", 0),
+                    )
+                ),
+                "column_batch_clamped": bool(
+                    (external_info or {}).get("column_batch_clamped", False)
+                ),
+                # ZM-ZEGRID-BATCH-TRUTH-AND-USAGE: the value the executor REALLY
+                # received (the resolved, priced batch) and the block geometry it
+                # measured. ``column_batch`` above stays the frozen/identity value.
+                "executed_column_batch": int(
+                    dict(storage_info.get("external") or {}).get(
+                        "executed_column_batch",
+                        (external_info or {}).get("column_batch", 0),
+                    )
+                ),
+                "executed_column_batch_clamped_by_tile": bool(
+                    dict(storage_info.get("external") or {}).get(
+                        "executed_column_batch_clamped_by_tile", False
+                    )
+                ),
+                # Measured by the reducer itself (one entry per tile).
+                "executed_batch": (
+                    None
+                    if not isinstance(storage_info.get("external_spool"), dict)
+                    else dict(
+                        storage_info["external_spool"].get("executed_batch") or {}
+                    ) or None
+                ),
+                "spool_root": str((external_info or {}).get("spool_root")),
+                "backend": (
+                    None
+                    if _external_backend_block is None
+                    else dict(_external_backend_block)
+                ),
             }
-            if cell_gauge_mode == zphot.CELL_GAUGE_MODE_PER_CELL
-            else None
-        ),
-    }
+            # The external Cell's headline memory number must name its process and
+            # its provenance, so a reader can never mistake the coordinator's RSS
+            # for the reducer's (or a current sample for a peak).
+            record["memory_peak"] = {
+                "schema": "zemosaic-cell-memory-peak-v1",
+                "peak_rss_kib": int(peak_rss),
+                "source": str(peak_rss_source),
+                "pid": int(_peak_pid),
+                "role": str(_peak_role),
+                "parent_pid": _peak_parent_pid,
+                "is_true_peak": bool(
+                    str(peak_rss_source) in (
+                        "resource_ru_maxrss", "psutil_peak_wset",
+                        "proc_status_VmHWM",
+                    )
+                ),
+            }
+            # ZM-ZEGRID-PEAK-ATTRIBUTION: the headline number above is a WORKING
+            # SET. Publish its decomposition additively: OWNED (anonymous/private)
+            # vs FILE-BACKED mapped pages (spool tiles, mapped source windows). The
+            # two component maxima are NOT summed (they can occur at different
+            # instants); ``at_total_peak_kib`` is the single observed instant.
+            _mem_components = dict(
+                (storage_info or {}).get("memory_peak_components") or {}
+            )
+            if _mem_components:
+                def _kib(value):
+                    return None if value is None else int(int(value) // 1024)
 
-    # ZM-ZEGRID-R40-B2-C: attach the sparse covariate transport ONLY when the
-    # parent armed it (capture ON). When OFF this adds NO key, keeps NO payload and
-    # leaves the result byte-identical to the pre-R40 transport.
-    _r40_sparse = _r40_maybe_worker_sparse(cid, mt, patch)
-    if _r40_sparse is not None:
-        result[R40_SPARSE_RESULT_KEY] = _r40_sparse
-    # ZM-STACK-INSTRUMENTATION: additive, default-OFF bounded per-cell profile.
-    # When OFF this key is absent and the result is byte-identical.
-    if _phase_profiler is not None:
-        result["stack_phase_profile"] = _phase_profiler.snapshot()
+                _at_peak = dict(_mem_components.get("at_total_peak") or {})
+                _caps = dict(_mem_components.get("capability") or {})
+                record["memory_peak"].update({
+                    "observation_domain": "process_working_set_decomposed",
+                    "total_peak_kib": _kib(
+                        _mem_components.get("total_peak_bytes")
+                    ),
+                    "owned_peak_kib": _kib(
+                        _mem_components.get("owned_peak_bytes")
+                    ),
+                    "file_backed_peak_kib": _kib(
+                        _mem_components.get("file_backed_peak_bytes")
+                    ),
+                    "shared_peak_kib": _kib(
+                        _mem_components.get("shared_peak_bytes")
+                    ),
+                    "at_total_peak_kib": {
+                        "total": _kib(_at_peak.get("total_bytes")),
+                        "owned": _kib(_at_peak.get("owned_bytes")),
+                        "file_backed": _kib(_at_peak.get("file_backed_bytes")),
+                        "shared": _kib(_at_peak.get("shared_bytes")),
+                        "unaccounted": _kib(_at_peak.get("unaccounted_bytes")),
+                        "phase": _at_peak.get("phase"),
+                    },
+                    "component_sources": {
+                        "owned": _caps.get("owned_source"),
+                        "file_backed": _caps.get("file_backed_source"),
+                        "total": _caps.get("total_source"),
+                    },
+                    "missing_instruments": list(
+                        _mem_components.get("missing_instruments") or []
+                    ),
+                    "phases": dict(_mem_components.get("phases") or {}),
+                    "sampling": {
+                        "samples": int(_mem_components.get("samples", 0)),
+                        "interval_s": float(
+                            _mem_components.get("interval_s", 0.0)
+                        ),
+                    },
+                })
+        # Additive, request-only: honest intra-cell prefetch ledger. Absent on the
+        # CPU path and on every run that did not request it (byte-identical record).
+        if storage_info.get("tile_prefetch") is not None:
+            _pf_ledger = dict(storage_info["tile_prefetch"])
+            if _pf_base is not None:
+                _pf_ledger.setdefault("base_aggregate_bytes", int(_pf_base))
+                _pf_ledger.setdefault(
+                    "host_budget_bytes",
+                    None if _pf_host is None else int(_pf_host),
+                )
+                _pf_ledger.setdefault(
+                    "budget_headroom_bytes",
+                    None if _pf_budget is None else int(_pf_budget),
+                )
+                _pf_ledger.setdefault(
+                    "projected_aggregate_bytes",
+                    int(_pf_base)
+                    + (
+                        int(_pf_ledger.get("required_bytes") or 0)
+                        if int(_pf_ledger.get("effective") or 0)
+                        else 0
+                    ),
+                )
+            record["tile_prefetch"] = _pf_ledger
+
+        # Per-cell temp reuse: delete the cache after stacking (bounded disk). R15
+        # best-effort; a failure is reported so the parent can WARN + record.
+        cleanup_failed = (
+            False if source_context is not None else not _safe_rmtree(cache_dir, None)
+        )
+        # ZM-ZEGRID-INSTRUMENTED-BETA: per-cell cache release (resource-release fact
+        # for the serial/CPU consumer path; the GPU pipeline releases via
+        # ``_release_unit_cache``). Observation only.
+        _deep_emit(
+            "decision",
+            kind="release",
+            status="released",
+            cell_id=cid,
+            reservation_source="aligned_cache_dir_released",
+        )
+
+        result = {
+            "cell_id": cid, "status": "complete", "core": core, "record": record,
+            "backend_used": _record_backend,
+            "n_frames": int(manifest.get("n_frames", 0)),
+            "total_bytes": int(manifest.get("total_bytes", 0)),
+            "cache_build_s": cache_build_s, "stack_s": stack_s,
+            "peak_rss_kib": peak_rss, "cleanup_failed": cleanup_failed,
+            "peak_rss_source": str(peak_rss_source),
+            "peak_rss_pid": int(_peak_pid),
+            "peak_rss_role": str(_peak_role),
+            "peak_rss_parent_pid": _peak_parent_pid,
+            "reproject": reproject,
+            "cache_dir": str(cache_dir),
+            **(
+                {"storage_profile": storage_profile}
+                if zsp.is_bounded(storage_profile) else {}
+            ),
+            # ZM-GPU-PERCELL-PRODUCT: the ACTUAL per-Cell tile this unit executed
+            # (present only when the experimental option drove the unit). It is the
+            # durable evidence a restart uses to forbid re-growth after a shrink.
+            **(
+                {"percell_tile_px": int(tile_size)}
+                if prepared.get("_percell") is True and tile_size is not None
+                else {}
+            ),
+            # R34D: in per_cell mode the parent needs the PATCH planes (core + halo)
+            # to measure the inter-cell overlaps and to feather-blend. Global mode
+            # returns only the core (byte-unchanged payload).
+            "patch": (
+                {
+                    "bounds": (patch.patch.y0, patch.patch.y1, patch.patch.x0, patch.patch.x1),
+                    "core_slice": (
+                        patch.core_slice.y0, patch.core_slice.y1,
+                        patch.core_slice.x0, patch.core_slice.x1,
+                    ),
+                    "science": mt.science,
+                    "valid_mask": mt.valid_mask,
+                    "surviving": mt.surviving_sample_count,
+                }
+                if cell_gauge_mode == zphot.CELL_GAUGE_MODE_PER_CELL
+                else None
+            ),
+        }
+
+        # ZM-ZEGRID-R40-B2-C: attach the sparse covariate transport ONLY when the
+        # parent armed it (capture ON). When OFF this adds NO key, keeps NO payload and
+        # leaves the result byte-identical to the pre-R40 transport.
+        _r40_sparse = _r40_maybe_worker_sparse(cid, mt, patch)
+        if _r40_sparse is not None:
+            result[R40_SPARSE_RESULT_KEY] = _r40_sparse
+        # ZM-STACK-INSTRUMENTATION: additive, default-OFF bounded per-cell profile.
+        # When OFF this key is absent and the result is byte-identical.
+        if _phase_profiler is not None:
+            result["stack_phase_profile"] = _phase_profiler.snapshot()
+    finally:
+        _clear_active_tile()
     return result
 
 
@@ -20936,16 +21150,38 @@ def _run_single(
         # ZM-ZEGRID-INSTRUMENTED-BETA: deep phase facts are emitted INDEPENDENT of
         # the legacy ``telemetry`` controller, so a deep-ON run without a legacy
         # controller still records phase boundaries. Pure observation; guarded.
+        #
+        # T4: a REAL phase boundary/progress emits a ``phase`` record; the
+        # periodic cadence emits a correlated ``periodic`` record (never a
+        # null-only ``phase``). A call with neither phase nor periodic payload
+        # is dropped entirely.
         if _deep is not None:
             try:
-                _deep.emit(
-                    "phase",
-                    phase_name=phase_name,
-                    phase_index=phase_index,
-                    tiles_done=tiles_done,
-                    tiles_total=tiles_total,
-                    **(extra or {}),
+                _is_phase_boundary = (
+                    phase_name is not None or phase_index is not None
                 )
+                if _is_phase_boundary:
+                    _deep.emit(
+                        "phase",
+                        phase_name=phase_name,
+                        phase_index=phase_index,
+                        tiles_done=tiles_done,
+                        tiles_total=tiles_total,
+                        **(extra or {}),
+                    )
+                elif extra is not None:
+                    # T5: existing ~1.5 s periodic cadence carries the ACTIVE
+                    # cell/tile plus the parent's OWN lightweight RSS and the
+                    # sampled VRAM high-water fields.
+                    _tile = _active_tile_snapshot()
+                    _deep.emit(
+                        "periodic",
+                        cell_id=_tile.get("cell_id"),
+                        tile_index=_tile.get("tile_index"),
+                        tiles_total=_tile.get("tiles_total"),
+                        **zdeep.sample_parent_rss(),
+                        **(extra or {}),
+                    )
             except Exception:  # noqa: BLE001 - observer never fatal
                 pass
         if telemetry is None:
@@ -21077,6 +21313,25 @@ def _run_single(
             canvas = _resume_geometry[0]
         else:
             canvas = zg.build_canvas(descs)
+    # ZM-ZEGRID-INSTRUMENTED-BETA (T1): bind the REAL native ZeGrid run id into
+    # the deep observer as soon as it exists. The canvas identity IS the native
+    # manifest run id (``canvas.canvas_id``, published in ``r55_scheduler.run_id``
+    # and ``canvas.id``). Events before this point keep the explicit
+    # ``pending_native_run`` reason; none is backdated. ``attempt_id`` stays a
+    # separate observer-attempt identity.
+    if _deep is not None:
+        try:
+            _native_run_id = str(getattr(canvas, "canvas_id", "") or "")
+            if _native_run_id:
+                _deep.set_run_id(_native_run_id)
+                _deep.emit(
+                    "run_identity",
+                    attempt_id=_deep_attempt_id,
+                    run_id=_native_run_id,
+                    run_id_reason=None,
+                )
+        except Exception:  # noqa: BLE001 - observer never fatal
+            pass
     # ZM-ETA-INTEGRITY-R32: the input-pixel + canvas geometry is known now
     # (effective backend is tracked separately). The tracker reselects and
     # republishes only when a measure actually changes.
@@ -23218,6 +23473,9 @@ def _run_single(
                     int(v) for v in _cell_res.values()
                     if isinstance(v, int)
                 )
+            # T3: reservation INVENTORY (sum of all declared reservations) and
+            # the ACTIVE global runtime aggregate are emitted under explicit
+            # names — never presented as simultaneously-resident bytes.
             _deep.emit(
                 "plan_admission",
                 backend_requested=_requested_backend,
@@ -23227,14 +23485,20 @@ def _run_single(
                 per_cell_budget_bytes=per_cell_budget,
                 cells_total=int(total_cells),
                 cell_reservations_count=len(_cell_res) if isinstance(_cell_res, dict) else 0,
-                reservation_bytes=(_res_total or None),
+                reservation_inventory_bytes=(_res_total or None),
+                runtime_aggregate_bytes=(
+                    int(_final.envelope.aggregate_bytes)
+                    if getattr(_final, "envelope", None) is not None
+                    else None
+                ),
                 mode=str(chosen_mode) if chosen_mode is not None else None,
                 cells_in_flight=cells_in_flight,
                 cache_workers_per_cell=cache_workers_per_cell,
                 gpu_tile_px=gpu_ctx.get("gpu_streaming_tile"),
                 vram_budget_bytes=gpu_ctx.get("vram_budget_bytes"),
             )
-            # Reserve decision: the FINAL admitted per-cell reservations.
+            # Reserve decision: the FINAL admitted per-cell reservation
+            # DECLARATION (one declaration per cell, not simultaneous residency).
             if isinstance(_cell_res, dict) and _cell_res:
                 for _rid, _rbytes in _cell_res.items():
                     _deep.emit(
@@ -23242,7 +23506,7 @@ def _run_single(
                         kind="reserve",
                         status="reserved",
                         cell_id=str(_rid),
-                        reservation_bytes=(
+                        reservation_declared_bytes=(
                             int(_rbytes) if isinstance(_rbytes, int) else None
                         ),
                         backend=_effective_backend,
@@ -23260,7 +23524,13 @@ def _run_single(
             pass
 
     # Per-cell bounds of the FINAL bundle (the values the workers really use).
-    for (_row, _col, _cell, _patch, _mem), _spec in zip(cell_ctxs, _final.cell_specs):
+    # ``cell_tasks`` is aligned with ``cell_specs``/``cell_ctxs``, so the FROZEN
+    # task's input-strategy marker is the authoritative planned source-backing
+    # fact (D1) — never ``is_bounded(profile)``, which conflates storage
+    # profile with input strategy.
+    for (_row, _col, _cell, _patch, _mem), _spec, _task in zip(
+        cell_ctxs, _final.cell_specs, cell_tasks
+    ):
         _inmem_b, _stream_b, _gpu_b = _spec[4], _spec[5], _spec[6]
         if _inmem_b is None:
             continue
@@ -23277,32 +23547,23 @@ def _run_single(
             ),
             callback=progress_callback,
         )
-        # ZM-ZEGRID-INSTRUMENTED-BETA: per-cell plan facts (N/patch/core/workspace/
-        # provider/sink) copied from the final bundle. Observation only.
-        _deep_emit(
-            "decision",
-            kind="plan_cell",
-            status="accepted",
-            cell_id=str(_cell.cell_id),
+        # ZM-ZEGRID-INSTRUMENTED-BETA: per-cell plan facts (N/patch/model-bound/
+        # planned provider/sink) copied from the final bundle. Observation only.
+        _emit_plan_cell_decision(
+            cell_id=_cell.cell_id,
             n_frames=int(_n),
             patch_hw="x".join(
                 str(int(v)) for v in (
                     int(_patch.patch.height), int(_patch.patch.width)
                 )
             ),
-            workspace_bytes=(
+            # T3: explicit analytical/model bound (was the ambiguous workspace).
+            model_bound_bytes=(
                 int(_stream_b) if _stream_b is not None else int(_inmem_b)
             ),
-            provider=(
-                "MemmapCanonicalProvider"
-                if zsp.is_bounded(_final.storage_profile)
-                else "in_memory"
-            ),
-            sink=(
-                "BoundedCountingRejectionSink"
-                if zsp.is_bounded(_final.storage_profile)
-                else "dense_rejection_mask"
-            ),
+            storage_profile=_final.storage_profile,
+            task=_task,
+            mode=chosen_mode,
             backend=_effective_backend,
         )
 
@@ -23401,10 +23662,15 @@ def _run_single(
                 cells_total=int(total_cells),
                 plan_budget_bytes=int(_final.envelope.budget_bytes),
                 admit_budget_bytes=int(_adm.final_observation.budget_bytes),
-                reservation_bytes=(_res_final_total or None),
+                reservation_inventory_bytes=(_res_final_total or None),
+                runtime_aggregate_bytes=(
+                    int(_final.envelope.aggregate_bytes)
+                    if getattr(_final, "envelope", None) is not None
+                    else None
+                ),
                 attempt=int(getattr(_adm, "replans", 0)),
                 reservation_source=(
-                    "reservation_bytes" if _cell_res_final else "model"
+                    "reservation_inventory" if _cell_res_final else "model"
                 ),
             )
             # Refusal / replan / retry decision ledger from the bounded admission.
@@ -24353,15 +24619,11 @@ def _run_single(
                 if isinstance(_store_state, dict) else None
             )
             _live_run_id = getattr(_live_store, "run_id", None)
+        # ``_live_run_id`` names the durable store/registry run (used for the
+        # live-state directory and live-cell bookkeeping). It is NOT the deep
+        # observer's native run id: the observer is already bound to the native
+        # canvas run id at setup (T1), so it must never be overwritten here.
         _live_run_id = str(_live_run_id or f"pid{os.getpid()}")
-        # ZM-ZEGRID-INSTRUMENTED-BETA: bind the native run id into the deep
-        # observer once actually known (honest pid-fallback is already a run id).
-        if _deep is not None:
-            try:
-                _deep.set_run_id(_live_run_id)
-                _deep.emit("run_identity", attempt_id=_deep_attempt_id, run_id=_live_run_id, run_id_reason=None)
-            except Exception:  # noqa: BLE001 - observer never fatal
-                pass
         _live_dir = Path(disk_root) / zcs.LIVE_DIR_NAME
         _live_states = zcs.LiveCellStates()
         try:

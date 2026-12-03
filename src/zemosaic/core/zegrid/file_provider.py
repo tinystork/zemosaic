@@ -1051,9 +1051,14 @@ class WindowedCanonicalProvider:
     def window_telemetry(self):
         """Honest counters proving the window bound (source pixels actually read).
 
-        ``prepared_count`` counts EVERY preparation (window or full cell);
-        ``source_pixels_decoded``/``reprojected_pixels`` come from the real
-        section reads and real reprojection windows, never from the request.
+        ``prepared_count`` counts EVERY preparation (window or full cell), so it
+        scales as ``frames x tiles`` for windowed stacking (e.g. 297 cell/FITS
+        contributions x 45 tiles = 13,365 logical window preparations). It is a
+        LOGICAL preparation count: a windowed preparation reads only the
+        requested section and never implies a full FITS decode or a physical
+        full-frame disk read. ``source_pixels_decoded`` / ``reprojected_pixels``
+        come from the real section reads and real reprojection windows, never
+        from the request.
         """
         out = dict(self._window_stats or {})
         out.update({
