@@ -32,10 +32,16 @@ the :data:`RESIDUAL_PARAMETERS` list. Everything else is supporting records.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import Mapping, Sequence
 
 __all__ = [
+    "MODEL_VERSION",
+    "FROZEN_COEFFICIENTS",
+    "COEFFICIENT_FINGERPRINT",
+    "coefficient_fingerprint",
     "SCHEMA",
     "QUALIFIED",
     "PARTIALLY_QUALIFIED",
@@ -164,6 +170,72 @@ LEGACY_SAFETY_MARGIN_FRAC = 0.15
 LEGACY_FITTED_BASELINE_KIB = 355080.2365954309
 LEGACY_FITTED_AREA_COEFF_KIB_PER_PX = 1.0397652126
 LEGACY_FITTED_FRAME_COEFF_KIB_PER_N_PX = 0.1367872099
+
+
+# ---------------------------------------------------------------------------
+# T1 — frozen V1 identity (version + coefficient fingerprint)
+# ---------------------------------------------------------------------------
+
+# The explicit immutable identity of this model generation. Any future
+# recalibration MUST produce a DISTINCT version (``"v2"``, ``"v3"``, ...) with
+# its OWN coefficient table; V1 is never mutated in place. A recalibrated model
+# is a different deliverable, never a patch over these constants.
+MODEL_VERSION = "v1"
+
+# The FROZEN coefficient table (the immutable reference for V1). It holds the
+# calibrated/legacy VALUES only (never the provenance prose), so a content
+# fingerprint over this table is stable and traceable. Values are read from the
+# single-source constants above at import time; mutating any constant above
+# (which no future mission may do) would change both the behaviour and the
+# fingerprint.
+FROZEN_COEFFICIENTS: dict[str, object] = {
+    "process_baseline_bytes": PROCESS_BASELINE_BYTES,
+    "tile_workspace_bytes_per_px_ch_frame": TILE_WORKSPACE_BYTES_PER_PX_CH_FRAME,
+    "tile_fixed_overhead_bytes": TILE_FIXED_OVERHEAD_BYTES,
+    "taper_halo_px": _TAPER_HALO_PX,
+    "worker_owned_peak_bytes": WORKER_OWNED_PEAK_BYTES,
+    "legacy_cache_worker_footprint_bytes": LEGACY_CACHE_WORKER_FOOTPRINT_BYTES,
+    "legacy_safety_margin_frac": LEGACY_SAFETY_MARGIN_FRAC,
+    "legacy_fitted_baseline_kib": LEGACY_FITTED_BASELINE_KIB,
+    "legacy_fitted_area_coeff_kib_per_px": LEGACY_FITTED_AREA_COEFF_KIB_PER_PX,
+    "legacy_fitted_frame_coeff_kib_per_n_px": LEGACY_FITTED_FRAME_COEFF_KIB_PER_N_PX,
+}
+
+
+def _fingerprint_value(value: object) -> object:
+    """Canonical, JSON-safe representation of one coefficient value."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        # ``repr`` keeps the exact decimal of the frozen derived fit without
+        # platform-dependent float formatting.
+        return repr(value)
+    return str(value)
+
+
+def coefficient_fingerprint() -> str:
+    """Stable SHA-256 fingerprint of the frozen V1 coefficient table.
+
+    A canonical (sorted-key) JSON digest of the coefficient VALUES (never the
+    provenance comments), so identical coefficient sets produce an identical
+    fingerprint and ANY mutation of a calibrated/legacy coefficient produces a
+    different one. It travels with every shadow record so a comparison is always
+    traceable to this frozen reference.
+    """
+    payload = json.dumps(
+        {k: _fingerprint_value(v) for k, v in sorted(FROZEN_COEFFICIENTS.items())},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+# Precomputed at import: the fingerprint is a pure function of the immutable
+# constants, so it is stable for the lifetime of this module (and across
+# processes) as long as V1 is never recalibrated in place.
+COEFFICIENT_FINGERPRINT: str = coefficient_fingerprint()
 
 
 # ---------------------------------------------------------------------------

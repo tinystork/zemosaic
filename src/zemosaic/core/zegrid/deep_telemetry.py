@@ -173,6 +173,28 @@ _DECISION_KEYS = frozenset(
     }
 )
 
+# ZM-MEMORY-CONTRACT-P3B-SHADOW: the passive shadow-observer comparison event.
+# Every field is a bounded scalar (int/str/None) flattened from the immutable
+# ShadowCellComparison record; the rich component detail lives in the record's
+# own to_dict (durable replay), never in this allowlist. Observation only — no
+# field here is consumed by any decision path.
+_SHADOW_CONTRACT_KEYS = frozenset(
+    {
+        "model_version", "coefficient_fingerprint", "data_role", "cell_id",
+        "n_contributors", "patch_hw", "tile_px", "storage_profile",
+        "backend", "cache_workers", "cells_in_flight", "prefetch_slots",
+        "raw_available_bytes", "budget_bytes", "margin_num", "margin_den",
+        "vram_budget_bytes",
+        "current_decision", "current_reservation_bytes", "current_reason",
+        "current_vram_reservation_bytes",
+        "v1_decision", "v1_reservation_bytes", "v1_aggregate_bytes",
+        "v1_dominant_constraint", "v1_decision_reason", "v1_vram_model",
+        "v1_producer_owned_bytes", "v1_producer_owner_bytes",
+        "qualified_count", "partially_qualified_count", "residual_unknown_count",
+        "divergence", "counterfactual_label",
+    }
+)
+
 EVENT_SCHEMAS: dict[str, frozenset[str]] = {
     "run_start": _RUN_START_KEYS,
     "run_identity": _RUN_IDENTITY_KEYS,
@@ -184,6 +206,7 @@ EVENT_SCHEMAS: dict[str, frozenset[str]] = {
     "consumer_end": _CONSUMER_END_KEYS,
     "consumer_failure": _CONSUMER_FAILURE_KEYS,
     "decision": _DECISION_KEYS,
+    "shadow_contract": _SHADOW_CONTRACT_KEYS,
     "tile_sample": _TILE_SAMPLE_KEYS,
     "periodic": _PERIODIC_KEYS,
 }

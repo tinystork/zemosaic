@@ -176,6 +176,123 @@ def _deep_emit(event, **facts):
 
 
 # ---------------------------------------------------------------------------
+# ZM-MEMORY-CONTRACT-P3B-SHADOW (T3): passive shadow observer of V1.
+#
+# OPT-IN, default OFF, read-only, non-blocking. When OFF the ONLY cost is a
+# single boolean check of ``_shadow_contract_enabled()`` (env read); no import,
+# no prediction, no log, no allocation. When ON it recomputes what the frozen
+# offline memory_contract_v1 would have predicted/decided from the SAME resource
+# state + execution parameters and emits it through the existing deep telemetry
+# as a bounded ``shadow_contract`` event. It never mutates any decision/reservation/
+# execution/science value; ``shadow_contract`` is imported lazily INSIDE the guard
+# so it is never imported on any scheduler/admission/execution path or when OFF.
+# ---------------------------------------------------------------------------
+_SHADOW_CONTRACT_ENV = "ZEMOSAIC_SHADOW_CONTRACT"
+_SHADOW_CONTRACT_TRUE = frozenset({"1", "true", "yes", "on"})
+
+
+def _shadow_contract_enabled() -> bool:
+    """Whether the passive shadow observer is explicitly opted in (default OFF)."""
+    try:
+        return os.environ.get(_SHADOW_CONTRACT_ENV, "").strip().lower() in _SHADOW_CONTRACT_TRUE
+    except Exception:  # noqa: BLE001 - observer never fatal
+        return False
+
+
+def _emit_shadow_contract_observations(
+    recorder,
+    final_bundle,
+    cell_ctxs,
+    cell_specs,
+    cell_tasks,
+    *,
+    available_now,
+    per_cell_budget,
+    chosen_mode,
+    cells_in_flight,
+    cache_workers_per_cell,
+    cpu_streaming_tile,
+    gpu_streaming_tile,
+    effective_backend,
+    gpu_ctx,
+):
+    """Compute + emit per-cell shadow comparisons (read-only, never fatal).
+
+    Lazy-imports :mod:`shadow_contract` (never on the OFF path), rebuilds each
+    cell's descriptor from the FINAL admitted bundle facts (including the FROZEN
+    per-cell task input-strategy fact so a source-backed bounded cell is labelled
+    ``bounded_source``, never ``bounded_cache``), runs the pure comparison, and
+    emits one bounded ``shadow_contract`` event per cell through the EXISTING deep
+    recorder. Nothing is mutated and nothing is fed back into any decision.
+    """
+    try:
+        from .core.zegrid import shadow_contract as zshadow
+    except Exception:  # noqa: BLE001 - observer never fatal
+        return
+    try:
+        profile = getattr(final_bundle, "storage_profile", "dense")
+        prefetch_units = int(
+            getattr(getattr(final_bundle, "envelope", None), "prefetch_units", 0) or 0
+        )
+        vram_budget = gpu_ctx.get("vram_budget_bytes") if isinstance(gpu_ctx, dict) else None
+        current_vram = getattr(final_bundle, "gpu_device_workspace_bytes", None)
+        reservations = dict(getattr(final_bundle, "cell_reservations", {}) or {})
+        tile = cpu_streaming_tile
+        if effective_backend == "gpu" and gpu_streaming_tile is not None:
+            tile = int(gpu_streaming_tile)
+        for (_row, _col, _cell, _patch, _mem), _spec, _task in zip(
+            cell_ctxs, cell_specs, cell_tasks
+        ):
+            if not _mem.patch_ids:
+                continue
+            cell_id = str(_cell.cell_id)
+            resv = reservations.get(cell_id)
+            # The FROZEN task's input-strategy marker is the authoritative
+            # planned-provider fact (D1) — never ``is_bounded(profile)`` — so the
+            # ambiguous product ``bounded`` profile is disambiguated to
+            # ``bounded_source`` (windowed) vs ``bounded_cache`` (aligned cache).
+            provider_hint = _cell_provider_type_name(
+                profile,
+                source_backed=_task_uses_windowed_sources(_task),
+                mode=chosen_mode,
+            )
+            v1_profile = zshadow.storage_profile_to_v1(
+                profile, provider_hint=provider_hint
+            )
+            comparison = zshadow.compare_cell(
+                dict(
+                    n_contributors=len(_mem.patch_ids),
+                    patch_hw=_patch.patch_shape_hw,
+                    tile_px=int(tile),
+                    storage_profile=v1_profile,
+                    backend="gpu" if effective_backend == "gpu" else "cpu",
+                    cache_workers=int(cache_workers_per_cell),
+                    cells_in_flight=int(cells_in_flight),
+                    prefetch_slots=int(prefetch_units),
+                ),
+                raw_available_bytes=int(available_now),
+                budget_bytes=int(per_cell_budget),
+                current_decision=(
+                    "ACCEPT" if isinstance(resv, int) else "REFUSE"
+                ),
+                current_reservation_bytes=(resv if isinstance(resv, int) else None),
+                current_reason=(
+                    f"reserved (mode={chosen_mode})" if isinstance(resv, int) else "no reservation"
+                ),
+                vram_budget_bytes=(int(vram_budget) if vram_budget is not None else None),
+                current_vram_reservation_bytes=(
+                    int(current_vram) if current_vram is not None else None
+                ),
+            )
+            recorder.emit(
+                "shadow_contract",
+                **zshadow.telemetry_facts(comparison, cell_id=cell_id),
+            )
+    except Exception:  # noqa: BLE001 - observer never fatal
+        pass
+
+
+# ---------------------------------------------------------------------------
 # ZM-ZEGRID-TILE-OBS (T5): lightweight active cell/tile correlation context.
 #
 # The per-tile stacking worker updates this tiny context at every tile boundary
@@ -23526,6 +23643,25 @@ def _run_single(
             )
         except Exception:  # noqa: BLE001 - observer never fatal
             pass
+
+    # ZM-MEMORY-CONTRACT-P3B-SHADOW (T3): passive shadow observer. A SINGLE
+    # boolean check when OFF (no import, no prediction, no allocation); when ON
+    # it recomputes V1's prediction/decision from the SAME admitted facts and
+    # emits a bounded ``shadow_contract`` event. Read-only: the FINAL admitted
+    # bundle (and every emitted value) is byte-identical ON vs OFF.
+    if _shadow_contract_enabled() and _deep is not None:
+        _emit_shadow_contract_observations(
+            _deep, _final, cell_ctxs, cell_specs, cell_tasks,
+            available_now=available_now,
+            per_cell_budget=per_cell_budget,
+            chosen_mode=chosen_mode,
+            cells_in_flight=cells_in_flight,
+            cache_workers_per_cell=cache_workers_per_cell,
+            cpu_streaming_tile=cpu_streaming_tile,
+            gpu_streaming_tile=gpu_streaming_tile,
+            effective_backend=_effective_backend,
+            gpu_ctx=gpu_ctx,
+        )
 
     # Per-cell bounds of the FINAL bundle (the values the workers really use).
     # ``cell_tasks`` is aligned with ``cell_specs``/``cell_ctxs``, so the FROZEN
