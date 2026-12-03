@@ -10,6 +10,6 @@ outside the package (see ``zemosaic.zemosaic_utils``).
 
 from __future__ import annotations
 
-__version__ = "5.1.6"
+__version__ = "5.1.7"
 
 __all__ = ["__version__"]
