@@ -755,7 +755,10 @@ def test_run_credit_model_is_coherent_and_publishes_disk_and_overlap(
     run_block = block["run"]
     policy = run_block["policy"]
     credit = policy["credit_model"]
-    assert credit["schema"] == zz._R55_PREFETCH_CREDIT_SCHEMA
+    # ZM-FRESH-DENSE-OVERLAP: a fresh dense run now uses the dense staged
+    # consumer credit (metadata-only queued slots), not the historical bounded
+    # prefetch schema. The disk ledger is still booked separately either way.
+    assert credit["schema"] == zz._R55_DENSE_STAGED_CREDIT_SCHEMA
     assert credit["per_unit_prefetch_disk_bytes"] == credit["per_unit_cache_disk_bytes"]
     assert credit["disk_budget_bytes"] >= credit["per_unit_cache_disk_bytes"]
     assert policy["disk"]["ledger_dimension"] == "disk"
@@ -767,8 +770,11 @@ def test_run_credit_model_is_coherent_and_publishes_disk_and_overlap(
     assert ledger["disk_budget_bytes"] <= credit["disk_budget_bytes"]
     assert ledger["host_budget_bytes"] == credit["host_budget_bytes"]
     # The on-disk peak is a real, positive observation of the queued caches.
+    # The staged count guard covers producing, queued and consuming units, so
+    # even pre-acquired disk credit must fit the exact admitted requirement.
     assert ledger["disk_peak_bytes"] > 0
     assert ledger["disk_peak_bytes"] <= policy["disk"]["required_bytes"]
+    assert ledger["disk_peak_bytes"] <= ledger["disk_budget_bytes"]
     # F1: the product pre-acquires and reconciles; F4 may shrink the disk budget
     # from a fresh observation, but never grow it.
     assert pipe["credit_accounting"]["mode"] == "pre_acquire"
@@ -878,7 +884,12 @@ def _install_forced_admission_shrink(monkeypatch, *, prefetch_units=0):
 def test_admission_p2_to_p0_survives_final_manifest(
     routine_input, legacy_run, tmp_path_factory, monkeypatch
 ):
-    """F1: an admitted p2->p0 must survive finalization (no tile change)."""
+    """F1: an admitted p1->p0 must survive finalization (no tile change).
+
+    ZM-FRESH-DENSE-OVERLAP: the dense staged ladder is capped at ONE cell
+    ahead, so the PLAN winner is now p1 (never p2) for a fresh dense run; the
+    EXECUTED identity is still the admitted p0 under pressure.
+    """
     _fake_gpu_available(monkeypatch)
     _install_fake_gpu_consume(monkeypatch)
     _install_forced_admission_shrink(monkeypatch)
@@ -887,11 +898,8 @@ def test_admission_p2_to_p0_survives_final_manifest(
 
     manifest = _manifest(out)
     block = manifest["r55_scheduler"]
-    # The PLAN candidate may still be p2; the EXECUTED identity is p0 and the
-    # final manifest must be internally coherent (the run would have raised
-    # ActivePlanRejected otherwise).
-    # The PLAN winner is p2; the EXECUTED identity is the admitted p0.
-    assert int(block["initial_candidate"]["prefetch_units"]) == 2
+    # The PLAN winner is p1 (staged cap); the EXECUTED identity is p0.
+    assert int(block["initial_candidate"]["prefetch_units"]) == 1
     assert int(block["mapping"]["prefetch_units"]) == 0
     assert int(block["run"]["final_execution"]["prefetch_units"]) == 0
     assert int(block["final_envelope"]["prefetch_units"]) == 0
@@ -900,7 +908,7 @@ def test_admission_p2_to_p0_survives_final_manifest(
     )
     assert int(block["run"]["policy"]["prefetch_units"]) == 0
     assert block["run"]["policy"]["credit_model"]["schema"] == (
-        zz._R55_PREFETCH_CREDIT_SCHEMA
+        zz._R55_DENSE_STAGED_CREDIT_SCHEMA
     )
     assert block["status"] == "executed"
     # RUN checkpoints publish the SAME effective p0 projection as the envelope:

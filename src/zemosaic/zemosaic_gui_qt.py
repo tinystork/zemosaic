@@ -86,6 +86,13 @@ from .zegrid_halo import (
     resolve_zegrid_halo_px,
 )
 from .core.zegrid import scheduler as zsched
+from .core.zegrid import deep_telemetry as zdeep
+
+#: Exact recorder folder name the GUI must treat as its OWN diagnostic residue
+#: (a stopped deep-telemetry run leaves ``deep-telemetry/attempt-*/...`` at the
+#: output root). References the recorder's single source of truth; falls back to
+#: the literal only if the module cannot be imported.
+_ZEGRID_DEEP_TELEMETRY_DIRNAME = getattr(zdeep, "FOLDER_NAME", "deep-telemetry")
 
 # ZM-ZEGRID-M6-QT-STOP-RESUME: spawn-safe cooperative stop endpoint plus the
 # read-only resume discovery/inspection used to OFFER (never to bless) a
@@ -4219,6 +4226,10 @@ class ZeMosaicQtMainWindow(QMainWindow):
             ".zegrid_publications",
             "zegrid-cache",
             "__zegrid_cache__",
+            # ZM-FRESH-DENSE-OVERLAP (resume-telemetry): the deep recorder's
+            # own diagnostic folder (attempt-* JSONL + summary) is product
+            # residue of a stopped run, never foreign user content.
+            _ZEGRID_DEEP_TELEMETRY_DIRNAME,
         ]
         # ZM-ZEGRID-OUTPUT-OWN-ARTIFACTS-20261110: ZeMosaic's own global-WCS
         # descriptor (fits + its .json sibling) is product metadata, never
@@ -4287,6 +4298,9 @@ class ZeMosaicQtMainWindow(QMainWindow):
             # Both cache generations are scratch, never store content.
             "zegrid-cache",
             "__zegrid_cache__",
+            # ZM-FRESH-DENSE-OVERLAP (resume-telemetry): the deep recorder's
+            # own folder is product residue beside a nested store too.
+            _ZEGRID_DEEP_TELEMETRY_DIRNAME,
             # A PUBLICATION beside a nested store is NOT part of the store
             # chain (it stays unrelated content for this strict subtree check).
         }

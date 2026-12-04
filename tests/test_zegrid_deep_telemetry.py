@@ -117,6 +117,78 @@ def test_bounded_retention_max_events(tmp_path):
     assert summary["events_written"] == 5
 
 
+def test_bounded_retention_max_bytes(tmp_path):
+    rec = _make(tmp_path, max_bytes=400)
+    for i in range(50):
+        rec.emit("phase", phase_index=i)
+    rec.close("done")
+    assert rec.truncated is True
+    assert rec.truncated_reason == "max_bytes"
+    assert rec.bytes_written <= rec._max_bytes
+    rows = _records(rec)
+    # Every retained row is a valid, parseable record (never a half-write).
+    assert rows
+    assert all(r["event"] == "phase" for r in rows)
+    assert rows[0]["seq"] == 1
+
+
+def test_env_max_events_override_propagates(tmp_path, monkeypatch):
+    monkeypatch.setenv(zdeep.MAX_EVENTS_ENV_VAR, "7")
+    rec = _make(tmp_path)
+    assert rec._max_events == 7
+    for i in range(20):
+        rec.emit("phase", phase_index=i)
+    rec.close("done")
+    assert rec.events_written == 7
+    assert rec.truncated is True
+
+
+def test_env_max_bytes_override_propagates(tmp_path, monkeypatch):
+    monkeypatch.setenv(zdeep.MAX_BYTES_ENV_VAR, "300")
+    rec = _make(tmp_path)
+    assert rec._max_bytes == 300
+
+
+def test_explicit_arg_not_overridden_by_env(tmp_path, monkeypatch):
+    monkeypatch.setenv(zdeep.MAX_EVENTS_ENV_VAR, "7")
+    monkeypatch.setenv(zdeep.MAX_BYTES_ENV_VAR, "300")
+    rec = _make(tmp_path, max_events=5, max_bytes=400)
+    assert rec._max_events == 5
+    assert rec._max_bytes == 400
+
+
+def test_invalid_env_falls_back_to_default(tmp_path, monkeypatch):
+    for bad in ("", "abc", "0", "-5", "1.5", "  "):
+        monkeypatch.setenv(zdeep.MAX_EVENTS_ENV_VAR, bad)
+        monkeypatch.setenv(zdeep.MAX_BYTES_ENV_VAR, bad)
+        rec = _make(tmp_path)
+        assert rec._max_events == zdeep.DEFAULT_MAX_EVENTS, bad
+        assert rec._max_bytes == zdeep.DEFAULT_MAX_BYTES, bad
+
+
+def test_summary_reports_effective_limits(tmp_path):
+    rec = _make(tmp_path, max_events=5, max_bytes=400)
+    rec.emit("phase", phase_index=0)
+    rec.close("done")
+    summary = json.loads(
+        (rec.attempt_dir / "summary.json").read_text(encoding="utf-8")
+    )
+    assert summary["max_events"] == 5
+    assert summary["max_bytes"] == 400
+
+
+def test_default_limits_are_raised_not_unbounded():
+    assert zdeep.DEFAULT_MAX_EVENTS == 250000
+    assert zdeep.DEFAULT_MAX_BYTES == 256 * 1024 * 1024
+
+
+def test_limit_env_alone_does_not_enable(tmp_path, monkeypatch):
+    monkeypatch.setenv(zdeep.MAX_EVENTS_ENV_VAR, "100")
+    monkeypatch.setenv(zdeep.MAX_BYTES_ENV_VAR, "100000")
+    assert zdeep.deep_telemetry_enabled() is False
+    assert not (tmp_path / "deep-telemetry").exists()
+
+
 def test_unique_attempt_folder_no_seq_reset(tmp_path):
     rec1 = _make(tmp_path, attempt_id="a1")
     rec1.emit("phase", phase_index=1)

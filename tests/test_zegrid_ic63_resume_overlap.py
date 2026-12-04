@@ -21,9 +21,12 @@ splits that ONE number into the owners that actually exist:
     producer     -> its transient cache-build/normalization peak
     consumer     -> its OWN added dense workspace, charged while it computes
 
-The split is opted in ONLY by a VERIFIED RESTORED-gauge resume and never by the
-bounded profile, so every fresh run keeps its historical credit byte for byte.
-The staged depth is capped at ONE cell ahead: one GPU owner, one staged Cell.
+The split applies to EVERY dense run (fresh, restored or imported gauge) and
+never to the bounded profile: the queued dense payload is FILE-BACKED and
+retains metadata only regardless of how the global gauge was produced. A fresh
+run additionally prices the persistent residency of its freshly computed gauge
+via a derived nominal payload estimate (never by faking a restoration). The staged depth is
+capped at ONE cell ahead: one GPU owner, one staged Cell.
 
 Nothing here claims a native CUDA qualification or a future-RAM guarantee.
 """
@@ -251,22 +254,57 @@ def _ic63_decide(monkeypatch, *, gauge_restored, free_vram=None,
 # ---------------------------------------------------------------------------
 
 
-def test_ic63_model_credits_and_staged_class_are_resume_only(monkeypatch):
+def test_ic63_model_credits_and_staged_class_apply_to_fresh_and_resume(
+    monkeypatch,
+):
+    """ZM-FRESH-DENSE-OVERLAP: the staged credit is dense-wide, not resume-only.
+
+    A FRESH dense run now uses the SAME two-owner staged split as a resume
+    (the queued payload is file-backed either way), while its gauge stays an
+    honest COMPUTE phase whose persistent result residency is a DERIVED bound
+    (never a faked ``gauge_restored`` provenance).
+    """
     fresh = _ic63_decide(monkeypatch, gauge_restored=False)
     resume = _ic63_decide(monkeypatch, gauge_restored=True)
 
     f_fresh = fresh.facts
     f_resume = resume.facts
 
-    # FRESH keeps the historical dense contract, byte for byte.
-    assert f_fresh["prefetch_staging_class"] == "dense_resident_cache"
+    # FRESH (dense) uses the two-owner staged credit, byte for byte like resume.
+    assert f_fresh["prefetch_staging_class"] == zz._R55_STAGED_CLASS
     assert int(f_fresh["per_unit_prefetch_host"]) == int(
+        zz._r55_dense_staged_resident_bytes(
+            max_n_frames=int(f_fresh["max_n_frames"])
+        )
+    )
+    assert int(f_fresh["per_unit_prefetch_host"]) < 8 * MIB
+    assert f_fresh["prefetch_staged_slot_cap"] == 1
+    assert f_fresh["prefetch_credit_schema"] == (
+        zz._R55_DENSE_STAGED_CREDIT_SCHEMA
+    )
+    # The disk contract is UNCHANGED: one slot still owns its exact cache bytes.
+    assert int(f_fresh["per_unit_prefetch_disk"]) == int(
         f_fresh["per_unit_cache"]
     )
-    assert f_fresh["prefetch_staged_slot_cap"] is None
-    assert "prefetch_consumer_added_by_tile" not in f_fresh
+    assert "prefetch_consumer_added_by_tile" in f_fresh
 
-    # RESUME (verified restored gauge) uses the two-owner staged credit.
+    # FRESH does NOT fake a restoration: the gauge phase stays a COMPUTE phase,
+    # and the persistent result residency is a DERIVED CONCURRENT stack owner
+    # (priced into the post-gauge stack peak, not folded into the gauge phase).
+    assert f_fresh["gauge_restored"] is False
+    assert f_fresh["gauge_phase_basis"] == "compute"
+    assert f_fresh["gauge_compute_priced"] is True
+    assert f_fresh["gauge_restored_resident_bytes"] is None
+    assert int(f_fresh["gauge_resident_bytes"]) == int(
+        zz._r55_fresh_gauge_resident_bytes(
+            frame_ids=f_fresh["frame_ids"]
+        )
+    )
+    assert int(f_fresh["gauge_resident_bytes"]) > 0
+    # Derived from the GLOBAL frame count, not the deepest Cell's contributors.
+    assert len(f_fresh["frame_ids"]) == int(IC63_N_FRAMES) == 3399
+
+    # RESUME (verified restored gauge) uses the SAME staged credit.
     assert f_resume["prefetch_staging_class"] == zz._R55_STAGED_CLASS
     assert int(f_resume["per_unit_prefetch_host"]) == int(
         zz._r55_dense_staged_resident_bytes(
@@ -278,15 +316,21 @@ def test_ic63_model_credits_and_staged_class_are_resume_only(monkeypatch):
     assert f_resume["prefetch_credit_schema"] == (
         zz._R55_DENSE_STAGED_CREDIT_SCHEMA
     )
-    # The disk contract is UNCHANGED: one slot still owns its exact cache bytes.
     assert int(f_resume["per_unit_prefetch_disk"]) == int(
         f_resume["per_unit_cache"]
     )
+    # RESUME charges the MEASURED residency in the GAUGE phase (accepted IC63
+    # accounting); its CONCURRENT stack owner is 0 (no double-count).
+    assert f_resume["gauge_restored"] is True
+    assert f_resume["gauge_phase_basis"] == "restored"
+    assert int(f_resume["gauge_resident_bytes"]) == 0
+    assert int(f_resume["gauge_restored_resident_bytes"]) == 4 * MIB
 
     # The consumer workspace is priced per tile and is the SAME source-derived
-    # streaming bound (added above the process baseline).
-    consumer = dict(f_resume["prefetch_consumer_added_by_tile"])
-    assert int(consumer[int(IC63_TILE)]) == int(
+    # streaming bound (added above the process baseline) for BOTH paths.
+    consumer_fresh = dict(f_fresh["prefetch_consumer_added_by_tile"])
+    consumer_resume = dict(f_resume["prefetch_consumer_added_by_tile"])
+    expected = int(
         zz._profile_stream_bytes(
             int(IC63_MAX_CELL_CONTRIB),
             IC63_PATCH_HW,
@@ -295,6 +339,8 @@ def test_ic63_model_credits_and_staged_class_are_resume_only(monkeypatch):
         )
         - int(rcontract.PROCESS_BASELINE_BYTES)
     )
+    assert int(consumer_fresh[int(IC63_TILE)]) == expected
+    assert int(consumer_resume[int(IC63_TILE)]) == expected
 
 
 def test_ic63_one_cell_ahead_is_admitted_under_the_observed_budget(monkeypatch):
@@ -551,18 +597,21 @@ def test_percell_plan_refusal_is_a_typed_host_ram_refusal(
 
 
 def test_staged_credit_predicate_is_explicit(monkeypatch):
-    """REWORK-1 (F6): activation is RESTORED/IMPORTED gauge AND non-bounded.
+    """ZM-FRESH-DENSE-OVERLAP (F6 rework): activation is DENSE and non-bounded.
 
-    A gauge IMPORT takes the same verified path, so the honest statement is
-    "runs without a restored/imported gauge keep the historical credit" -- not
-    "every fresh run" (a fresh run WITH a verified imported gauge legitimately
-    opts in).
+    The split is a property of the dense FILE-BACKED queue, so EVERY dense run
+    (fresh, restored, imported) opts in regardless of gauge provenance; the
+    bounded profile never does (its one-access credit already separates disk
+    from host). ``gauge_restored`` is accepted for call-site compatibility only
+    and no longer gates the split.
     """
     predicate = zz._r55_staged_consumer_credit_applies
     assert predicate(gauge_restored=True, storage_profile="dense") is True
     assert predicate(gauge_restored=True, storage_profile="bounded") is False
-    assert predicate(gauge_restored=False, storage_profile="dense") is False
+    assert predicate(gauge_restored=False, storage_profile="dense") is True
     assert predicate(gauge_restored=False, storage_profile="bounded") is False
+    assert predicate(storage_profile="dense") is True
+    assert predicate(storage_profile="bounded") is False
 
 
 def test_ic63_heterogeneous_pending_and_empty_cells_are_counted_per_cell(

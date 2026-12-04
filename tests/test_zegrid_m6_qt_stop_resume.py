@@ -45,6 +45,7 @@ from zemosaic.core.zegrid import run_resume as zres  # noqa: E402
 from zemosaic.core.zegrid import run_publication as zpub  # noqa: E402
 from zemosaic.core.zegrid import run_store as zrs  # noqa: E402
 from zemosaic.core.zegrid import run_artifacts as zart  # noqa: E402
+from zemosaic.core.zegrid import deep_telemetry as zdeep  # noqa: E402
 
 import test_zegrid_resume_m4 as m4  # noqa: E402
 from test_zegrid_m6_gui_policy import (  # noqa: E402
@@ -1223,6 +1224,143 @@ def test_gui_owned_output_artifacts_do_not_block_a_retry(tmp_path, monkeypatch):
         "run_id": None,
         "store_dir": str(out / win.ZEGRID_DEFAULT_STORE_DIRNAME),
     }
+
+
+# ---------------------------------------------------------------------------
+# ZM-FRESH-DENSE-OVERLAP (resume-telemetry): the GUI must accept its OWN
+# deep-telemetry diagnostic residue on a stop-and-resume relaunch, while still
+# refusing genuine foreign siblings. The ownership is by EXACT folder name
+# (the recorder's single source of truth), never by content.
+# ---------------------------------------------------------------------------
+
+
+def _write_deep_residue(out, *, attempt_id="attempt-1", run_id=None,
+                        close=True, max_events=5000):
+    """Write REAL recorder residue at ``out`` via the real recorder.
+
+    Returns the attempt directory. ``close=False`` models an interrupted run
+    (events.jsonl written, no summary.json).
+    """
+    rec = zdeep.DeepTelemetryRecorder(
+        out,
+        attempt_id=attempt_id,
+        run_id=run_id,
+        canvas_id="canvas-test",
+        max_events=max_events,
+    )
+    rec.emit(
+        "run_start",
+        scheduler_mode="active",
+        halo_px=8,
+        canvas_id="canvas-test",
+    )
+    rec.emit("decision", kind="admit", status="admitted", reason_code="R55_OK")
+    if close:
+        rec.close("run_end")
+    else:
+        rec.flush()
+    return rec.attempt_dir
+
+
+def test_resume_allows_own_deep_telemetry_residue_direct_store(
+    tmp_path, monkeypatch
+):
+    """Real recorder residue + resumable store passes the resume preflight."""
+    store = tmp_path / "store"
+    run_id = _seed_partial(store)
+    out = tmp_path / "out"
+    out.mkdir()
+    attempt = _write_deep_residue(out, run_id=run_id)
+    assert (attempt / "events.jsonl").is_file()
+    assert (attempt / "summary.json").is_file()
+    before = _tree_digest(tmp_path)
+
+    win, warnings = _resume_win(tmp_path, monkeypatch, store, run_id, out=out)
+    assert win._prepare_zegrid_resume_for_start() is True, warnings
+    assert warnings == []
+    assert win._pending_zegrid_resume["mode"] == "auto"
+    assert _tree_digest(tmp_path) == before, "preflight mutated the residue"
+
+
+def test_resume_allows_deep_telemetry_missing_summary_truncated(
+    tmp_path, monkeypatch
+):
+    """An interrupted (no summary) attempt must not become unresumable."""
+    store = tmp_path / "store"
+    run_id = _seed_partial(store)
+    out = tmp_path / "out"
+    out.mkdir()
+    # Interrupted: events written, summary NOT written (no close).
+    attempt = _write_deep_residue(out, run_id=run_id, close=False)
+    assert (attempt / "events.jsonl").is_file()
+    assert not (attempt / "summary.json").exists()
+    # A second attempt truncated by the max_events cap (summary says truncated).
+    _write_deep_residue(out, attempt_id="attempt-2", run_id=run_id, max_events=1)
+    before = _tree_digest(tmp_path)
+
+    win, warnings = _resume_win(tmp_path, monkeypatch, store, run_id, out=out)
+    assert win._prepare_zegrid_resume_for_start() is True, warnings
+    assert _tree_digest(tmp_path) == before
+
+
+def test_resume_deep_telemetry_still_refuses_foreign_sibling(
+    tmp_path, monkeypatch
+):
+    """A foreign sibling beside owned deep-telemetry still refuses unchanged."""
+    store = tmp_path / "store"
+    run_id = _seed_partial(store)
+    out = tmp_path / "out"
+    out.mkdir()
+    _write_deep_residue(out, run_id=run_id)
+    (out / "foreign.txt").write_text("mine", encoding="utf-8")
+    before = _tree_digest(tmp_path)
+
+    win, warnings = _resume_win(tmp_path, monkeypatch, store, run_id, out=out)
+    assert win._prepare_zegrid_resume_for_start() is False
+    assert warnings and "not a ZeGrid publication" in warnings[0]
+    assert _tree_digest(tmp_path) == before
+
+
+def test_resume_allows_deep_telemetry_beside_nested_store(
+    tmp_path, monkeypatch
+):
+    """A nested durable store + deep-telemetry sibling passes preflight."""
+    ancestor = tmp_path / "out"
+    ancestor.mkdir()
+    store = ancestor / "nested" / "store"
+    run_id = _seed_partial(store)
+    _write_deep_residue(ancestor, run_id=run_id)
+    before = _tree_digest(tmp_path)
+
+    win, warnings = _resume_win(
+        tmp_path, monkeypatch, store, run_id, out=ancestor
+    )
+    assert win._prepare_zegrid_resume_for_start() is True, warnings
+    assert _tree_digest(tmp_path) == before
+
+
+def test_resume_deep_telemetry_new_attempt_leaves_prior_bytes_intact(
+    tmp_path, monkeypatch
+):
+    """A resumed recorder writes a NEW attempt; prior measurements stay put."""
+    store = tmp_path / "store"
+    run_id = _seed_partial(store)
+    out = tmp_path / "out"
+    out.mkdir()
+    old = _write_deep_residue(out, attempt_id="attempt-1", run_id=run_id)
+    old_events = (old / "events.jsonl").read_bytes()
+    old_summary = (old / "summary.json").read_bytes()
+
+    win, warnings = _resume_win(tmp_path, monkeypatch, store, run_id, out=out)
+    assert win._prepare_zegrid_resume_for_start() is True, warnings
+
+    # A NEW attempt is created by the recorder (unique id); the OLD attempt is
+    # byte-identical (never renamed/truncated/rewritten).
+    new_attempt = _write_deep_residue(out, attempt_id="attempt-2", run_id=run_id)
+    assert (old / "events.jsonl").read_bytes() == old_events
+    assert (old / "summary.json").read_bytes() == old_summary
+    assert new_attempt != old
+    assert (new_attempt / "summary.json").is_file()
 
 
 def test_complete_corrupt_locked_candidates_cannot_become_overwriting_fresh(

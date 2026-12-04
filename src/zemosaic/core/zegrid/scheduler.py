@@ -459,6 +459,13 @@ class PlanContext:
     # This is ADDITIVE to the stack term: it is a concurrent owner, not an
     # alternative phase.
     concurrent_producer_bytes: int = 0
+    # ZM-FRESH-DENSE-OVERLAP: the CONCURRENT residency of a freshly computed
+    # global gauge result (the per-frame FixedNormalization resident through the
+    # whole per-cell stack). ADDITIVE to the stack term (a concurrent owner, not
+    # the sequential pre-pipeline gauge compute phase). The zero default keeps
+    # callers omitting this term unchanged. Active fresh GPU plans explicitly
+    # supply it for both dense and bounded storage; CPU contexts retain zero.
+    gauge_resident_bytes: int = 0
     # ZM-ZEGRID-R52-OOC Lot B: the ONE storage model this plan is admitted
     # against. ``dense`` keeps the historical model byte-for-byte; ``bounded``
     # removes only the terms the bounded provider/sink eliminate. The profile is
@@ -1694,6 +1701,7 @@ def _enumerate_gpu_candidates(
                     int(gpu.concurrent_producer_bytes),
                     int(prefetch),
                     int(gpu.per_unit_prefetch_bytes),
+                    gauge_resident_bytes=int(gpu.gauge_resident_bytes),
                 )
                 disk = disk_residency_bytes(
                     units_in_flight=k,
@@ -2564,6 +2572,14 @@ def _gpu_stack_envelope(
                     gpu.concurrent_producer_bytes
                 )
             }
+        ),
+        # ZM-FRESH-DENSE-OVERLAP: the freshly computed global gauge result stays
+        # resident for the whole per-cell stack, so it is a CONCURRENT owner
+        # (charged at every depth, never in the sequential gauge phase).
+        **(
+            {}
+            if not int(gpu.gauge_resident_bytes)
+            else {"gauge_resident_bytes": int(gpu.gauge_resident_bytes)}
         ),
     }
     estimate = make_estimate(

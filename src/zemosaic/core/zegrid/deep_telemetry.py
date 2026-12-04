@@ -53,10 +53,37 @@ __all__ = (
 
 ENV_VAR = "ZEMOSAIC_DEEP_TELEMETRY"
 
-# Bounded retention (hard limits, independent of run length).
-DEFAULT_MAX_EVENTS = 5000
-DEFAULT_MAX_BYTES = 4 * 1024 * 1024
+# Expert per-limit overrides (positive integers only; invalid values fall back
+# to the safe default so an optional observer can never abort science).
+MAX_EVENTS_ENV_VAR = "ZEMOSAIC_DEEP_TELEMETRY_MAX_EVENTS"
+MAX_BYTES_ENV_VAR = "ZEMOSAIC_DEEP_TELEMETRY_MAX_BYTES"
+
+# Bounded retention (hard limits, independent of run length). These are the
+# DEFAULT per-recorder/per-file limits, raised (Owner-authorized) for long debug
+# runs; a finite cap is always kept (never unbounded). Child process files have
+# their own cap.
+DEFAULT_MAX_EVENTS = 250000
+DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 FLUSH_EVERY_EVENTS = 50
+
+
+def _resolve_limit_env(name: str, default: int) -> int:
+    """Resolve a positive-integer expert env override, else ``default``.
+
+    Empty / non-integer / zero / negative values fall back to ``default`` so the
+    optional observer never aborts science. A valid positive integer is used
+    VERBATIM (never silently clamped).
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return int(default)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return int(default)
+    if value <= 0:
+        return int(default)
+    return int(value)
 
 # Sanitizer bounds.
 _MAX_STR_LEN = 256
@@ -68,6 +95,11 @@ _MAX_KEYS = 64
 _DROPPED_FIELD_NAME_CAP = 64
 
 _FOLDER_NAME = "deep-telemetry"
+#: Public alias of the exact recorder folder name. Referenced by the GUI
+#: output-ownership preflight so the recorder's OWN diagnostic residue
+#: (attempt-* JSONL + summary) is never mistaken for foreign user content on
+#: a stop-and-resume relaunch.
+FOLDER_NAME = _FOLDER_NAME
 _EVENTS_FILE = "events.jsonl"
 _SUMMARY_FILE = "summary.json"
 
@@ -369,8 +401,11 @@ class DeepTelemetryRecorder:
         run_id_reason: str | None = None,
         canvas_id: str | None = None,
         pass_label: str | None = None,
-        max_events: int = DEFAULT_MAX_EVENTS,
-        max_bytes: int = DEFAULT_MAX_BYTES,
+        # ``None`` resolves the positive-integer expert env override, else the
+        # default. An EXPLICIT int is used verbatim (deterministic small tests),
+        # never overridden by the env.
+        max_events: int | None = None,
+        max_bytes: int | None = None,
     ) -> None:
         self._root = Path(root_dir) / _FOLDER_NAME
         self._attempt_id = str(attempt_id)
@@ -381,8 +416,16 @@ class DeepTelemetryRecorder:
             str(run_id_reason)[:_MAX_STR_LEN] if run_id_reason else TOKEN_NOT_YET_AVAILABLE
         )
         self._pass_label = None if pass_label is None else str(pass_label)[:_MAX_STR_LEN]
-        self._max_events = int(max_events)
-        self._max_bytes = int(max_bytes)
+        self._max_events = (
+            _resolve_limit_env(MAX_EVENTS_ENV_VAR, DEFAULT_MAX_EVENTS)
+            if max_events is None
+            else int(max_events)
+        )
+        self._max_bytes = (
+            _resolve_limit_env(MAX_BYTES_ENV_VAR, DEFAULT_MAX_BYTES)
+            if max_bytes is None
+            else int(max_bytes)
+        )
         self._owner_pid = os.getpid()
         self._lock = threading.Lock()
         self._events_written = 0
@@ -581,6 +624,10 @@ class DeepTelemetryRecorder:
             "pid": os.getpid(),
             "events_written": self._events_written,
             "bytes_written": self._bytes_written,
+            # Effective per-recorder limits (env-resolved or explicit), so a
+            # collector can see the exact cap this attempt ran under.
+            "max_events": int(self._max_events),
+            "max_bytes": int(self._max_bytes),
             "dropped_fields": self._dropped_fields,
             "dropped_fields_by_name": dict(self._dropped_field_names),
             "truncated": self._truncated,

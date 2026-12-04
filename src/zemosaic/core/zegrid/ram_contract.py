@@ -757,6 +757,7 @@ def projected_host_peak_bytes(
     producer_owner_bytes: int,
     prefetch_units: int,
     prefetch_resident_per_slot_bytes: int,
+    gauge_resident_bytes: int = 0,
 ) -> int:
     """THE single PLAN/ADMIT/RUN projected host peak (depth-aware).
 
@@ -766,6 +767,7 @@ def projected_host_peak_bytes(
                   + stack_added
                   + (producer_owner if prefetch >= 1 else 0)
                   + prefetch * prefetch_resident_per_slot
+                  + gauge_resident
 
     Semantics (established, not re-derived here):
 
@@ -780,8 +782,12 @@ def projected_host_peak_bytes(
       producer is blocked and no concurrent owner exists.
     * ``prefetch_resident_per_slot`` is the resident host credit of ONE queued
       slot. The on-disk bytes stay in their own ledger dimension.
-    * the initial global gauge is a phase BEFORE the pipeline and is never
-      summed here.
+    * ``gauge_resident_bytes`` is the CONCURRENT residency of a freshly
+      computed global gauge result (the per-frame FixedNormalization that stays
+      resident for the whole per-cell stack). It is ADDED here (never in the
+      sequential pre-pipeline gauge phase, which prices only the transient
+      compute footprint). Defaults to 0 for unchanged existing callers; active
+      fresh GPU plans supply it for dense and bounded storage alike.
 
     Every input must be a non-negative plain int (bool refused); an invalid
     input fails closed instead of producing an optimistic peak.
@@ -793,7 +799,10 @@ def projected_host_peak_bytes(
     resident = _require_nonneg_int(
         prefetch_resident_per_slot_bytes, "prefetch_resident_per_slot_bytes"
     )
-    total = shared + added + units * resident
+    gauge_resident = _require_nonneg_int(
+        gauge_resident_bytes, "gauge_resident_bytes"
+    )
+    total = shared + added + units * resident + gauge_resident
     if units >= 1:
         total += owner
     return int(total)

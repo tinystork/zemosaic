@@ -2450,16 +2450,21 @@ def _r55_dense_staged_resident_bytes(*, max_n_frames: int) -> int:
     )
 
 
-def _r55_staged_consumer_credit_applies(*, gauge_restored: bool, storage_profile) -> bool:
+def _r55_staged_consumer_credit_applies(*, storage_profile, gauge_restored=None) -> bool:
     """EXPLICIT predicate: the staged/consumer dense credit is in effect.
 
-    Only a verified RESTORED gauge (an actual resume reusing the frozen gauge
-    artifact) opts in, and never for the bounded profile (whose one-access
-    credit already separates disk from host). Every fresh run and every bounded
-    run keeps its historical credit byte for byte.
+    ZM-FRESH-DENSE-OVERLAP: the split now applies to EVERY dense run — fresh,
+    restored or imported gauge. The queued dense payload is FILE-BACKED and
+    retains metadata only regardless of HOW the global gauge was produced, so
+    the same two-owner staged split (queued metadata + consumer workspace) is
+    honest for a fresh run as for a resume. ``gauge_restored`` is accepted for
+    call-site compatibility only: it no longer gates the split, because the
+    fresh gauge's own residency is charged separately in the admission facts
+    (never by faking a restoration). Never for the bounded profile (whose
+    one-access credit already separates disk from host).
     """
     profile = zsp.normalize_storage_profile(storage_profile)
-    return bool(gauge_restored) and not zsp.is_bounded(profile)
+    return not zsp.is_bounded(profile)
 
 
 def _r55_dense_consumer_bytes(*, n_contributors, patch_hw, tile_px) -> int:
@@ -2478,6 +2483,47 @@ def _r55_dense_consumer_bytes(*, n_contributors, patch_hw, tile_px) -> int:
         )
     )
     return int(max(1, total - int(rcontract.PROCESS_BASELINE_BYTES)))
+
+
+#: Per-frame resident terms of ONE freshly computed global gauge result
+#: (:class:`~zemosaic.core.canonical_streaming.FixedNormalization`): the
+#: ``(N, C, 2)`` float64 coefficient array, the ``(N,)`` float64 weights, the
+#: two ``(N,)`` bool active-flag arrays, plus the bounded per-frame exclusion
+#: bookkeeping term. The frame-id strings are charged by their ACTUAL known
+#: length (never an unproven fixed bound).
+_R55_FRESH_GAUGE_COEFF_BYTES_PER_FRAME = 3 * 2 * 8   # (C, 2) float64
+_R55_FRESH_GAUGE_WEIGHT_BYTES_PER_FRAME = 8          # (N,) float64
+_R55_FRESH_GAUGE_FLAGS_BYTES_PER_FRAME = 2           # norm_active + weight_active
+
+
+def _r55_fresh_gauge_resident_bytes(*, frame_ids) -> int:
+    """Derived nominal payload estimate for ONE freshly computed global gauge.
+
+    The result is a :class:`~zemosaic.core.canonical_streaming.FixedNormalization`
+    sized by the GLOBAL frame count ``N = len(frame_ids)`` (every science frame
+    has its own coefficients/weights/flags), NOT the deepest Cell's contributor
+    count. The frame-id term is the ACTUAL summed length of the frozen ids (no
+    unproven 64 B bound). The object stays resident for the WHOLE per-cell stack
+    (the consumer subsets it per Cell), so a fresh run prices it as a CONCURRENT
+    stack owner — never by faking ``gauge_restored``.
+
+    This RGB payload convention includes array data and modeled exclusion
+    bookkeeping, not a strict CPython RSS upper bound: string/container/array
+    headers and Unicode storage overhead are not measured here. Admission
+    retains its existing safety margin. Every fresh GPU plan, dense or bounded,
+    includes this concurrent term; storage/provider behavior is unchanged, but
+    a tight bounded GPU admission may become more conservative.
+    """
+    ids = tuple(str(fid) for fid in (frame_ids or ()))
+    n = len(ids)
+    arrays = n * (
+        int(_R55_FRESH_GAUGE_COEFF_BYTES_PER_FRAME)
+        + int(_R55_FRESH_GAUGE_WEIGHT_BYTES_PER_FRAME)
+        + int(_R55_FRESH_GAUGE_FLAGS_BYTES_PER_FRAME)
+    )
+    frame_id_bytes = sum(len(fid) for fid in ids)
+    exclusions = n * int(_RESTORED_GAUGE_EXCLUSION_BOUND_BYTES)
+    return int(arrays + frame_id_bytes + exclusions)
 
 
 #: ZM-LAYOUT-PRODUCT-20261115 — below this many projected footprints the bbox
@@ -12807,11 +12853,23 @@ def _r55_active_facts(
         _restored_resident is None or int(_restored_resident) <= 0
     ):
         _gauge_restored = False
-    # ZM-IC63-RESUME-CPU-GPU-OVERLAP: the STAGED/CONSUMER dense credit is opted
-    # in ONLY by a verified restored gauge (an actual resume) and never by the
-    # bounded profile. Fresh runs keep the historical dense credit byte for byte.
+    # ZM-FRESH-DENSE-OVERLAP (F1 rework): a freshly COMPUTED global gauge result
+    # (FixedNormalization) stays resident for the WHOLE per-cell stack — the
+    # consumer subsets it per Cell — so it is a CONCURRENT stack owner priced
+    # into the post-gauge stack peak, never folded into the sequential gauge
+    # phase via ``max`` (which dropped it under the larger compute footprint).
+    # A restored gauge keeps its measured residency in the gauge phase (accepted
+    # IC63 accounting), so its concurrent stack term is 0.
+    _gauge_resident_bytes = int(
+        0
+        if _gauge_restored
+        else _r55_fresh_gauge_resident_bytes(frame_ids=frame_ids)
+    )
+    # ZM-IC63-RESUME-CPU-GPU-OVERLAP / ZM-FRESH-DENSE-OVERLAP: the
+    # STAGED/CONSUMER dense credit is a property of the dense provider's
+    # FILE-BACKED queue, so it applies to every dense run (fresh, restored or
+    # imported) and never to the bounded profile.
     _staged_credit = _r55_staged_consumer_credit_applies(
-        gauge_restored=bool(_gauge_restored),
         storage_profile=_STACK_STORAGE_PROFILE,
     )
     # ZM-GAUGE-COUNTS-DECOUPLING: the counts pool is priced ONLY on a fresh
@@ -12996,6 +13054,13 @@ def _r55_active_facts(
         "gauge_restored_resident_bytes": (
             int(_restored_resident) if _gauge_restored else None
         ),
+        # ZM-FRESH-DENSE-OVERLAP (F1): the CONCURRENT stack-owner residency of
+        # a freshly computed global gauge result (the FixedNormalization that
+        # persists through the whole per-cell stack). DERIVED from the GLOBAL
+        # frame count + actual frame-id lengths at PLAN time (before the gauge
+        # is computed); 0 for a restored gauge, whose measured residency stays
+        # in the gauge phase (accepted IC63 accounting).
+        "gauge_resident_bytes": int(_gauge_resident_bytes),
         "gauge_phase_basis": str(_gauge_phase_basis),
         "gauge_phase_bytes": int(_gauge_phase_bytes),
         "gauge_compute_priced": bool(not _gauge_restored),
@@ -14806,6 +14871,12 @@ def _r55_active_gpu_decide_single(
                     * (int(trial_facts["channels"]) * 4 + 1),
                 )
             ),
+            # ZM-FRESH-DENSE-OVERLAP: the freshly computed global gauge result
+            # is a CONCURRENT stack owner (charged in the stack envelope, not
+            # the sequential gauge phase).
+            gauge_resident_bytes=int(
+                trial_facts.get("gauge_resident_bytes") or 0
+            ),
             time_model=None,
             profile=None,
         )
@@ -15608,11 +15679,17 @@ def _r55_active_gpu_apply(
             "rebound plan budget does not equal (factor*raw)//den: "
             f"{bound_budget} != ({bound_fnum}*{bound_raw})//{bound_fden}"
         )
+    # ZM-FRESH-DENSE-OVERLAP: the freshly computed global gauge result is a
+    # CONCURRENT stack owner; fold it into the stack total so the frozen
+    # PlanEnvelope aggregate rule (which re-derives the peak from stack_total)
+    # stays consistent with the scheduler/RUN projection.
+    _apply_facts = getattr(decision, "facts", None) or {}
+    gauge_resident = int(_apply_facts.get("gauge_resident_bytes", 0) or 0)
     stack_total = int(
         rcontract.stack_phase_total_bytes(
             int(bundle.shared_bytes), units, int(added_per_cell_stack)
         )
-    )
+    ) + int(gauge_resident)
     cache_per_cell = int(
         rcontract.cache_per_cell_bytes(
             rcontract.PROCESS_BASELINE_BYTES,
@@ -15629,7 +15706,6 @@ def _r55_active_gpu_apply(
     # depth-aware host peak. At prefetch == 0 the producer is blocked while the
     # consumer stacks (queue full) and is NOT charged; at p >= 1 exactly one
     # producer owner plus the resident prefetch credit are added.
-    _apply_facts = getattr(decision, "facts", None) or {}
     producer_owner = int(_apply_facts.get("concurrent_producer_bytes", 0) or 0)
     resident_per_slot = int(
         _apply_facts.get("per_unit_prefetch_host", 0) or 0
@@ -15641,6 +15717,7 @@ def _r55_active_gpu_apply(
             producer_owner,
             int(prefetch),
             resident_per_slot,
+            gauge_resident_bytes=gauge_resident,
         )
     )
     reason = (
@@ -17507,6 +17584,7 @@ def _r55_gpu_host_aggregate_for_tile(
     resident_per_slot = int(
         facts.get("per_unit_prefetch_host", 0) or 0
     )
+    gauge_resident = int(facts.get("gauge_resident_bytes", 0) or 0)
     return int(
         rcontract.projected_host_peak_bytes(
             int(bundle.shared_bytes),
@@ -17514,6 +17592,7 @@ def _r55_gpu_host_aggregate_for_tile(
             int(producer_owner),
             int(units),
             int(resident_per_slot),
+            gauge_resident_bytes=gauge_resident,
         )
     )
 
@@ -27728,6 +27807,13 @@ def _run_single(
             # caller/process cancellation (or a producer that never progresses
             # and is explicitly watched) ends it early.
             stall_timeout_s=None,
+            # ZM-FRESH-DENSE-OVERLAP (Option A count guard): enforce the
+            # approved ONE-cell-ahead / p0-serial invariant on the staged dense
+            # class ONLY. The in-flight cap is ``queue_max = prefetch + 1``:
+            # p=0 -> 1 owner (consumer only, no next prepare), p=1 -> at most
+            # ONE other owned cell alongside the consumer. Every other class
+            # keeps the historical queue-only semantics (``None``).
+            inflight_guard=(int(prefetch) + 1) if _staged_credit else None,
         )
         t0 = time.perf_counter()
         try:
@@ -28568,7 +28654,14 @@ def _run_single(
                     "per_unit_prefetch_host_bytes": int(unit_host),
                     "per_unit_prefetch_disk_bytes": int(unit_disk),
                     "per_unit_cache_disk_bytes": int(per_unit_cache),
-                    "host_budget_bytes": int(host_budget),
+                    # ZM-FRESH-DENSE-OVERLAP: publish the SAME host-ledger
+                    # ceiling the pipeline actually enforces (the full
+                    # consumer+producer+queued-metadata capacity), not the
+                    # metadata-only staging floor. The two diverge ONLY on the
+                    # staged dense class, where a queued slot is metadata-only
+                    # but the consumer workspace and the producer transient are
+                    # separate owners inside the SAME ledger.
+                    "host_budget_bytes": int(host_budget_val),
                     "disk_budget_bytes": int(disk_budget),
                     "queue_max": int(queue_max),
                     # REWORK-1 (L3): published ONLY for a per-Cell plan, where

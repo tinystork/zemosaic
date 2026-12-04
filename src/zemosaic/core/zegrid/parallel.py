@@ -3670,6 +3670,14 @@ class BoundedPipeline:
         clock=time.monotonic,
         thread_join_s: float = 30.0,
         stall_timeout_s=None,
+        # ZM-FRESH-DENSE-OVERLAP (Option A count guard): an OPTIONAL in-flight
+        # limit (number of units OWNED simultaneously: producing + queued +
+        # consuming). ``None`` (the default) keeps the historical queue-only
+        # semantics byte-for-byte; the staged dense caller sets it to
+        # ``queue_max = prefetch + 1`` so p=0 is truly serial and p=1 is truly
+        # one-cell-ahead (the producer BLOCKS BEFORE ``produce`` once the cap
+        # is reached, instead of after ``_put``).
+        inflight_guard: int | None = None,
     ) -> None:
         if not callable(produce) or not callable(consume) or not callable(release):
             raise PipelineError("produce/consume/release must be callables")
@@ -3700,6 +3708,12 @@ class BoundedPipeline:
             or not (0 < float(stall_timeout_s) <= 600.0)
         ):
             raise PipelineError("stall_timeout_s must be None or in (0, 600]")
+        if inflight_guard is not None and (
+            isinstance(inflight_guard, bool)
+            or not isinstance(inflight_guard, int)
+            or int(inflight_guard) < 1
+        ):
+            raise PipelineError("inflight_guard must be a positive int or None")
         self._tasks = tuple(tasks)
         self._produce = produce
         self._consume = consume
@@ -3726,6 +3740,11 @@ class BoundedPipeline:
         self._thread_join_s = float(thread_join_s)
         self._stall_timeout_s = (
             None if stall_timeout_s is None else float(stall_timeout_s)
+        )
+        self._slots = (
+            None
+            if inflight_guard is None
+            else threading.Semaphore(int(inflight_guard))
         )
         self._ledger = BufferLedger(
             host_budget_bytes=host_budget_bytes,
@@ -3827,6 +3846,31 @@ class BoundedPipeline:
     def _admission_closed(self) -> bool:
         return bool(self._cancelled() or self._admission_stopped.is_set())
 
+    def _acquire_slot(self) -> bool:
+        """Cancellable acquisition of ONE in-flight slot (Option A count guard).
+
+        With the guard DISABLED (``inflight_guard=None``) this is a no-op
+        returning True. With the guard enabled it blocks (cancellably) until a
+        slot is free, so the producer never starts ``_pre_acquire``/``produce``
+        beyond the cap. Returns False only when cancelled first.
+        """
+        if self._slots is None:
+            return True
+        while True:
+            if self._cancelled():
+                return False
+            if self._slots.acquire(timeout=0.05):
+                return True
+
+    def _release_slot(self) -> None:
+        """Release ONE in-flight slot exactly once (defensive no-op on extra)."""
+        if self._slots is None:
+            return
+        try:
+            self._slots.release()
+        except ValueError:  # pragma: no cover - released more than acquired
+            pass
+
     def _sample_queue(self) -> int:
         depth = int(self._queue.qsize())
         self._queue_depth_last = depth
@@ -3857,6 +3901,8 @@ class BoundedPipeline:
             if unit.get("consume_host_lease") is not None:
                 self._ledger.release("host", int(unit["consume_host_lease"]))
         finally:
+            if unit.get("slot_held"):
+                self._release_slot()
             unit["released"] = True
             self._released += 1
 
@@ -3963,11 +4009,21 @@ class BoundedPipeline:
                     return
                 self._producer_task_index = int(index)
                 self._producer_task_started_at = float(self._clock())
+                # Option A (ZM-FRESH-DENSE-OVERLAP): acquire the in-flight slot
+                # BEFORE any credit/allocation, so the producer never over-runs
+                # the cap (p=0 truly serial, p=1 truly one-cell-ahead).
+                if not self._acquire_slot():
+                    return
                 # F1: credit FIRST, allocation second. A refusal/cancel here
                 # happens before any cache write or buffer materialisation.
-                pre = self._pre_acquire(task)
+                try:
+                    pre = self._pre_acquire(task)
+                except BaseException:
+                    self._release_slot()
+                    raise
                 if self._admission_closed():
                     self._release_pre(pre)
+                    self._release_slot()
                     return
                 _produce_started = float(self._clock())
                 try:
@@ -3984,6 +4040,7 @@ class BoundedPipeline:
                                 f"{type(cleanup_exc).__name__}:{cleanup_exc}"
                             )
                     self._release_pre(pre)
+                    self._release_slot()
                     raise
                 finally:
                     _produce_ended = float(self._clock())
@@ -4018,6 +4075,9 @@ class BoundedPipeline:
                     "consume_reserved": None,
                     "reconciled": False,
                     "released": False,
+                    # Option A: this unit OWNS the in-flight slot until the
+                    # consumer releases it (``_release_unit`` releases it once).
+                    "slot_held": True,
                 }
                 if pre is not None:
                     # The unit now owns the leases; a failure below must not
