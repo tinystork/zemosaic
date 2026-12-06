@@ -103,6 +103,32 @@ def _stream_total_bytes(
             int(tile_px),
             3,
             storage_profile=str(storage_profile),
+            # The ONLY lane that requests the residency policy: this planner
+            # evaluates the full aggregate + margin itself, so its historical cap
+            # uses the same evaluator as the scheduler.
+            residency_policy="v3",
+        )
+        * 1024
+    )
+
+
+def _historical_stream_total_bytes(
+    n_contributors: int, patch_hw: tuple[int, int], tile_px: int, storage_profile: str
+) -> int:
+    """TOTAL streaming peak (bytes) with the HISTORICAL full-span residency.
+
+    Used only as the non-growth guard: the beta residency policy may lower a
+    per-Cell reservation, but it must never enlarge the selected tile (a larger
+    tile raises the private workspace the same policy models).
+    """
+    return int(
+        zstream.estimate_streaming_peak_kib(
+            int(n_contributors),
+            (int(patch_hw[0]), int(patch_hw[1])),
+            int(tile_px),
+            3,
+            storage_profile=str(storage_profile),
+            residency_policy="historical",
         )
         * 1024
     )
@@ -694,10 +720,54 @@ def build_percell_plan(
             if prefetch_resident_by_cell is None
             else prefetch_resident_by_cell.get(str(facts.cell_id), resident)
         )
+        # NON-GROWTH CAP (beta residency policy): the tile may never exceed the
+        # rung the HISTORICAL accounting would have selected. When the historical
+        # accounting selects no rung at all, the residency policy may admit the
+        # cell (declared widening, previously-unrunnable), but never above the
+        # historical product ceiling (GPU_STREAMING_TILE_LADDER[0] = 128 px).
+        def _historical_aggregate_for(tile_px: int) -> int:
+            historical_total = _historical_stream_total_bytes(
+                n, hw, int(tile_px), str(storage_profile)
+            )
+            historical_reservation = int(
+                zal.reservation_bytes(
+                    n, area, historical_total, observations=observations
+                )
+            )
+            return _host_aggregate(
+                shared_bytes=shared,
+                added_stack_bytes=max(
+                    _added_host_bound(historical_total),
+                    max(
+                        0,
+                        historical_reservation
+                        - int(rcontract.PROCESS_BASELINE_BYTES),
+                    ),
+                ),
+                producer_owner_bytes=int(owner_i),
+                prefetch_units=prefetch,
+                prefetch_resident_per_slot_bytes=int(resident_i),
+            )
+
+        historical_cap_tile = None
+        for tile in ladder:
+            if (
+                renv.ceil_margin_div(
+                    _historical_aggregate_for(int(tile)), margin_n, margin_d
+                )
+                <= int(plan_budget)
+            ):
+                historical_cap_tile = int(tile)
+                break
         admitted_tile = None
         admitted_aggregate = None
         reservation = None
         for tile in ladder:
+            if historical_cap_tile is not None:
+                if int(tile) > int(historical_cap_tile):
+                    continue
+            elif int(tile) > int(GPU_STREAMING_TILE_LADDER[0]):
+                continue
             peak = int(device_by_tile[int(tile)])
             if peak > int(selection_budget):
                 continue

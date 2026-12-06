@@ -3251,6 +3251,7 @@ def _scan_layout_mode_aware(canvas, footprints, nx, ny, halo_px, tile_size,
     worst = None
     inmem_worst = 0
     stream_worst_by_tile = {int(t): 0 for t in CPU_STREAMING_TILE_LADDER}
+    historical_worst_by_tile = {int(t): 0 for t in CPU_STREAMING_TILE_LADDER}
     # ZM-ZEGRID-LAYOUT-LOAD-BALANCE: the per-Cell membership counts are already
     # computed by this SINGLE pass (``_iter_cell_bounds_mode_aware`` reuses the
     # R28 once-projected polygons). Accumulate their exact total/max here so the
@@ -3282,9 +3283,13 @@ def _scan_layout_mode_aware(canvas, footprints, nx, ny, halo_px, tile_size,
             b = int(_profile_stream_bytes(n, hw, int(t), _STACK_STORAGE_PROFILE))
             if b > stream_worst_by_tile[int(t)]:
                 stream_worst_by_tile[int(t)] = b
+            hb = int(_profile_stream_bytes_historical(n, hw, int(t), _STACK_STORAGE_PROFILE))
+            if hb > historical_worst_by_tile[int(t)]:
+                historical_worst_by_tile[int(t)] = hb
     worst = worst or {}
     worst["inmem_worst_bytes"] = int(inmem_worst)
     worst["stream_worst_by_tile"] = stream_worst_by_tile
+    worst["historical_stream_worst_by_tile"] = historical_worst_by_tile
     # Exact membership LOAD of this candidate (aggregate I/O + serial tail).
     worst["membership_load"] = zal.MembershipLoad(
         nx=int(nx), ny=int(ny), cells=int(load_cells),
@@ -3298,7 +3303,78 @@ def _scan_layout_mode_aware(canvas, footprints, nx, ny, halo_px, tile_size,
     return worst
 
 
-def _select_cpu_streaming_tile(stream_worst_by_tile, ram_budget):
+def _profile_stream_bytes_historical(n_contributors, patch_hw, tile_size, storage_profile):
+    """The pre-policy (full-span) streaming bound — the non-growth control.
+
+    Identical to ``_profile_stream_bytes`` except that the beta residency policy
+    is forced off, so the CPU ladder can never be enlarged by it.
+    """
+    profile = zsp.normalize_storage_profile(storage_profile)
+    return int(
+        zstream.estimate_streaming_peak_kib(
+            n_contributors, patch_hw, tile_size, 3,
+            storage_profile=profile if zsp.is_bounded(profile) else "dense",
+            residency_policy="historical",
+        )
+        * 1024
+    )
+
+
+def _active_stream_prices(policy_by_tile, historical_by_tile, *, allow_policy=True):
+    """Prices for the ACTIVE selectors.
+
+    ``allow_policy`` is the ONLY switch: True on a lane whose ceiling was derived
+    by the scheduler's own evaluator (V3 prices, capped), False for the
+    unsupported/error fallback (historical prices).
+    """
+    if allow_policy:
+        return {int(t): int(v) for t, v in dict(policy_by_tile).items()}
+    return {int(t): int(v) for t, v in dict(historical_by_tile or {}).items()} or {
+        int(t): int(v) for t, v in dict(policy_by_tile).items()
+    }
+
+
+def _historical_tile_ceiling(
+    policy_by_tile, historical_by_tile, budget_bytes
+):
+    """THE one historical tile-ceiling rule for every host-bound selector.
+
+    THE CONTRACT (declared, identical for the ACTIVE CPU/GPU ladders, the legacy
+    layout scan and the dry plan):
+
+    * a tile the historical (full-span) accounting would NOT admit at this budget
+      is priced at that historical value, so the caller's own budget check
+      rejects it — the residency policy can never enlarge the selected tile;
+    * if the historical accounting admits NO tile at all, the cell was previously
+      unrunnable: the policy prices may be kept, but never above the historical
+      product ceiling (128 px);
+    * without a budget or a historical map the policy prices pass through
+      unchanged (the caller has no ceiling fact to enforce).
+
+    Returns a NEW dict; the caller's maps are never mutated.
+    """
+    policy = {int(t): int(v) for t, v in dict(policy_by_tile).items()}
+    historical = {
+        int(t): int(v) for t, v in dict(historical_by_tile or {}).items()
+    }
+    if not historical or budget_bytes is None:
+        return policy
+    ceiling_tile = int(GPU_STREAMING_TILE_LADDER[0])
+    budget = int(budget_bytes)
+    fits = [t for t, v in historical.items() if v <= budget]
+    if not fits:
+        return {t: v for t, v in policy.items() if t <= ceiling_tile}
+    out = {}
+    for tile, value in policy.items():
+        hist = historical.get(tile)
+        if hist is None or hist > budget:
+            out[tile] = max(value, hist if hist is not None else value)
+        else:
+            out[tile] = value
+    return out
+
+
+def _select_cpu_streaming_tile(stream_worst_by_tile, ram_budget, historical_worst_by_tile=None):
     """Largest ladder tile whose worst-cell streaming bound fits ``ram_budget``.
 
     Returns ``(selected_tile, trials, reason)``:
@@ -3315,9 +3391,24 @@ def _select_cpu_streaming_tile(stream_worst_by_tile, ram_budget):
     """
     trials = []
     selected = None
+    historical = historical_worst_by_tile
+    # Non-growth guard: when the historical accounting admits ANY rung, the
+    # selected tile must be one the historical accounting also admits. Only when
+    # it admits NO rung (a cell that could not stream at all before) may the
+    # residency policy pick a rung — and the ladder tops at the historical
+    # preferred tile, so this can never select an above-ceiling tile.
+    historical_any = None
+    if historical is not None and ram_budget is not None:
+        historical_any = any(
+            int(historical.get(int(t), 0) or 0) <= int(ram_budget)
+            for t in CPU_STREAMING_TILE_LADDER
+        )
     for tile in CPU_STREAMING_TILE_LADDER:
         bound = int(stream_worst_by_tile.get(int(tile), 0) or 0)
         fits = (ram_budget is None) or (bound <= int(ram_budget))
+        if fits and historical is not None and ram_budget is not None:
+            if historical_any:
+                fits = int(historical.get(int(tile), 0) or 0) <= int(ram_budget)
         trials.append({"tile": int(tile), "worst_bound_bytes": bound, "fits": bool(fits)})
         if fits and selected is None:
             selected = int(tile)
@@ -3546,7 +3637,8 @@ def _admit_load_candidate(
         index=index, cells_out=cells_out,
     )
     selected_tile, trials, sel_reason = _select_cpu_streaming_tile(
-        worst["stream_worst_by_tile"], ram_budget
+        worst["stream_worst_by_tile"], ram_budget,
+        worst.get("historical_stream_worst_by_tile"),
     )
     inmem_ok = (not zsp.is_bounded(_STACK_STORAGE_PROFILE)) and (
         (ram_budget is None) or (worst["inmem_worst_bytes"] <= ram_budget)
@@ -4027,6 +4119,7 @@ def _choose_layout_mode_aware(
         worst_bound = max((min(c["inmem_bound_bytes"], c["stream_bound_bytes"]) for c in cells), default=0)
         inmem_worst = max((c["inmem_bound_bytes"] for c in cells), default=0)
         stream_worst_by_tile = {int(t): 0 for t in CPU_STREAMING_TILE_LADDER}
+        historical_worst_by_tile = {int(t): 0 for t in CPU_STREAMING_TILE_LADDER}
         for c in cells:
             hw = tuple(c["patch_hw"])
             for t in CPU_STREAMING_TILE_LADDER:
@@ -4036,13 +4129,18 @@ def _choose_layout_mode_aware(
                 b = int(_profile_stream_bytes(c["n"], hw, int(t), _STACK_STORAGE_PROFILE))
                 if b > stream_worst_by_tile[int(t)]:
                     stream_worst_by_tile[int(t)] = b
+                hb = int(_profile_stream_bytes_historical(c["n"], hw, int(t), _STACK_STORAGE_PROFILE))
+                if hb > historical_worst_by_tile[int(t)]:
+                    historical_worst_by_tile[int(t)] = hb
         # ZM-ZEGRID-R36: geometry stays EXACTLY the pinned (nx, ny); only the CPU
         # streaming tile adapts. Admissible iff the in-memory bound fits OR some
         # ladder tile's worst-cell streaming bound fits; fail loud otherwise.
         # ZM-PINNED-LADDER-PROFILE: under a BOUNDED storage profile the in-memory
         # path is not executable, so its bound must not confer admissibility
         # (mirrors the adaptive branch).
-        selected_tile, trials, sel_reason = _select_cpu_streaming_tile(stream_worst_by_tile, ram_budget)
+        selected_tile, trials, sel_reason = _select_cpu_streaming_tile(
+            stream_worst_by_tile, ram_budget, historical_worst_by_tile
+        )
         inmem_ok = (not zsp.is_bounded(_STACK_STORAGE_PROFILE)) and (
             (ram_budget is None) or (inmem_worst <= ram_budget)
         )
@@ -4276,7 +4374,8 @@ def _choose_layout_mode_aware(
         scan_cells = _scan_cells
         scan_grid = (int(nx), int(ny))
         selected_tile, trials, sel_reason = _select_cpu_streaming_tile(
-            worst["stream_worst_by_tile"], ram_budget
+            worst["stream_worst_by_tile"], ram_budget,
+            worst.get("historical_stream_worst_by_tile"),
         )
         inmem_ok = (not zsp.is_bounded(_STACK_STORAGE_PROFILE)) and (
             (ram_budget is None) or (worst["inmem_worst_bytes"] <= ram_budget)
@@ -4485,7 +4584,8 @@ def _choose_layout_mode_aware(
                     index=_footprint_index,
                 )
                 rselected, rtrials, rreason = _select_cpu_streaming_tile(
-                    rworst["stream_worst_by_tile"], ram_budget
+                    rworst["stream_worst_by_tile"], ram_budget,
+                    rworst.get("historical_stream_worst_by_tile"),
                 )
                 rinmem_ok = (ram_budget is None) or (
                     rworst["inmem_worst_bytes"] <= ram_budget
@@ -13566,6 +13666,9 @@ def _r55_active_facts(
     stream_worst_by_tile = {
         int(t): 0 for t in CPU_STREAMING_TILE_LADDER
     }
+    historical_stream_worst_by_tile = {
+        int(t): 0 for t in CPU_STREAMING_TILE_LADDER
+    }
     for cell, patch, mem in active:
         patch_area = int(patch.patch.width) * int(patch.patch.height)
         core = cell.core
@@ -13591,6 +13694,12 @@ def _r55_active_facts(
             stream_worst_by_tile[int(tile)] = max(
                 stream_worst_by_tile[int(tile)],
                 int(_profile_stream_bytes(n, hw, int(tile), _STACK_STORAGE_PROFILE)),
+            )
+            historical_stream_worst_by_tile[int(tile)] = max(
+                historical_stream_worst_by_tile[int(tile)],
+                int(_profile_stream_bytes_historical(
+                    n, hw, int(tile), _STACK_STORAGE_PROFILE
+                )),
             )
 
     _profile = zsp.normalize_storage_profile(_STACK_STORAGE_PROFILE)
@@ -13821,7 +13930,10 @@ def _r55_active_facts(
         # are unchanged.
         "stream_added_by_tile": {
             int(t): max(1, int(v) - int(rcontract.PROCESS_BASELINE_BYTES))
-            for t, v in stream_worst_by_tile.items()
+            for t, v in _active_stream_prices(
+                stream_worst_by_tile, historical_stream_worst_by_tile,
+                allow_policy=True,
+            ).items()
         },
         "stream_added_worst": int(
             max(
@@ -13830,6 +13942,12 @@ def _r55_active_facts(
                 - int(rcontract.PROCESS_BASELINE_BYTES),
             )
         ),
+        # The historical (full-span) ADDED per-tile map: used ONLY as the twin
+        # that decides the historical STREAM ceiling in the ACTIVE decision.
+        "historical_stream_added_by_tile": {
+            int(t): max(1, int(v) - int(rcontract.PROCESS_BASELINE_BYTES))
+            for t, v in historical_stream_worst_by_tile.items()
+        },
         "disk_free": int(disk_free),
         "canvas_px": int(canvas_px),
         "channels": int(channels),
@@ -14190,7 +14308,9 @@ def _r55_active_context(
     )
 
 
-def _r55_active_cpu_contexts(facts, bundle, cache_workers_cap, *, gauge_credit=None):
+def _r55_active_cpu_contexts(
+    facts, bundle, cache_workers_cap, *, gauge_credit=None, tile_ladder=None
+):
     """Build the CPU inmem+stream contexts for ONE cache-worker ceiling.
 
     R55-E8: the stream context carries the EXACT per-tile host map so every
@@ -14212,6 +14332,11 @@ def _r55_active_cpu_contexts(facts, bundle, cache_workers_cap, *, gauge_credit=N
         bundle=bundle,
         gauge_credit=gauge_credit,
     )
+    _per_tile = dict(facts["stream_added_by_tile"])
+    if tile_ladder is None:
+        # The ladder MUST match the map: a pruned map with a full default ladder
+        # would ask the scheduler for tiles it has no price for.
+        tile_ladder = tuple(sorted((int(t) for t in _per_tile), reverse=True))
     stream_context = _r55_active_context(
         facts,
         phase=renv.PHASE_CELL_STACK_STREAM,
@@ -14219,11 +14344,60 @@ def _r55_active_cpu_contexts(facts, bundle, cache_workers_cap, *, gauge_credit=N
         per_unit_cache=int(facts["per_unit_cache"]),
         per_unit_prefetch=int(facts["per_unit_cache"]),
         bundle=bundle,
-        per_tile_stack_bytes=dict(facts["stream_added_by_tile"]),
+        per_tile_stack_bytes=_per_tile,
         cache_workers_cap=int(cache_workers_cap),
+        tile_ladder=tile_ladder,
         gauge_credit=gauge_credit,
     )
     return inmem_context, stream_context
+
+
+def _cap_stream_map(stream_added_by_tile, ceiling_tile):
+    """Cap a policy per-tile map at the historical stream ceiling.
+
+    ``ceiling_tile is None`` means the historical twin could not admit ANY stream
+    tile: the cell was previously unrunnable, so a declared conservative widening
+    is allowed but never above the historical product ceiling (128 px).
+    """
+    mapping = {int(t): int(v) for t, v in dict(stream_added_by_tile).items()}
+    limit = int(GPU_STREAMING_TILE_LADDER[0]) if ceiling_tile is None else int(ceiling_tile)
+    return {t: v for t, v in mapping.items() if t <= limit}
+
+
+def _r55_historical_stream_ceiling(trial, bundle, cache_workers, requests, *, gauge_credit=None):
+    """The largest STREAM tile the HISTORICAL accounting admits, from the scheduler.
+
+    Builds a twin with identical facts except the historical per-tile bounds, and
+    evaluates the STREAM context ALONE through ``plan_joint`` so an in-memory
+    winner can never be mistaken for stream infeasibility. Pure arithmetic, no
+    probes, no writes, no recursion.
+    """
+    historical = trial.get("historical_stream_added_by_tile")
+    if not historical:
+        return {"status": "error", "ceiling": None, "reason": "no-historical-map"}
+    twin = dict(trial)
+    twin["stream_added_by_tile"] = {int(t): int(v) for t, v in historical.items()}
+    twin["stream_added_worst"] = int(max(twin["stream_added_by_tile"].values()))
+    try:
+        _inmem, hist_stream = _r55_active_cpu_contexts(
+            twin, bundle, int(cache_workers), gauge_credit=gauge_credit
+        )
+        plan = zsched.plan_joint(
+            zsched.JointPlanInput(contexts=(hist_stream,)),
+            phase_requests=requests,
+            mode=zsched.MODE_ACTIVE,
+        )
+    except zsched.PlanRefused:
+        # The scheduler itself says no historical STREAM tile is feasible: this
+        # is the documented "previously unrunnable" case, which may use the
+        # declared conservative ceiling.
+        return {"status": "no-feasible", "ceiling": None, "reason": "plan-refused"}
+    except Exception as exc:  # noqa: BLE001 - an unexpected probe error is NOT permission
+        return {"status": "error", "ceiling": None, "reason": f"probe-error:{exc!r}"}
+    tile = getattr(getattr(plan, "chosen", None), "tile_px", None)
+    if tile is None:
+        return {"status": "error", "ceiling": None, "reason": "no-stream-tile"}
+    return {"status": "ok", "ceiling": int(tile), "reason": "historically-feasible"}
 
 
 def _r55_worker_adaptation_detail(facts, trail):
@@ -15073,6 +15247,42 @@ def _r55_active_decide(
                 _trial_credit = _credit_session.plan_credit(
                     _credit_decision, workers=int(gauge)
                 )
+            # NON-GROWTH CEILING (evaluator-equivalent): the historical twin is
+            # built from the SAME trial facts/layout/memberships/shared/owner/
+            # prefetch/concurrency/margin/budget, with only the stream per-tile
+            # bounds replaced by the historical ones. Its STREAM-ONLY joint plan
+            # answers "which stream tile was historically feasible" with the
+            # scheduler's own evaluator (never a raw per-tile threshold, and never
+            # the in-memory winner's None).
+            _ceiling_res = _r55_historical_stream_ceiling(
+                trial, bundle, int(cache), requests, gauge_credit=_trial_credit
+            )
+            _status = _ceiling_res.get("status")
+            if _status == "error":
+                # NEVER convert a probe failure into V3 permission: the whole
+                # trial falls back to the historical prices, with the reason
+                # recorded for the plan trail.
+                trial["stream_added_by_tile"] = dict(
+                    trial.get("historical_stream_added_by_tile") or {}
+                )
+                if trial["stream_added_by_tile"]:
+                    trial["stream_added_worst"] = int(
+                        max(trial["stream_added_by_tile"].values())
+                    )
+                trial["memory_policy_fallback"] = str(_ceiling_res.get("reason"))
+            else:
+                _capped = _cap_stream_map(
+                    trial.get("stream_added_by_tile") or {},
+                    _ceiling_res.get("ceiling"),
+                )
+                if _capped:
+                    trial["stream_added_by_tile"] = _capped
+                    trial["stream_added_worst"] = int(max(_capped.values()))
+                trial["memory_policy_ceiling"] = (
+                    _ceiling_res.get("ceiling")
+                    if _status == "ok"
+                    else int(GPU_STREAMING_TILE_LADDER[0])
+                )
             inmem_context, stream_context = _r55_active_cpu_contexts(
                 trial, bundle, int(cache), gauge_credit=_trial_credit
             )
@@ -15424,7 +15634,9 @@ def _r55_percell_runtime_context(decision, entry):
     )
 
 
-def _r55_gpu_host_bound_by_tile(*, max_n, worst_hw, tiles):
+def _r55_gpu_host_bound_by_tile(
+    *, max_n, worst_hw, tiles, budget_bytes=None, allow_policy=True, historical=False
+):
     """EXACT per-tile host bound for ACTIVE GPU admission (ADDED peak).
 
     ZM-ZEGRID-R56-GPU-HOST-BOUND: the bound MUST use the run's storage profile.
@@ -15435,7 +15647,7 @@ def _r55_gpu_host_bound_by_tile(*, max_n, worst_hw, tiles):
     value stays the ADDED peak above the process baseline (the scheduler counts
     ``shared_bytes`` once).
     """
-    return {
+    policy = {
         int(t): max(
             1,
             int(_profile_stream_bytes(
@@ -15445,6 +15657,125 @@ def _r55_gpu_host_bound_by_tile(*, max_n, worst_hw, tiles):
         )
         for t in tiles
     }
+    historical_map = {
+        int(t): max(
+            1,
+            int(_profile_stream_bytes_historical(
+                max_n, worst_hw, int(t), _STACK_STORAGE_PROFILE
+            ))
+            - int(rcontract.PROCESS_BASELINE_BYTES),
+        )
+        for t in tiles
+    }
+    if historical:
+        return historical_map
+    # Evaluator-equivalent ceiling: the caller passes the historical map through
+    # the SAME stream-only joint evaluation (``_r55_gpu_stream_ceiling``) and caps
+    # the policy ladder there; if that evaluation cannot run, the historical
+    # prices are used unchanged (fail safe, never a guess).
+    # The GPU ACTIVE lane uses the policy prices and is capped by the historical
+    # twin evaluated in ``_r55_active_gpu_decide_single`` (same gpu_facts, same
+    # full-phase evaluator). Callers that cannot cap pass ``allow_policy=False``.
+    return _active_stream_prices(policy, historical_map, allow_policy=allow_policy)
+
+
+def _r55_gpu_ordered_choice(joint, phase_requests):
+    """THE ordered GPU choice used by BOTH the live lane and the historical cap.
+
+    Exactly the live product ordering: largest tile first, then the bounded
+    prefetch target ``min(_R55E2_PREFETCH_DEFAULT, max feasible)``, then the
+    highest prefetch, then the scheduler objective; the first candidate whose
+    FULL-PHASE plan builds wins.
+
+    Returns ``{"chosen": Candidate|None, "plan": PlanSet|None,
+    "reason": "ok"|"no-feasible-gpu-candidate"|"no-buildable-gpu-plan",
+    "last_exc": PlanRefused|None}``. Pure: no probes, no writes, no recursion.
+    """
+    enumerated = zsched.enumerate_joint_candidates(joint)
+    feasible = [
+        c for c in enumerated
+        if c.backend == zsched.BACKEND_GPU and c.feasible
+    ]
+    if not feasible:
+        return {"chosen": None, "plan": None, "reason": "no-feasible-gpu-candidate",
+                "last_exc": None}
+    target = min(
+        _R55E2_PREFETCH_DEFAULT,
+        max(int(c.prefetch_units) for c in feasible),
+    )
+    ordered = sorted(
+        feasible,
+        key=lambda c: (
+            -int(c.tile_px),
+            0 if int(c.prefetch_units) == int(target) else 1,
+            -int(c.prefetch_units),
+            zsched.objective_key(c),
+        ),
+    )
+    last_exc = None
+    for option in ordered:
+        try:
+            plan = zsched.build_joint_plan_set(
+                joint,
+                candidate=option,
+                phase_requests=tuple(phase_requests),
+                mode=zsched.MODE_ACTIVE,
+            )
+        except zsched.PlanRefused as exc:
+            last_exc = exc
+            continue
+        return {"chosen": option, "plan": plan, "reason": "ok", "last_exc": None}
+    return {"chosen": None, "plan": None, "reason": "no-buildable-gpu-plan",
+            "last_exc": last_exc}
+
+
+def _r55_gpu_historical_cap(
+    pair_builder, base_facts, gpu_facts, tiles, historical_map
+):
+    """Largest HISTORICAL GPU tile the existing evaluator admits, plus a reason.
+
+    ``pair_builder(gauge, cache, facts, host_map=..., tiles=...)`` builds the
+    same three contexts as the live lane; every non-host fact is taken from
+    ``base_facts``/``gpu_facts`` unchanged, so the only difference is the host
+    bound. Candidates are ordered with the scheduler's own ``objective_key``
+    (tile-first), exactly like the ACTIVE winner selection.
+
+    Returns ``(cap_tile_or_None, reason, tried_trials)`` where ``reason`` is
+    ``historically-feasible`` / ``no-feasible-historical-gpu-tile`` /
+    ``cap-probe-error:<exc>``. An ERROR is never permission.
+    """
+    tried = []
+    try:
+        # Walk EXACTLY the ladder the live lane walks (same helper, same
+        # descending order), with that trial's OWN phase requests and worker
+        # prices, and the historical host map. The FIRST historically buildable
+        # GPU plan is the historical counterpart winner; its tile is the cap.
+        for gauge in _r55_worker_ladder(int(base_facts["gauge_workers"])):
+            for cache in _r55_worker_ladder(int(base_facts["cache_workers"])):
+                trial = _r55_trial_with_workers(base_facts, int(gauge), int(cache))
+                contexts = pair_builder(
+                    int(gauge), int(cache), trial,
+                    host_map=historical_map, tiles=tiles,
+                )
+                joint = zsched.JointPlanInput(
+                    contexts=tuple(contexts), gpu_facts=gpu_facts
+                )
+                choice = _r55_gpu_ordered_choice(
+                    joint, _r55_active_phase_requests(trial)
+                )
+                tried.append(
+                    {"gauge_workers": int(gauge), "cache_workers": int(cache),
+                     "reason": str(choice["reason"])}
+                )
+                if choice["reason"] == "ok":
+                    return (
+                        int(choice["chosen"].tile_px),
+                        "historically-feasible",
+                        tried,
+                    )
+        return None, "no-feasible-historical-gpu-tile", tried
+    except Exception as exc:  # noqa: BLE001
+        return None, f"cap-probe-error:{exc!r}", tried
 
 
 def _r55_cap_gpu_tile_ladder(tiles, max_gpu_tile):
@@ -15589,7 +15920,8 @@ def _r55_active_gpu_decide_single(
     # R55-E8: the GPU host bound is the ADDED streaming peak (baseline already
     # counted once as ``shared_bytes``), never the total that double-counts it.
     gpu_host_bound_by_tile = _r55_gpu_host_bound_by_tile(
-        max_n=max_n, worst_hw=worst_hw, tiles=gpu_tiles
+        max_n=max_n, worst_hw=worst_hw, tiles=gpu_tiles,
+        budget_bytes=int(base.get("budget_bytes", 0)) or None,
     )
 
     qualification = zgr.qualify_gpu_execution(
@@ -15624,15 +15956,25 @@ def _r55_active_gpu_decide_single(
         prefetch_overlap_measured=False,
     )
 
-    def _gpu_pair_contexts(gauge_workers, cache_workers, trial_facts):
-        """Build CPU inmem/stream + GPU contexts for ONE worker pair."""
+    def _gpu_pair_contexts(
+        gauge_workers, cache_workers, trial_facts, *, host_map=None, tiles=None
+    ):
+        """Build CPU inmem/stream + GPU contexts for ONE worker pair.
+
+        ``host_map``/``tiles`` default to the LIVE policy map/ladder; the
+        historical twin passes the historical map and the same tile set so every
+        other fact (budget, workers, shared/owner/prefetch, gauge, phase
+        requests) is IDENTICAL.
+        """
+        _map = dict(gpu_host_bound_by_tile if host_map is None else host_map)
+        _tiles = tuple(int(t) for t in (gpu_tiles if tiles is None else tiles))
         in_c, st_c = _r55_active_cpu_contexts(
             trial_facts, bundle, int(cache_workers)
         )
         gpu_c = replace(
             st_c,
             backend=zsched.BACKEND_GPU,
-            tile_ladder=tuple(int(t) for t in gpu_tiles),
+            tile_ladder=tuple(int(t) for t in _tiles),
             # ZM-IC63-RESUME-CPU-GPU-OVERLAP: the staged dense credit admits at
             # most ONE cell ahead OF THE CONSUMER. The ladder is therefore
             # explicitly capped at 1 for that class (never a silent widening of
@@ -15648,10 +15990,10 @@ def _r55_active_gpu_decide_single(
             # scheduler, so there is no static fallback for a GPU tile.
             # Schema-required placeholder only; the per-tile map is the sole
             # host bound. Use the largest EXECUTABLE ladder tile.
-            per_unit_stack_bytes=int(gpu_host_bound_by_tile[int(gpu_tiles[0])]),
+            per_unit_stack_bytes=int(_map[int(_tiles[0])]),
             per_tile_stack_bytes=tuple(
-                (int(t), int(gpu_host_bound_by_tile[int(t)]))
-                for t in gpu_tiles
+                (int(t), int(_map[int(t)]))
+                for t in _tiles
             ),
             per_unit_prefetch_bytes=int(base["per_unit_prefetch_host"]),
             # ZM-ZEGRID-R56: the ON-DISK bytes of a prefetch slot, accounted in
@@ -15683,6 +16025,83 @@ def _r55_active_gpu_decide_single(
             profile=None,
         )
         return in_c, st_c, gpu_c
+
+    # ------------------------------------------------------------------
+    # NON-GROWTH CAP (GPU mirror of the CPU rule): evaluate the HISTORICAL
+    # bounds through the SAME gpu_facts and the SAME full-phase evaluator, with
+    # every other fact identical, and cap the policy ladder at the largest
+    # historical GPU tile. A probe error is NOT permission: it falls back to the
+    # historical prices for this decision. ``None`` (no historical GPU candidate)
+    # is the documented "previously unrunnable" case, capped at 128 px.
+    # ------------------------------------------------------------------
+    historical_gpu_host_bound_by_tile = _r55_gpu_host_bound_by_tile(
+        max_n=max_n, worst_hw=worst_hw, tiles=gpu_tiles, historical=True
+    )
+    _hist_tried = ()
+    try:
+        _hist_cap, _hist_cap_reason, _hist_tried = _r55_gpu_historical_cap(
+            _gpu_pair_contexts,
+        base,
+        gpu_facts,
+        gpu_tiles,
+        historical_gpu_host_bound_by_tile,
+        )
+    except Exception as _cap_exc:  # noqa: BLE001 - a probe failure is not permission
+        _hist_cap, _hist_cap_reason = None, f"cap-probe-error:{_cap_exc!r}"
+    _probe_error = _hist_cap_reason.startswith("cap-probe-error")
+    if _probe_error:
+        # unexpected failure -> historical prices for this decision, no V3
+        gpu_host_bound_by_tile = dict(historical_gpu_host_bound_by_tile)
+        _policy_effective = False
+    else:
+        _limit = (
+            int(_hist_cap) if _hist_cap is not None
+            else int(GPU_STREAMING_TILE_LADDER[0])
+        )
+        _capped_tiles = tuple(int(t) for t in gpu_tiles if int(t) <= _limit)
+        if not _capped_tiles:
+            raise _R55GpuRefused(
+                zgr.REASON_REFUSE_VRAM,
+                "the historical GPU ceiling "
+                f"({_limit} px, reason {_hist_cap_reason}) leaves no declared "
+                f"rung of {tuple(int(t) for t in gpu_tiles)}; refusing rather "
+                "than rescaling the ladder",
+            )
+        gpu_tiles = _capped_tiles
+        gpu_host_bound_by_tile = {
+            int(t): int(gpu_host_bound_by_tile[int(t)]) for t in gpu_tiles
+        }
+        _policy_effective = True
+    # EVERY structure derived from the ladder is pruned together: the declared
+    # device peaks and the immutable GpuFacts must carry EXACTLY the capped keys,
+    # or the scheduler sees tiles it has no device bound for.
+    device_peaks = {
+        int(t): int(device_peaks[int(t)]) for t in gpu_tiles
+    }
+    gpu_facts = zsched.GpuFacts(
+        requested=gpu_facts.requested,
+        available=gpu_facts.available,
+        parity_qualified=gpu_facts.parity_qualified,
+        vram_total_bytes=gpu_facts.vram_total_bytes,
+        vram_free_bytes=gpu_facts.vram_free_bytes,
+        vram_budget_bytes=gpu_facts.vram_budget_bytes,
+        device_name=gpu_facts.device_name,
+        device_peak_bytes_by_tile=tuple(
+            (int(t), int(device_peaks[int(t)])) for t in gpu_tiles
+        ),
+        prefetch_overlap_measured=gpu_facts.prefetch_overlap_measured,
+    )
+
+    # Record the effective policy on the SAME facts object the decision carries
+    # (the winner's trial facts are copies, so set it on every trial too).
+    base["memory_policy"] = {
+        "policy": "v3-mapped-cache" if _policy_effective else "historical-full-span",
+        "historical_cap_tile": _hist_cap,
+        "historical_cap_reason": _hist_cap_reason,
+        "probe_error": bool(_probe_error),
+        "gpu_tiles": tuple(int(t) for t in gpu_tiles),
+        "historical_trials": tuple(dict(t) for t in (_hist_tried or ())),
+    }
 
     # Initial GPU feasibility is independent of the gauge/cache worker pair
     # (workers do not change the exact host/device peaks). Determine it once,
@@ -15787,44 +16206,11 @@ def _r55_active_gpu_decide_single(
                     }
                 )
                 continue
-            target = min(
-                _R55E2_PREFETCH_DEFAULT,
-                max(int(c.prefetch_units) for c in trial_feasible),
-            )
-            # R55-E8: the GPU ladder is walked largest-first, exactly like the
-            # legacy product's finite tile ladder. Among jointly feasible tiles
-            # the LARGEST wins (the corrected exact bounds are non-monotone, so
-            # tile96 can have a marginally lower host peak than tile128); then
-            # the bounded prefetch target, then the scheduler objective.
-            # R55-E9: a candidate that fits the scheduler's OWN peak can still
-            # miss the SAME B_plan once the non-overlapping gauge/cache phases
-            # are added. Walk the ordered candidates and keep the FIRST whose
-            # exact joint plan admits, instead of refusing the whole GPU plan
-            # because the top candidate's preferred prefetch missed.
-            ordered = sorted(
-                trial_feasible,
-                key=lambda c: (
-                    -int(c.tile_px),
-                    0 if int(c.prefetch_units) == int(target) else 1,
-                    -int(c.prefetch_units),
-                    zsched.objective_key(c),
-                ),
-            )
-            candidate_plan = None
-            chosen = None
-            for option in ordered:
-                try:
-                    candidate_plan = zsched.build_joint_plan_set(
-                        trial_joint,
-                        candidate=option,
-                        phase_requests=requests,
-                        mode=zsched.MODE_ACTIVE,
-                    )
-                except zsched.PlanRefused as exc:
-                    last_exc = exc
-                    continue
-                chosen = option
-                break
+            _choice = _r55_gpu_ordered_choice(trial_joint, requests)
+            candidate_plan = _choice["plan"]
+            chosen = _choice["chosen"]
+            if _choice["last_exc"] is not None:
+                last_exc = _choice["last_exc"]
             if candidate_plan is None:
                 worker_trail.append(
                     {
@@ -15904,6 +16290,16 @@ def _r55_active_gpu_decide_single(
                 "vram_budget_bytes": int(budget),
             },
         )
+    # The WINNING trial facts carry the policy record (trials copy ``base``); make
+    # sure the decision publishes the record even if a trial copy predates it.
+    base["memory_policy"] = {
+        "policy": "v3-mapped-cache" if _policy_effective else "historical-full-span",
+        "historical_cap_tile": _hist_cap,
+        "historical_cap_reason": _hist_cap_reason,
+        "probe_error": bool(_probe_error),
+        "gpu_tiles": tuple(int(t) for t in gpu_tiles),
+        "historical_trials": tuple(dict(t) for t in (_hist_tried or ())),
+    }
     mapping = zsched.map_active_gpu_candidate(
         plan_set,
         tile_ladder=tuple(int(t) for t in gpu_tiles),
@@ -35792,6 +36188,16 @@ def run_zegrid_mode(
     global _STACK_STORAGE_PROFILE
     _storage_policy_reset(storage_profile)
     _STACK_STORAGE_PROFILE = _STORAGE_EFFECTIVE
+    # MEMORY-CONTRACT-V3 (beta): one run = one policy log. The dedupe inside the
+    # policy module is per plan, so every NORMAL GUI run must re-arm it; without
+    # this a second run in the same process would silently omit its effective
+    # memory policy. Never raises (a logging concern must not fail a run).
+    try:
+        from .core.zegrid import memory_contract_v3 as _mem3_run
+
+        _mem3_run.reset_policy_log()
+    except Exception:  # noqa: BLE001
+        pass
     # ZM-STACK-INSTRUMENTATION: resolve the default-OFF diagnostic once, before
     # any work. The strict validator above has already refused a non-bool value.
     global _STACK_PHASE_PROFILING

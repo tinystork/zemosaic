@@ -38,6 +38,7 @@ real cell (see the R6 report + reconciliation test).
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -61,6 +62,16 @@ from .file_provider import (
     MemmapCanonicalProvider,
     build_aligned_cache_from_sources,
 )
+
+# Runtime residency policy (beta prototype). Guarded import: if the module is
+# unavailable for any reason the estimator keeps its historical behaviour, so a
+# packaging/import problem can never change a bound silently.
+try:  # pragma: no cover - exercised by the fallback test
+    from . import memory_contract_v3 as _mem3
+except Exception:  # noqa: BLE001
+    _mem3 = None
+
+_LOGGER = logging.getLogger(__name__)
 
 __all__ = [
     "StreamingCellResult",
@@ -215,6 +226,70 @@ def estimate_tile_prefetch_slot_kib(
     )
 
 
+def _dense_residency_bytes(
+    n_contributors: int,
+    height: int,
+    width: int,
+    channels: int,
+    *,
+    storage_profile: str,
+    residency_policy: str,
+) -> tuple[int, int]:
+    """Dense file-backed residency term (bytes) for the streaming bound.
+
+    Historical: ``N x H x W x (4C + 1)``.
+    Beta policy (``auto``/``v3``): the provider's simultaneous mapping cap bounds
+    the process-resident mapping, so the term is
+    ``min(N, mapped_frame_cap) x H x W x (4C + 1)`` for dense storage on a known
+    platform. Any unsupported configuration, and any failure of the policy
+    module, returns the historical term unchanged (never a lower number by
+    accident). ``residency_policy="historical"`` forces the old term.
+
+    Returns ``(file_backed_residency_bytes, owned_private_extra_bytes)``. The
+    second value is the TWO owned raw-frame copies the dense provider hands to
+    phase 1 (``get_raw_frame`` -> ``np.array(copy=True)``); it is charged only
+    on the applied lane, so the historical lane stays byte-identical.
+    """
+    historical = int(n_contributors) * int(height) * int(width) * (int(channels) * 4 + 1)
+    if residency_policy not in ("auto", "historical", "v3"):
+        raise ValueError(
+            f"unknown residency_policy {residency_policy!r} "
+            "(expected 'auto', 'historical' or 'v3')"
+        )
+    if residency_policy == "historical":
+        return historical, 0
+    if _mem3 is None:
+        _LOGGER.warning(
+            "memory policy unavailable (memory_contract_v3 not importable); "
+            "the historical full-span residency term is used (%d bytes)",
+            historical,
+        )
+        return historical, 0
+    try:
+        decision = _mem3.select_dense_residency(
+            n_contributors=int(n_contributors),
+            patch_hw=(int(height), int(width)),
+            channels=int(channels),
+            storage_profile=str(storage_profile),
+            historical_residency_bytes=historical,
+        )
+        _mem3.log_policy_decision(decision)
+        extra = 0
+        if decision.applied:
+            extra = _mem3.owned_raw_frame_copies_bytes(
+                int(n_contributors), (int(height), int(width)), int(channels)
+            )
+        return int(decision.residency_bytes), int(extra)
+    except Exception as exc:  # noqa: BLE001 - never fail a bound
+        _LOGGER.warning(
+            "memory policy failed (%r); the historical full-span residency term "
+            "is used (%d bytes)",
+            exc,
+            historical,
+        )
+        return historical, 0
+
+
 def estimate_streaming_peak_kib(
     n_contributors: int,
     patch_hw: tuple[int, int],
@@ -223,6 +298,7 @@ def estimate_streaming_peak_kib(
     *,
     storage_profile: str = "dense",
     tile_prefetch_slots: int = 0,
+    residency_policy: str = "auto",
 ) -> int:
     """Streaming peak-RSS estimate (KiB) with the HONEST decomposition.
 
@@ -238,6 +314,12 @@ def estimate_streaming_peak_kib(
       tile area; the extended tile includes the footprint-taper halo).
     * aligned-input residency (dense): ``N x H x W x (4*C + 1)`` bytes (float32
       RGB + bool support) — the file-backed cache pages phase 1/2 touch.
+      **Beta residency policy:** for dense storage on a known platform this term
+      is the *mapped* span ``min(N, mapped_frame_cap) x H x W x (4*C + 1)``
+      (:mod:`memory_contract_v3`), because the provider holds at most
+      ``fd_limits.DEFAULT_MAX_OPEN_CACHE_FILES`` files (= 32 frames) mapped and
+      unmaps the rest. ``residency_policy="historical"`` restores the full-span
+      term; any unsupported configuration falls back to it automatically.
     * rejection_mask (dense): ``N x H x W x C`` bool output plane.
     * output planes: ``H x W x (science f32*C + weight_sum f64*C + valid bool*C +
       surviving i64*C + support_w1/w2 f64 + n_eff f64)``.
@@ -268,6 +350,7 @@ def estimate_streaming_peak_kib(
     workspace_kib = int(workspace_bytes / 1024) + ntiles * TILE_FIXED_OVERHEAD_KIB
     # O(patch_area) output planes.
     out_bytes = h * w * (channels * (4 + 8 + 1 + 8) + 2 * 8 + 8)
+    owned_raw_extra = 0
     if profile == STORAGE_PROFILE_BOUNDED:
         # Dense rejection plane eliminated (bounded counting sink).
         rej_bytes = 0
@@ -279,8 +362,17 @@ def estimate_streaming_peak_kib(
         rej_bytes = n_contributors * h * w * channels * 1
         # O(N x patch_area) x (4B/px float32 + 1B bool): aligned-input residency —
         # the cache pages the provider serves (bit-exact to the aligned arrays, so
-        # identical in size to the on-disk cache).
-        input_bytes = n_contributors * h * w * (channels * 4 + 1)
+        # identical in size to the on-disk cache). Under the beta residency
+        # policy this is bounded by the provider's simultaneous mapping cap;
+        # ``residency_policy="historical"`` restores the full-span term.
+        input_bytes, owned_raw_extra = _dense_residency_bytes(
+            n_contributors,
+            h,
+            w,
+            channels,
+            storage_profile=profile,
+            residency_policy=residency_policy,
+        )
 
     prefetch_kib = (
         0
@@ -290,8 +382,12 @@ def estimate_streaming_peak_kib(
             n_contributors, patch_hw, tile_size, channels
         )
     )
-    return STREAMING_BASELINE_KIB + workspace_kib + prefetch_kib + int(
-        (out_bytes + rej_bytes + input_bytes) / 1024
+    return (
+        STREAMING_BASELINE_KIB
+        + workspace_kib
+        + prefetch_kib
+        + int((out_bytes + rej_bytes + input_bytes) / 1024)
+        + int(int(owned_raw_extra) / 1024)
     )
 
 
