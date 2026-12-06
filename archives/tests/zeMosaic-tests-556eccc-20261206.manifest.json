@@ -1,0 +1,1541 @@
+{
+  "baseline_commit": "556eccc0033b0e03f238072f178dce311a72fccc",
+  "baseline_short": "556eccc",
+  "created_utc": "2026-12-06T16:53:37Z",
+  "mission": "ZM-TEST-ARCHIVE-PRODUCT-CORE-20261206",
+  "reference_archive": {
+    "member_count": 4,
+    "members": [
+      {
+        "path": ".github/workflows/no-tk-on-official-path.yml",
+        "sha256": "bb5371111ea7cffdd9a731a164c1b17f5ddd3f253999009f1a952633bdf9af82",
+        "size_bytes": 1488
+      },
+      {
+        "path": ".github/workflows/test-tiers.yml",
+        "sha256": "c91029ff107570797b913f65c3dd0d0f878e82657efc30e98b5dd0ac3703b1f1",
+        "size_bytes": 1213
+      },
+      {
+        "path": "TESTING.md",
+        "sha256": "8b5dd956ee834d02215a452f132046506d159cfb5a17292f03dbce05592a6b9d",
+        "size_bytes": 3594
+      },
+      {
+        "path": "pyproject.toml",
+        "sha256": "b97a504ce8772dd3604f977ae9e41586747e663be66b37c476a7117b40c84468",
+        "size_bytes": 2862
+      }
+    ],
+    "note": "Reference snapshots only; separate from the 298-file tests inventory.",
+    "path": "archives/tests/reference-snapshots-556eccc-20261206.zip",
+    "sha256": "f93317cb3530f4fda96342b76a7555972ef05ae40579b766fc0bb70658c869cb",
+    "size_bytes": 4800
+  },
+  "repo": "zemosaic",
+  "restore": {
+    "instructions": "archives/tests/RESTORE.md",
+    "never": "autoextracted, read, imported, or collected by pytest/CI/startup/package",
+    "policy": "manual only, into a separate matching-baseline checkout"
+  },
+  "schema": "zemosaic-test-archive-manifest-v1",
+  "source": "git HEAD only (git show HEAD:path); no working-tree, cache, untracked, corpus, log or secret files",
+  "tests_archive": {
+    "member_count": 298,
+    "members": [
+      {
+        "path": "tests/SMOKE_PROTOCOL_Windows_macOS.md",
+        "sha256": "faf8ebd05c8428a8c57ab1e57b046a2d2425ae10763f7c5230d224a69e5cb172",
+        "size_bytes": 1033
+      },
+      {
+        "path": "tests/_r55e3_spawn_probe.py",
+        "sha256": "4098e525b336a320478c33363d302284495f57d8e219709167703860ac569fe5",
+        "size_bytes": 1495
+      },
+      {
+        "path": "tests/conftest.py",
+        "sha256": "873345ab820fb9fe0d2091a18c5e6d2ffa08df36de1c84fde93d83ada76596a5",
+        "size_bytes": 3780
+      },
+      {
+        "path": "tests/fixtures/config_migration/already_qt_explicit_true.json",
+        "sha256": "8590946cad6adca5bf9d1159c950571c18dbfbd699fb486ce2a814fd6de5673a",
+        "size_bytes": 98
+      },
+      {
+        "path": "tests/fixtures/config_migration/legacy_backend_tk_minimal.json",
+        "sha256": "ceedcf09fc18242ef4618273ef966e8a9558e8e1b5fe92617fcb709f8e006832",
+        "size_bytes": 123
+      },
+      {
+        "path": "tests/fixtures/config_migration/legacy_backend_weird_value.json",
+        "sha256": "ba3ad15692a948053d7ae234fcb2696e7a0062006c7e7e0941a903f92cba6755",
+        "size_bytes": 138
+      },
+      {
+        "path": "tests/r40b2_run_volatile.py",
+        "sha256": "96ae3764b257bdaf41f8041334a57a4af1f039c6c8012b5cd12e857b243be95f",
+        "size_bytes": 5102
+      },
+      {
+        "path": "tests/spawn_stop_child.py",
+        "sha256": "e7110bb2105299aefeef741375d6dadbb0a6364f280b018c88fbe0d058d33bdc",
+        "size_bytes": 596
+      },
+      {
+        "path": "tests/support/__init__.py",
+        "sha256": "d0dabe920d68ffdba75c6923508f189bc020ff52d5a1227bef3f1e8bc04dd9ba",
+        "size_bytes": 57
+      },
+      {
+        "path": "tests/support/external_batch_truth.py",
+        "sha256": "b1c0c098e1956da4f3a4e5cf333d49abf1b814192a22dde3120658095fe3644a",
+        "size_bytes": 15843
+      },
+      {
+        "path": "tests/support/external_model_measure.py",
+        "sha256": "087d0529cafa3cc7bd758045336195c0f3117db5ca3d0fc65ec80eff0ffc30d4",
+        "size_bytes": 23859
+      },
+      {
+        "path": "tests/support/external_peak_attribution.py",
+        "sha256": "713bdd152abe48e47ad8409563b5973e285e040f3053cd34aaaae456461e6b02",
+        "size_bytes": 13829
+      },
+      {
+        "path": "tests/test_cache_resume_characterization_witness.py",
+        "sha256": "d201bbd708bae774697d8b54344a2d9b619788cfa0f2adaa8292704b4c7a8dda",
+        "size_bytes": 27491
+      },
+      {
+        "path": "tests/test_classic_sds_phase45_variants_characterization.py",
+        "sha256": "0c1ebf9410c96b22d8f5da3b79c21ffd0e893b7c89f91e4aaa5b9a90896e119d",
+        "size_bytes": 40894
+      },
+      {
+        "path": "tests/test_crash_breadcrumbs_characterization_witness.py",
+        "sha256": "0e760153b5e3a97bd0b3f8a04bf33a587fb59e2e78ea4e655ee51ba63bcf2212",
+        "size_bytes": 35853
+      },
+      {
+        "path": "tests/test_cupy_platform_guard.py",
+        "sha256": "2a3428ac98277b679dcfaf08c50479f1747dcca3f0b1f17c263e5596dc6749c3",
+        "size_bytes": 838
+      },
+      {
+        "path": "tests/test_dispatch_propagation_witness.py",
+        "sha256": "00f168727de39345bfd81467e1d74f12ea351b0c15539866d18f5d87efb8b1db",
+        "size_bytes": 13157
+      },
+      {
+        "path": "tests/test_eta_integrity_r32.py",
+        "sha256": "b32787fcce9d94b6e2ca51400cf1604e0e67c2c89eff51f8d9ebb20970d0b3cd",
+        "size_bytes": 24558
+      },
+      {
+        "path": "tests/test_eta_service_r30.py",
+        "sha256": "97d225e5acdc52db7a144cfe672577ede1423e60fb520efd9baa9b21af178c31",
+        "size_bytes": 38594
+      },
+      {
+        "path": "tests/test_eta_service_r31.py",
+        "sha256": "4d5ec81c0dc3ed059bd28c183be583595cb06189b8ccfd030044021c8acc8d0e",
+        "size_bytes": 35607
+      },
+      {
+        "path": "tests/test_fits_linux_interop_r26.py",
+        "sha256": "53f3d5565a61468bd59ad85ee15ce12817e0d05c6c77244644d09182990a9ff8",
+        "size_bytes": 12498
+      },
+      {
+        "path": "tests/test_grid_mode_stack_plan_paths.py",
+        "sha256": "84512f572a311893f11a5380425be22eec3da9d6e1dfe770322dc9f269251f02",
+        "size_bytes": 2025
+      },
+      {
+        "path": "tests/test_grouping_helpers_r2_lot1.py",
+        "sha256": "8609c29d4c85400c87b2d8c0f5623af69cbf4d14e96269e84d80ce96531f06e5",
+        "size_bytes": 10663
+      },
+      {
+        "path": "tests/test_intertile_windows_serial.py",
+        "sha256": "aa1e52428a9985ce901beed231e14c77f9b5f5a847f87394b923df4d5fa73916",
+        "size_bytes": 9679
+      },
+      {
+        "path": "tests/test_io_reject01_legacy_quarantine.py",
+        "sha256": "3f7631b46771fb1675bdf871ce43d4357f8c9c8195ed0b27dd1da84f69a8c6d3",
+        "size_bytes": 35566
+      },
+      {
+        "path": "tests/test_locales_parity.py",
+        "sha256": "5b40c81a109d0e3316d33741ec538f894b094d109d3072b5fb0e91df7475d445",
+        "size_bytes": 2331
+      },
+      {
+        "path": "tests/test_packaging.py",
+        "sha256": "70609a9efe77d4d54e1c5964d47b513897119336fa791e16d3bdf743e86d0972",
+        "size_bytes": 11639
+      },
+      {
+        "path": "tests/test_phase3_adaptive_invariants.py",
+        "sha256": "203181c952682d39ff1e82442e69c2f7d40bdb077e8c29364143095ebaaa04df",
+        "size_bytes": 26682
+      },
+      {
+        "path": "tests/test_phase5_vram_budget.py",
+        "sha256": "fff7fc2c5209760dcf1952ec11e6347ab913b1f15c9ded4d8e58463d69b0450f",
+        "size_bytes": 1802
+      },
+      {
+        "path": "tests/test_progress_contract_r29.py",
+        "sha256": "4b8328865ee3420de126ca1bcf3c5db3a3f2ce6eb63f6ea7dbc4e2714bb974f3",
+        "size_bytes": 21104
+      },
+      {
+        "path": "tests/test_resource_telemetry.py",
+        "sha256": "eae65ba7ed08439dd8dc83c703f99c367bda57d6c42bdd266da8342a24868d12",
+        "size_bytes": 1229
+      },
+      {
+        "path": "tests/test_robust_rejection_contracts.py",
+        "sha256": "9f8435c2024621923fcfeefa74e8ccdd766b0f83b0a583dbbe60f6401e3fa6c4",
+        "size_bytes": 4179
+      },
+      {
+        "path": "tests/test_sci05_archaeology_characterization.py",
+        "sha256": "ec3fe8c1a46e7cc08d0ff45057ed521f1ecd6a55df8ddf47e8d6d0577859279e",
+        "size_bytes": 27440
+      },
+      {
+        "path": "tests/test_sci05_canonical_combine.py",
+        "sha256": "49740fa3938f0644cc5c5c1f1e913dd1e77a8cd0077e58b1d225a95b7b2b5f4a",
+        "size_bytes": 37061
+      },
+      {
+        "path": "tests/test_sci05_canonical_engine.py",
+        "sha256": "309861dea43a0d6fb34e2c8314dca13d5de40c7d5945da75f38097622bac2d86",
+        "size_bytes": 24550
+      },
+      {
+        "path": "tests/test_sci05_canonical_equalize.py",
+        "sha256": "1059603dca9a922258ca3f7cfd3b6d732074a541206643a6a278264642f0f00d",
+        "size_bytes": 7216
+      },
+      {
+        "path": "tests/test_sci05_canonical_gpu_parity.py",
+        "sha256": "3fbeda6caa000fd990f1de15c50538a14d113a1f96706fc08f2161336343067d",
+        "size_bytes": 22754
+      },
+      {
+        "path": "tests/test_sci05_canonical_normalization.py",
+        "sha256": "f9763d0f3abfb434e6b0add8b0be7dacdc0775691367268481a563c9bf724dfb",
+        "size_bytes": 34992
+      },
+      {
+        "path": "tests/test_sci05_canonical_quantile_exact.py",
+        "sha256": "aa009e6d4a67385b13e28ed16e51de8728d831eab148b385389f63a3050fb5eb",
+        "size_bytes": 10965
+      },
+      {
+        "path": "tests/test_sci05_canonical_rejection.py",
+        "sha256": "58b3dc5d2a2ae9700fb0fa1aa3020ce188abeb4f943dd0a1203e9f024e974a88",
+        "size_bytes": 37688
+      },
+      {
+        "path": "tests/test_sci05_canonical_render.py",
+        "sha256": "2b8e66fa32d24ba8788a5db2a06c6ebe7845ec5ada4ee5f4cb451674c70fd75e",
+        "size_bytes": 8627
+      },
+      {
+        "path": "tests/test_sci05_canonical_streaming.py",
+        "sha256": "703f8d8cafc7f6327a8e391199f293f7047a21cdcd07d8f837e2b34f285ef81e",
+        "size_bytes": 16280
+      },
+      {
+        "path": "tests/test_sci05_canonical_streaming_gpu.py",
+        "sha256": "5bd2769d638e69778cf62448d1ffae8ce31a2f6913461c332aeab7a8cb531843",
+        "size_bytes": 5701
+      },
+      {
+        "path": "tests/test_sci05_canonical_support.py",
+        "sha256": "1a6fbb78c6346ce186e7fe3538235b9765f6d1ed50b17a0040469990881ac0e2",
+        "size_bytes": 22384
+      },
+      {
+        "path": "tests/test_sci05_canonical_weighting.py",
+        "sha256": "868e432638ce3b2b09caa90cb7b1e3bd9260ca9665d0ad0f131e12bd4e899351",
+        "size_bytes": 30790
+      },
+      {
+        "path": "tests/test_sci05_coverage_gui_controls.py",
+        "sha256": "0cc3b35ae735f3d38755523165ab1c3d0063f6cc4b64e5c4fac5de38b2788392",
+        "size_bytes": 4256
+      },
+      {
+        "path": "tests/test_sci05_coverage_settings_migration.py",
+        "sha256": "a601ca814a6f46cc71bed477d57a8f44b656e3e5737d3f75eec361a9d5167714",
+        "size_bytes": 6293
+      },
+      {
+        "path": "tests/test_sci05_gate_f1_placeholder_removal.py",
+        "sha256": "20ac2ada617c0e5c6f49986615f734e1177a9beff83baea309605ad7f993545f",
+        "size_bytes": 4235
+      },
+      {
+        "path": "tests/test_sci05_gate_f2_classic_route.py",
+        "sha256": "4ebc2c974aa31729b7c97223116be49bb263270bd614d7b85e4b0d4bfd1f0fb7",
+        "size_bytes": 11856
+      },
+      {
+        "path": "tests/test_sci05_gate_f3_radial_inert.py",
+        "sha256": "d329b68902f2e3e3c0d80cbf090715ea30ec7c125873f3d277748b9cc46ed773",
+        "size_bytes": 3795
+      },
+      {
+        "path": "tests/test_sci05_gate_f5_global_coadd.py",
+        "sha256": "236d08060399b8d758f037f1ac3abbd008c98f2c892858cfadc5315b883694d3",
+        "size_bytes": 4040
+      },
+      {
+        "path": "tests/test_sci05_gate_f6_sds_phase45.py",
+        "sha256": "8c28918cda10c44b21070d9a2ac7654edb3c85ca6c3385e456013c839cdfdb6a",
+        "size_bytes": 5074
+      },
+      {
+        "path": "tests/test_sds_bounded_memory_streaming_c4.py",
+        "sha256": "09bd27b2474b03df5d6467a242da162eab58869ac5399079e6582741faa66067",
+        "size_bytes": 24213
+      },
+      {
+        "path": "tests/test_sds_coadd_channel_weight_shapes.py",
+        "sha256": "6327369cd1ff0eef0bb59435c9e8deabf323361d687b2572afff543340d16d42",
+        "size_bytes": 3615
+      },
+      {
+        "path": "tests/test_sds_fast_reproject_c5.py",
+        "sha256": "cb933a2612d9043f2a7faf1fed6d9c615fd8b187d641ec0f3323b906c03562f1",
+        "size_bytes": 11382
+      },
+      {
+        "path": "tests/test_sds_intermediate_fits_interop_c1.py",
+        "sha256": "260704749315662aa5718a3098089c72003f7f79b6600c438fb2a8881fe1bdb1",
+        "size_bytes": 12397
+      },
+      {
+        "path": "tests/test_sds_robust_photometry_c3.py",
+        "sha256": "47e909e4b5672f5813bfe855d9e65c1ff4e70ab44dcf55ac109040a4ae094cdd",
+        "size_bytes": 8835
+      },
+      {
+        "path": "tests/test_sds_two_pass_level_origin_c2.py",
+        "sha256": "3ee8c447e4f3f751f179d456f9a147f7c8d1795c7a72377910e7ff3207331a8c",
+        "size_bytes": 11229
+      },
+      {
+        "path": "tests/test_solver_port.py",
+        "sha256": "fe2de8d6c41c4c0893164d755b2d98171e543a4d98cc9f581aa531454daef9cb",
+        "size_bytes": 7136
+      },
+      {
+        "path": "tests/test_solver_port_integration.py",
+        "sha256": "baabb372af39d1f703348bf43a2ac0a026e6c0a7144b26b4182a406a14cf7f64",
+        "size_bytes": 7327
+      },
+      {
+        "path": "tests/test_spawn_worker_process_witness.py",
+        "sha256": "48e8de97b815a27828afabe3e97a4983381405aa803f5b55ea25ebc2ba677419",
+        "size_bytes": 6865
+      },
+      {
+        "path": "tests/test_zeanalyser_launch.py",
+        "sha256": "45e1db670d689c0f7a523885a836ddedd8015bda2ff138f6ed050131cb010d36",
+        "size_bytes": 16520
+      },
+      {
+        "path": "tests/test_zegrid_a1_joint_layout.py",
+        "sha256": "4f928266de21126331acde1bc63c56c5be12c76655771567133978a9a700d266",
+        "size_bytes": 4762
+      },
+      {
+        "path": "tests/test_zegrid_a1c_vram_policy.py",
+        "sha256": "8b4519fca370097b65056fffb7c142a7b4c79735ecabc9bc030c7f49dabdc460",
+        "size_bytes": 979
+      },
+      {
+        "path": "tests/test_zegrid_a2a_windowed_provider.py",
+        "sha256": "4bee9720fc355c3830974776e63fb8070f845f515974d4c6d30ff472d430780a",
+        "size_bytes": 1792
+      },
+      {
+        "path": "tests/test_zegrid_a2b_source_plumbing.py",
+        "sha256": "980fdbce50a9ad03a6d1bacb7ae8fc4e70ac6d2b0b3867bfdd494a15edf90512",
+        "size_bytes": 15998
+      },
+      {
+        "path": "tests/test_zegrid_a2c_q20_q21_large_n.py",
+        "sha256": "c6e80c697d29a160f31a8025a68fb7a71f44e2f35bf50be727cd6d61b9a4102c",
+        "size_bytes": 7749
+      },
+      {
+        "path": "tests/test_zegrid_a3_external_gpu_fallback.py",
+        "sha256": "b68e75d1db5c67487b171b49e0d9349425fe8b6045ee48f89e41f4866c14c1cd",
+        "size_bytes": 11356
+      },
+      {
+        "path": "tests/test_zegrid_a3_external_gpu_parity.py",
+        "sha256": "3001bfd4dd32fdf0d9945082ee9bd9fe9b7591beb9187c2f125ee13983f6bba5",
+        "size_bytes": 5494
+      },
+      {
+        "path": "tests/test_zegrid_a3_q30_large_n_subrow.py",
+        "sha256": "868e9432ccbb9b20c484846e654902f6eb43d6be24b4bd42bbf73a0d3df07a07",
+        "size_bytes": 5168
+      },
+      {
+        "path": "tests/test_zegrid_a4_banded_fits.py",
+        "sha256": "029bac1f5e9786d2cadeb7e4fda6aebbc0725aec1078a624889f205db42d1daa",
+        "size_bytes": 8608
+      },
+      {
+        "path": "tests/test_zegrid_a4_q40_bounded_assembly.py",
+        "sha256": "deb48cd696b13d01e6f5a70ed2602bf7c83e11873d15c1240306ff069a85b3b5",
+        "size_bytes": 14788
+      },
+      {
+        "path": "tests/test_zegrid_a4_q41_disk.py",
+        "sha256": "308b33d3550822cc861d3ee1b4fd21b6d4457a53b3e310dec15edcbb1473031b",
+        "size_bytes": 4501
+      },
+      {
+        "path": "tests/test_zegrid_a5_f5_growth_admission.py",
+        "sha256": "611004fe7df0b35531a8c1ff97fe0fa5d000f56d16b6a6c2651a3cd5d5214a97",
+        "size_bytes": 9255
+      },
+      {
+        "path": "tests/test_zegrid_a5_q50_growth.py",
+        "sha256": "edffbacdc9eb5a77b467a335b44a8139ca1d5a40a0bdadb428e4ff77d2525519",
+        "size_bytes": 7290
+      },
+      {
+        "path": "tests/test_zegrid_a6_q60_budgets.py",
+        "sha256": "4ca035d6ed3b87ed58dcbc4f0c95f295055743ab7582383a1aac2a66f813c6f0",
+        "size_bytes": 3981
+      },
+      {
+        "path": "tests/test_zegrid_active_external_wiring.py",
+        "sha256": "0e68b145c7f07802c11c089c5c899d503a148c5eae2cad498dc874228ea56442",
+        "size_bytes": 74158
+      },
+      {
+        "path": "tests/test_zegrid_active_ooc_mosaic_parity.py",
+        "sha256": "4955a1f8b384d2c925b73b0fa3d5e48cc297bcd98ad88a563a3b690ec721eaa9",
+        "size_bytes": 10935
+      },
+      {
+        "path": "tests/test_zegrid_active_resume_frozen_identity.py",
+        "sha256": "2b16d21441756d5c4240c0d160875c4baa615810046be9b7521fad324591d8b3",
+        "size_bytes": 37843
+      },
+      {
+        "path": "tests/test_zegrid_active_resume_parity.py",
+        "sha256": "94a0c07aac2ef3e53cc153e6d545ae312d33b444d3cf0f9e2bf937b1f86a491b",
+        "size_bytes": 65973
+      },
+      {
+        "path": "tests/test_zegrid_alert_integrity_f12_f13.py",
+        "sha256": "484c3983e6cfdee5744a1b3896d924100b80b4953b9034fac93cb331ac77a4f4",
+        "size_bytes": 3187
+      },
+      {
+        "path": "tests/test_zegrid_backend_identity_effective.py",
+        "sha256": "95a9203be52161f8635d606b739a2e8c8d0d4cee8db7c979d1ace70312a1ef78",
+        "size_bytes": 20710
+      },
+      {
+        "path": "tests/test_zegrid_bounded_assembly_m5.py",
+        "sha256": "ab1a1f879f6a1afa8609b271cc954bc5e80663d0fd1b8935c981efdc01b5d665",
+        "size_bytes": 56310
+      },
+      {
+        "path": "tests/test_zegrid_cache_producer_host_recovery.py",
+        "sha256": "cb432151976133c14791a8b4ac38a81b65bbceb10bb158bb03d7492c084f5bd8",
+        "size_bytes": 58046
+      },
+      {
+        "path": "tests/test_zegrid_cell_lifecycle_log.py",
+        "sha256": "d48f53df6272bf6b6a11e4b910e698ce27642a2fd6f9a471c776506fafdfc89c",
+        "size_bytes": 2272
+      },
+      {
+        "path": "tests/test_zegrid_cell_memory_bound.py",
+        "sha256": "02a450b4c8f3572b70f88e0ab013f7cd1b9720006b1f2f395bdd51f744d74af8",
+        "size_bytes": 8145
+      },
+      {
+        "path": "tests/test_zegrid_class_downgrade_resume.py",
+        "sha256": "771a9e4e99c05de6e43c8823dfd8391cd973b2af29cfbde775e6db156ff2e4d1",
+        "size_bytes": 30867
+      },
+      {
+        "path": "tests/test_zegrid_class_upgrade_resume.py",
+        "sha256": "fb195d4a3c6106cb8389c04ff535e6681fd5a01c064c4b03dad7c31d147d6164",
+        "size_bytes": 33370
+      },
+      {
+        "path": "tests/test_zegrid_commit_integrity.py",
+        "sha256": "447c75efbff47457af8fdc2274af8d9d89674f5e2720a3b617ee96a9198af16a",
+        "size_bytes": 8553
+      },
+      {
+        "path": "tests/test_zegrid_debug_gui_deep_telemetry.py",
+        "sha256": "f56671a7aec2986cfbebe01171b7c7f0b0130e5b1f3580c7f2ce8abf38e78142",
+        "size_bytes": 12611
+      },
+      {
+        "path": "tests/test_zegrid_deep_telemetry.py",
+        "sha256": "f55aa77dfa17cc55d11dd7b88aea7756890f793772b81f31242350fa5db60c3a",
+        "size_bytes": 12537
+      },
+      {
+        "path": "tests/test_zegrid_deep_telemetry_correlation.py",
+        "sha256": "84552d02c01c4f5303c55cdc3aabbb294f71c673aec94a40761dc51db7244552",
+        "size_bytes": 28558
+      },
+      {
+        "path": "tests/test_zegrid_deep_telemetry_f1wiring.py",
+        "sha256": "190c9e1984b40e8d7389466515a734a8466863695c07ad73ac79ee07e87124b2",
+        "size_bytes": 6582
+      },
+      {
+        "path": "tests/test_zegrid_deep_telemetry_integration.py",
+        "sha256": "2302b30f490df48905fbe402442802a81e9d893a323864c6543386e1abf5e623",
+        "size_bytes": 6825
+      },
+      {
+        "path": "tests/test_zegrid_deep_telemetry_qualification.py",
+        "sha256": "c8152c8e7dec7c730ce0f1a3316fdc731a64a82d54ded6dacd1ba19b2a1b8c71",
+        "size_bytes": 9600
+      },
+      {
+        "path": "tests/test_zegrid_disk_telemetry.py",
+        "sha256": "344f2423a4fd4a593b1d5525fd02bd43e2b314dc939ceb3fb65b9e6a4f187a12",
+        "size_bytes": 5256
+      },
+      {
+        "path": "tests/test_zegrid_external_batch_truth.py",
+        "sha256": "eca64abba37b39931856ba19887b87b6750e5c6e11c827e4931c373b0db8543a",
+        "size_bytes": 7766
+      },
+      {
+        "path": "tests/test_zegrid_external_gather.py",
+        "sha256": "aa78c9671aa2bf217d159c502dd76895c2eb0e6574c92497236bbff6e996d5ec",
+        "size_bytes": 16233
+      },
+      {
+        "path": "tests/test_zegrid_external_lifetimes.py",
+        "sha256": "74d34da32d2f536f73aea93f58e073264cb8013a5a674cebd8ceea9e8f3b5e44",
+        "size_bytes": 22995
+      },
+      {
+        "path": "tests/test_zegrid_external_model_measure.py",
+        "sha256": "6e2a4a1e4bcb95bcd3b03a760c782f135d2941c709abd38ceda0fb48b2c60f56",
+        "size_bytes": 6499
+      },
+      {
+        "path": "tests/test_zegrid_external_phase_budget.py",
+        "sha256": "11755bc2403bd603b0f8c42ec8c2125067458e495968a5be2a51c6598dd31ec0",
+        "size_bytes": 41571
+      },
+      {
+        "path": "tests/test_zegrid_external_phase_log.py",
+        "sha256": "f22e0ac1f0628a63ed651dee1992bc30d32afbc42b87c86ca2795231df7f7708",
+        "size_bytes": 3827
+      },
+      {
+        "path": "tests/test_zegrid_f11_run_scope_bundle.py",
+        "sha256": "b059331872368e3fb8d0319ba55aa850128551881651ef650a0864df15f798c7",
+        "size_bytes": 830
+      },
+      {
+        "path": "tests/test_zegrid_fd_exhaustion.py",
+        "sha256": "d10541b871110e1a726fccc81343b1ccb3fc5d9a32e53044bbbe4317fa5849a7",
+        "size_bytes": 14872
+      },
+      {
+        "path": "tests/test_zegrid_fresh_dense_overlap.py",
+        "sha256": "b5bd014f9f9b648de83573ff16eb9b065c67bd74112536c99e1356c99d7b0a62",
+        "size_bytes": 31724
+      },
+      {
+        "path": "tests/test_zegrid_frozen_batch_shrink.py",
+        "sha256": "70cadd6d52e68bd05e463f567db762e6c17e997030c4dd194c3af79184104353",
+        "size_bytes": 29152
+      },
+      {
+        "path": "tests/test_zegrid_gauge_admission.py",
+        "sha256": "7fcc67e65ce1f8b1326a4d6d5de0d03390f67f2116e49c34a6c659541017741e",
+        "size_bytes": 43438
+      },
+      {
+        "path": "tests/test_zegrid_gauge_counts_decoupling.py",
+        "sha256": "7919d0e94dd5ecdea14cb71a4d0a8f6ed8cde29991f99b9a8ed4161d18111e74",
+        "size_bytes": 35439
+      },
+      {
+        "path": "tests/test_zegrid_gauge_import.py",
+        "sha256": "9061428a7c7ce6b212313e7d2a0c4a2706be1577f315b17071bca2b28335b09f",
+        "size_bytes": 30848
+      },
+      {
+        "path": "tests/test_zegrid_gauge_import_gui.py",
+        "sha256": "2f6d183befe70d25e98d76685c307572a6ab3a853f629ccc7ecf855ae9765d71",
+        "size_bytes": 10299
+      },
+      {
+        "path": "tests/test_zegrid_gauge_pairs_adaptive.py",
+        "sha256": "650007efa97e671c0d506b669073e880a13485fc65ae59443c315ede4e11a399",
+        "size_bytes": 40621
+      },
+      {
+        "path": "tests/test_zegrid_gauge_swap_capacity.py",
+        "sha256": "115fd987d63c424f6446d38c6f3803a9675823890b1b118211ae2254a030e932",
+        "size_bytes": 48442
+      },
+      {
+        "path": "tests/test_zegrid_gauge_swap_g2b.py",
+        "sha256": "80a293cad13823057e0678dcb35e0a900180dca936d05e8129661f6ed162a8c2",
+        "size_bytes": 23012
+      },
+      {
+        "path": "tests/test_zegrid_gauge_swap_wiring.py",
+        "sha256": "b4307ebb34353a2f574ecebc871ff576646c926658e0aa6ad73436acf8f889e6",
+        "size_bytes": 54826
+      },
+      {
+        "path": "tests/test_zegrid_gpu_admission_fallback.py",
+        "sha256": "f7daf164f18ba4e5d83d5bc097765449b28e44a8d0bdaf0873667c8d8f00cd18",
+        "size_bytes": 17938
+      },
+      {
+        "path": "tests/test_zegrid_gpu_commit_integrity.py",
+        "sha256": "aa076d51e1255f319787cc683cec739ed0b6fe992926c5eed2a93355680e4ab0",
+        "size_bytes": 10489
+      },
+      {
+        "path": "tests/test_zegrid_gpu_durable_integration.py",
+        "sha256": "ba7e37cfc31988fddb8a0f50f6fbc6662dd5233b5ad769f7f513b99561834182",
+        "size_bytes": 7584
+      },
+      {
+        "path": "tests/test_zegrid_gpu_partial_resume.py",
+        "sha256": "9b82ede9e24055e7c2df040a2e9246995bbc1e744a0dfd661b277cd648c68e19",
+        "size_bytes": 10289
+      },
+      {
+        "path": "tests/test_zegrid_gpu_percell_tiles.py",
+        "sha256": "3a9698668e720d6eaa06c3ffaf8c4b9b0638c04afc134cd69b19610a1c3a2bdd",
+        "size_bytes": 69714
+      },
+      {
+        "path": "tests/test_zegrid_gui_debug_shadow_activation.py",
+        "sha256": "3188ca657da0a31117c44274222d06f2888dd9ef9a6864616cd347fe91c3c6b1",
+        "size_bytes": 26171
+      },
+      {
+        "path": "tests/test_zegrid_halo_execution_decoupling.py",
+        "sha256": "af19fda968b2b209f455c767e7ecbe6d03ba2aae85ea64deab0f3c323d985c97",
+        "size_bytes": 17416
+      },
+      {
+        "path": "tests/test_zegrid_halo_intent_provenance.py",
+        "sha256": "d0cfa70cbe32ff6be37861484f386e50a9cf2004dac1fe5dfa1fd9b0c7ad8f2a",
+        "size_bytes": 19251
+      },
+      {
+        "path": "tests/test_zegrid_host_allocation_recovery_pipeline.py",
+        "sha256": "d6e5cfe439b2756c93dfcca07e2c11b65fa1f37fa640c0ff7f6af1ae6ab4ebd7",
+        "size_bytes": 7395
+      },
+      {
+        "path": "tests/test_zegrid_host_allocation_recovery_product.py",
+        "sha256": "82199d7bc364b6d7252d95b5fb47446d5947898566f762eeb9866d17efd4b58e",
+        "size_bytes": 26971
+      },
+      {
+        "path": "tests/test_zegrid_host_overhead_tolerance.py",
+        "sha256": "546934fdb84f5f36ec725537f4501d60a2f101b90bcbb4a14f676eb8d42ccdc0",
+        "size_bytes": 19750
+      },
+      {
+        "path": "tests/test_zegrid_ic63_resume_overlap.py",
+        "sha256": "a9c4dcb595f9199ca4e9e218d8675e8bd59456cfbd8302489a07efb7b247ece8",
+        "size_bytes": 56251
+      },
+      {
+        "path": "tests/test_zegrid_layout_load_balance.py",
+        "sha256": "817f2789d35f6a75998a7e9e9b3365182ffd0613fe44a955312a4adb90cb5b20",
+        "size_bytes": 27813
+      },
+      {
+        "path": "tests/test_zegrid_layout_observability_r27.py",
+        "sha256": "dcf3a7a6c1923c98fd6dc0fb0f5cdff29efa4e3850272400f5404e5dc51ec6b5",
+        "size_bytes": 13578
+      },
+      {
+        "path": "tests/test_zegrid_layout_performance_r28.py",
+        "sha256": "2fd8511b40565253e9442f0fcafc672e5a30b572d0b9c9bc5d7e5c43c42664f1",
+        "size_bytes": 22291
+      },
+      {
+        "path": "tests/test_zegrid_layout_product_20261115.py",
+        "sha256": "9d236ea5e37a5096bdb0a050e2b093ab23d8caf505a6b7b9891ea8fa43137dc6",
+        "size_bytes": 34313
+      },
+      {
+        "path": "tests/test_zegrid_live_commit_l1.py",
+        "sha256": "b51bd36fdab28ade6b40768c905677dc6e5e27c3565413a2f014e9d51b0ab200",
+        "size_bytes": 36814
+      },
+      {
+        "path": "tests/test_zegrid_live_obs_l2.py",
+        "sha256": "c7a492dfc2767a6f467623ddbd4d721d22d412c48297326f45bbb49c102d7a8d",
+        "size_bytes": 49862
+      },
+      {
+        "path": "tests/test_zegrid_m0m1_dry_plan_cpu_ladder.py",
+        "sha256": "5f99fa9a65278fa39cf98dd90f2e9e5c3a0ff18dd3acd28c28212b4e01782436",
+        "size_bytes": 21448
+      },
+      {
+        "path": "tests/test_zegrid_m1_zeropoint.py",
+        "sha256": "43167e4a2fbcb388e254306c7872335805d81da67c68b8e2bc6ea3546a4d12b5",
+        "size_bytes": 44716
+      },
+      {
+        "path": "tests/test_zegrid_m2_bench_diagnostics.py",
+        "sha256": "c5ab989e9e99d4734c8d600ef335e99814cc4d6b1dcadda090efa7e67655ad70",
+        "size_bytes": 3988
+      },
+      {
+        "path": "tests/test_zegrid_m2_external_stream.py",
+        "sha256": "6dcb1c7caba653ddc95406612786a8f965edcc2882d3e5ecfc52b851069b0e0e",
+        "size_bytes": 22365
+      },
+      {
+        "path": "tests/test_zegrid_m33_cfa_bounded.py",
+        "sha256": "7c79e503ed5354b13b3db97f068462a4f5a2c566c3d2dd7b4874bc6df340c68c",
+        "size_bytes": 10391
+      },
+      {
+        "path": "tests/test_zegrid_m33_drain_durable.py",
+        "sha256": "5d18a6b2307acb22712d5bc548c940d14bc385dfb6756919050f9371182e05e2",
+        "size_bytes": 28830
+      },
+      {
+        "path": "tests/test_zegrid_m33_external_gpu_integration.py",
+        "sha256": "ad493ea09da30cff22b61cb9c02ed7767a09cd8630288226d354ef3135d4c8f3",
+        "size_bytes": 39535
+      },
+      {
+        "path": "tests/test_zegrid_m33_metadata_validate.py",
+        "sha256": "3c836376ae433dc6bd1ddffcc5b65fbc419860cd8f759076d3503d63be1d42a8",
+        "size_bytes": 13020
+      },
+      {
+        "path": "tests/test_zegrid_m33_p0_run_refusal_witness.py",
+        "sha256": "bee34cce847539bbc60ddb6d31e2a6336245a9895a3ade2893dccc2be80ce62e",
+        "size_bytes": 26071
+      },
+      {
+        "path": "tests/test_zegrid_m33_p1_batch_shrink.py",
+        "sha256": "e0b2cc4c4efd98eca01eaf9652ddbc32b55830f052247a1ae0f5aeeb88dcdb5a",
+        "size_bytes": 27842
+      },
+      {
+        "path": "tests/test_zegrid_m33_p1_wave_dispatch.py",
+        "sha256": "093a23ab0f4dd730645ccf5a2f35215fe4dcce6289aa836211a4a76aa8309fad",
+        "size_bytes": 30684
+      },
+      {
+        "path": "tests/test_zegrid_m33_tile_checkpoints.py",
+        "sha256": "20e4dd0c3f552aec0db0d714c14807beb511551555e604b9b72b912bce8610f1",
+        "size_bytes": 55235
+      },
+      {
+        "path": "tests/test_zegrid_m33_windowed_source.py",
+        "sha256": "613e2e21d985bc88baf3fe2704ea5254ecee2cf38710f2e55e24e9768fc21cbc",
+        "size_bytes": 20934
+      },
+      {
+        "path": "tests/test_zegrid_m3_working_set.py",
+        "sha256": "fafdddd0f95d90c9c4ba8d76dcf7017943a44c873877d04d51aff19dc4eafd8d",
+        "size_bytes": 18413
+      },
+      {
+        "path": "tests/test_zegrid_m4_external_durability.py",
+        "sha256": "b957e567c3060d4877d6a4c224eb18aa32758187fab48c870041763389c7eb31",
+        "size_bytes": 16506
+      },
+      {
+        "path": "tests/test_zegrid_m5_product_e2e.py",
+        "sha256": "e6d578671657c9b92a73eee8cdd0b9e59b1a92cb28eb134ca83604203888b725",
+        "size_bytes": 4923
+      },
+      {
+        "path": "tests/test_zegrid_m6_cli.py",
+        "sha256": "991e78c153d4a3f95c7eec74517203585d3cdb6da8c03c20ba6e691f535619f1",
+        "size_bytes": 17391
+      },
+      {
+        "path": "tests/test_zegrid_m6_close_stats.py",
+        "sha256": "7717d74c359e9be62b67b8fbb44d6ddf1adedb928a0d439edb02aa0563a5a2f5",
+        "size_bytes": 1535
+      },
+      {
+        "path": "tests/test_zegrid_m6_config_policy.py",
+        "sha256": "817a27eca4581e26ee37807314d39f891b09890502110d3e5800748050c1c956",
+        "size_bytes": 5519
+      },
+      {
+        "path": "tests/test_zegrid_m6_gui_policy.py",
+        "sha256": "88ebdc2c368d51af204c513b9ff067aafb180923f50348199a3904d8e0a70136",
+        "size_bytes": 38623
+      },
+      {
+        "path": "tests/test_zegrid_m6_qt_stop_resume.py",
+        "sha256": "e805cd3d6056dab1b63653699a1b917779c042dff76a21bf9eaa7b43636efb56",
+        "size_bytes": 106980
+      },
+      {
+        "path": "tests/test_zegrid_m6_stop.py",
+        "sha256": "8c25052866f54cb1cdab8fae659d78939af226e9d380a418adb0a5b770858751",
+        "size_bytes": 4899
+      },
+      {
+        "path": "tests/test_zegrid_m6_unified_stop_capability.py",
+        "sha256": "a567791dcd8bbbbea5ea27ee9c296121d00c0047ada31aa6786f35969213506e",
+        "size_bytes": 21151
+      },
+      {
+        "path": "tests/test_zegrid_memory_90pct_beta.py",
+        "sha256": "ae2bddb807daa12c0c925c2bf5a4d4c9ae02e9561ed3a7cba398737f3ea1ad8e",
+        "size_bytes": 3656
+      },
+      {
+        "path": "tests/test_zegrid_memory_contract_v1.py",
+        "sha256": "2f8b25d5b43713ec6612750b4ec079f1b0fd18beddeb2511a1821b0f7d106db6",
+        "size_bytes": 10636
+      },
+      {
+        "path": "tests/test_zegrid_p0_resume_integrity.py",
+        "sha256": "203a4dbbb375d939d152063bcab1cfdd9e8948aa9dcc01ed5e01fe8379c33a51",
+        "size_bytes": 36023
+      },
+      {
+        "path": "tests/test_zegrid_parent_only_crash_l3a.py",
+        "sha256": "c167779134d4e6325f88a18b4927c5c8fd423340eac1ac57115940893bcbff39",
+        "size_bytes": 6141
+      },
+      {
+        "path": "tests/test_zegrid_peak_attribution.py",
+        "sha256": "5b888d1dd65056967a639bb9843bd623fce953c0d017fefc2aacabc1d6074b22",
+        "size_bytes": 13297
+      },
+      {
+        "path": "tests/test_zegrid_per_cell_scheduler.py",
+        "sha256": "3770a994161139b2818635b77294a1ec808218922719a0897a923beeebf0ae1a",
+        "size_bytes": 22581
+      },
+      {
+        "path": "tests/test_zegrid_phase3_tile_prefetch.py",
+        "sha256": "d0b780ab0beacac10aeac767ea5698c82d932fa28935410d4751f1a9ec4526e0",
+        "size_bytes": 46928
+      },
+      {
+        "path": "tests/test_zegrid_pinned_ladder_profile.py",
+        "sha256": "8ea5ac67f07671efdd140d0e2d083b5ce37e4fae27e38a9aca76e74cbf94216c",
+        "size_bytes": 9712
+      },
+      {
+        "path": "tests/test_zegrid_prepare_pipeline.py",
+        "sha256": "1de47f2210ea7d9ca3f668117a096c80e5f08e568a346a64b056480fb1da8bed",
+        "size_bytes": 54155
+      },
+      {
+        "path": "tests/test_zegrid_publication_execution_m5b.py",
+        "sha256": "12ebaa769794cfd8e4659811893d4b917732051ba19342b0176c076185270b7f",
+        "size_bytes": 14932
+      },
+      {
+        "path": "tests/test_zegrid_publication_m5b.py",
+        "sha256": "2065cb9d51d70ef991ea67a0aefc489770e1742df4290e38081cb74d2bc424fb",
+        "size_bytes": 55798
+      },
+      {
+        "path": "tests/test_zegrid_publication_m5c_flush_portable.py",
+        "sha256": "153f9815cc30be65fce5ef377ecf76f72f8710ec1b492cdb663c85da87725777",
+        "size_bytes": 14332
+      },
+      {
+        "path": "tests/test_zegrid_r0_geometry.py",
+        "sha256": "f84d44dfd5f0acabf21eab2b44be07bc7e75dcffbb962920f463e002a571553c",
+        "size_bytes": 6227
+      },
+      {
+        "path": "tests/test_zegrid_r10_sip_wcs_recovery.py",
+        "sha256": "eaf268e88f94a3c78c47c5ce52f2cf463e0001532a5e7994eef95192302107ce",
+        "size_bytes": 16919
+      },
+      {
+        "path": "tests/test_zegrid_r11_global_gauge.py",
+        "sha256": "94bafb0bbf161d3de63f450737f1af3aba07a6bf46bf1337ef40e05f73804a3a",
+        "size_bytes": 15423
+      },
+      {
+        "path": "tests/test_zegrid_r11_m16_measurement.py",
+        "sha256": "c610ce228983ebea669ce894958467e98516fe426f6cd176b60bb27a3d688efe",
+        "size_bytes": 6150
+      },
+      {
+        "path": "tests/test_zegrid_r12_instrumentation.py",
+        "sha256": "fd0d60c467fc2e9bdd7c3be2adb5ddec04894673491a4be46b40311a538c2323",
+        "size_bytes": 20923
+      },
+      {
+        "path": "tests/test_zegrid_r13_daemon_safe.py",
+        "sha256": "6c1f983d4360ae718e8c65bf21f69fa1de633c7eb95a80ca5011728cd8074c1c",
+        "size_bytes": 9260
+      },
+      {
+        "path": "tests/test_zegrid_r14_observability.py",
+        "sha256": "b2cc22b53e97b6a71742acd30ed3ad695364e1cce401d1ac8aa40c3f7d405b70",
+        "size_bytes": 19176
+      },
+      {
+        "path": "tests/test_zegrid_r15_windows_filelock.py",
+        "sha256": "a152e19350b09f09bab61c1969df584025db2e6d383cc9ecfff3ac31c1c15a6b",
+        "size_bytes": 18990
+      },
+      {
+        "path": "tests/test_zegrid_r16_parallel_nondaemon.py",
+        "sha256": "00be2dfdfe977581bdd3e3e7240e4d38cec3629be900278e160d3b1a5b6d0a49",
+        "size_bytes": 9966
+      },
+      {
+        "path": "tests/test_zegrid_r16m1_gauge_footprint.py",
+        "sha256": "83fa31d4778938390da19175204fff07d0252e7bab7c08ed10b583b749e16a15",
+        "size_bytes": 3773
+      },
+      {
+        "path": "tests/test_zegrid_r18_final_finishing.py",
+        "sha256": "884a34683d2443ef25e228e0d8bb5ff8050959232ef40be1fb04039efd7f4904",
+        "size_bytes": 20981
+      },
+      {
+        "path": "tests/test_zegrid_r19_pairs_parallel.py",
+        "sha256": "b98b300697b6fdaf109774f8879d8038b68a421294567b5e916de18136ff0e84",
+        "size_bytes": 9783
+      },
+      {
+        "path": "tests/test_zegrid_r1_local_minitile.py",
+        "sha256": "340443b452deb103cf26e45092b7576355cdd8f15a9a40b2b6568c4dfb2b1700",
+        "size_bytes": 20254
+      },
+      {
+        "path": "tests/test_zegrid_r20_percell_parallel.py",
+        "sha256": "d54bd1795a6571fa342d2ea2b39264916aef4708305cc273aba775cfdc30a4af",
+        "size_bytes": 7964
+      },
+      {
+        "path": "tests/test_zegrid_r21_fast_reproject.py",
+        "sha256": "7d20933774083bab04cebb149cea7db0292022dbb6a62ea9a3639ec80b1c15bd",
+        "size_bytes": 8441
+      },
+      {
+        "path": "tests/test_zegrid_r22_gpu_contract.py",
+        "sha256": "b2a955b2fa78c7a15d3ed2be42ccf6bae4b43ef0519256beb3f9b37e0fbe15c6",
+        "size_bytes": 20988
+      },
+      {
+        "path": "tests/test_zegrid_r22_runtime_fallback.py",
+        "sha256": "bfd18c00fea778947a572b0e2f9809f6f015dbd139ff863a2f394060414bcccb",
+        "size_bytes": 7993
+      },
+      {
+        "path": "tests/test_zegrid_r23_science_dbe.py",
+        "sha256": "dca11023df4e5d5f0a59d9ecd4af4270a775e0cbdf0dc119006864852b4b3177",
+        "size_bytes": 28009
+      },
+      {
+        "path": "tests/test_zegrid_r24_hardening.py",
+        "sha256": "2ebb94ede19457cb371c15195643bd1f8810e7d5011b4573a850f040d2c3c729",
+        "size_bytes": 17860
+      },
+      {
+        "path": "tests/test_zegrid_r25_stale_cleanup_science_guard.py",
+        "sha256": "decd5a10b2675bfaa2ac5f8d774f49e4bd6599172a33da466a4e159a685f1e53",
+        "size_bytes": 13915
+      },
+      {
+        "path": "tests/test_zegrid_r2_multiframe_seams.py",
+        "sha256": "c81c30186abefd4c0d90bbe0c9a05cedc6baad20b1d71249acc4ae226a1048d4",
+        "size_bytes": 12838
+      },
+      {
+        "path": "tests/test_zegrid_r32a_gauge_perf.py",
+        "sha256": "e34414e0582bb9b26fd4e8bacf447da28c555ec8ea49747b4c61e46dc7e7ac16",
+        "size_bytes": 24614
+      },
+      {
+        "path": "tests/test_zegrid_r32c_gauge_footprint_wiring.py",
+        "sha256": "bedad5be44e3a897bc05069af43e5e5e7d2b10319524caeef72c74197947920f",
+        "size_bytes": 23764
+      },
+      {
+        "path": "tests/test_zegrid_r34b_cell_photometry.py",
+        "sha256": "cb00971c5566ed4a70f9d82cd49dffb22a984679b40722f0baee7ab788022d29",
+        "size_bytes": 19813
+      },
+      {
+        "path": "tests/test_zegrid_r34c_cell_offset.py",
+        "sha256": "66856efbb5eb08d5683a8f0b7d96ba170941764ce88e85066f89ba19d7db4c64",
+        "size_bytes": 17353
+      },
+      {
+        "path": "tests/test_zegrid_r34d_cell_feather.py",
+        "sha256": "6efbf1859fafda7a51f8352efe03f7c4a56b9dc3b03ea43b13c34081720003d4",
+        "size_bytes": 14782
+      },
+      {
+        "path": "tests/test_zegrid_r34f_auto_mode.py",
+        "sha256": "8a9524eca45b87919e8a14403fe52aeb590856a95655c84eb20a897061d00049",
+        "size_bytes": 17799
+      },
+      {
+        "path": "tests/test_zegrid_r35a_explicit_mode.py",
+        "sha256": "5a31aa1f9ecc49b5193afd39a0bf537c81b923f37e361c0d55fbeb8da3f7d3cb",
+        "size_bytes": 16397
+      },
+      {
+        "path": "tests/test_zegrid_r35a_gui_modes.py",
+        "sha256": "754bb59cbda9613a071b6a6f5aa4292db61f93cf6d11758258f9718b3051a7af",
+        "size_bytes": 5809
+      },
+      {
+        "path": "tests/test_zegrid_r36_adaptive_cpu_tile.py",
+        "sha256": "4fdcd266c2a4ceb75e9a814ecf28be95be728552d17370b72851644a505028e1",
+        "size_bytes": 41603
+      },
+      {
+        "path": "tests/test_zegrid_r37_background_model.py",
+        "sha256": "63aa60375e6b93e89576a1921de6d56794adde0637b104b98d869cda0b329f09",
+        "size_bytes": 53641
+      },
+      {
+        "path": "tests/test_zegrid_r37c_diagnostics.py",
+        "sha256": "048798438b39780aabeaa1ece9ca042689bc7a2aee1fe494c3f4668df451be00",
+        "size_bytes": 28473
+      },
+      {
+        "path": "tests/test_zegrid_r37d_diagnostic_capture.py",
+        "sha256": "25c232a61ed29f27d9b4ff7d8831c9a86010e98dfe439b3cec51e8c656275614",
+        "size_bytes": 38281
+      },
+      {
+        "path": "tests/test_zegrid_r37e_capture_runner.py",
+        "sha256": "5ceb20ea7678cd818beadfc12d4854bcefacd73f3636299a5bda06a34f27b162",
+        "size_bytes": 64198
+      },
+      {
+        "path": "tests/test_zegrid_r38a_causal_probe.py",
+        "sha256": "5bd8a06e69f9961378f6c17cb2bdaf8aaff17b8ea2c62a9ab57845429de1ffdb",
+        "size_bytes": 45584
+      },
+      {
+        "path": "tests/test_zegrid_r39a_spatial_residual.py",
+        "sha256": "9dff4ddf13a610aaa9ba5140dadb470a3c13215d92a57e8addf66817076cc922",
+        "size_bytes": 55690
+      },
+      {
+        "path": "tests/test_zegrid_r3_executor_assembly.py",
+        "sha256": "6177ba3af893196adb95d6647e5da903e3e4e51cd5e9062ee3b772836aa2d561",
+        "size_bytes": 12629
+      },
+      {
+        "path": "tests/test_zegrid_r40_capture_core.py",
+        "sha256": "605190feafcc35448ddc7c806bf04857f933be8146db303efdb258c9e27bb83e",
+        "size_bytes": 52098
+      },
+      {
+        "path": "tests/test_zegrid_r40_engine_repo_head.py",
+        "sha256": "4520c5847ee2775e103e40dfd5fa945ca154b7a0e873fb250a42a31605eb8745",
+        "size_bytes": 13532
+      },
+      {
+        "path": "tests/test_zegrid_r40b1_synthetic_calibration.py",
+        "sha256": "808f845852fb39b3dccfa763d1e37b4349f1680e1ae979a7804b069dfeb19ff3",
+        "size_bytes": 51055
+      },
+      {
+        "path": "tests/test_zegrid_r40b2_offon_identity.py",
+        "sha256": "6ea244f1b3ffd761ae1b3c11a2ec995adf2e821b38f66e433b0dd9be921856b3",
+        "size_bytes": 24945
+      },
+      {
+        "path": "tests/test_zegrid_r40b2_panel.py",
+        "sha256": "96edbc063f92344992966197b73bd547fe69c339a5277b1103b4ed77805453c0",
+        "size_bytes": 30877
+      },
+      {
+        "path": "tests/test_zegrid_r40b2_pooled.py",
+        "sha256": "108e2d6fdd0d5ed02608d323ce2eb4e39037d16b9a6f9df4764b6c7db9fe43bc",
+        "size_bytes": 25505
+      },
+      {
+        "path": "tests/test_zegrid_r40b2_roi_parity.py",
+        "sha256": "7209ea9079e59dea240901a56f010d9a2f49e4ef503f0d2d1ab506aa3905fd40",
+        "size_bytes": 38185
+      },
+      {
+        "path": "tests/test_zegrid_r40b2_seam.py",
+        "sha256": "adf2911e69edb63930e8a21079b994fff8a79624fca1c8341abfe14c0db11edd",
+        "size_bytes": 26662
+      },
+      {
+        "path": "tests/test_zegrid_r40b2_selection.py",
+        "sha256": "7e1ed2cc2a50dddb842cba1a2b507f3adb6f067d93e03b3a3c832c2d85457cc1",
+        "size_bytes": 28479
+      },
+      {
+        "path": "tests/test_zegrid_r40c_capture_runner.py",
+        "sha256": "6e49656d934e90f39e399a3a6110a40bb674eadbcf34a6fb42dfb2a7c99b6e92",
+        "size_bytes": 37076
+      },
+      {
+        "path": "tests/test_zegrid_r40c_interpret.py",
+        "sha256": "61457bc51eacf9c472fd538c3de03a60a22234569ddc65b959b50d8648063a49",
+        "size_bytes": 22386
+      },
+      {
+        "path": "tests/test_zegrid_r41_phase_planner.py",
+        "sha256": "ff14f6c37b623767f1065125cb0aa768dbf7b0e4d30db4020a8a2fafeaba247f",
+        "size_bytes": 14836
+      },
+      {
+        "path": "tests/test_zegrid_r41_ram_contract.py",
+        "sha256": "35304d8d5ec0e2e582eaab8513c721d70b6c8b34aa6ac036b977605baeef9770",
+        "size_bytes": 24006
+      },
+      {
+        "path": "tests/test_zegrid_r41b_product_wiring.py",
+        "sha256": "feccbcb9da1c1b5a22ec1a267f7defd3b5fb141cb25d1916c4a8685f8009dbcc",
+        "size_bytes": 40054
+      },
+      {
+        "path": "tests/test_zegrid_r4_auto_layout.py",
+        "sha256": "c5953af51dec452406f0d4b09f37ba041a443531ae85cca7546b42b8bbd5697c",
+        "size_bytes": 10894
+      },
+      {
+        "path": "tests/test_zegrid_r52_active_ooc_fallback.py",
+        "sha256": "81d8b72c2768dee0449a4d9139b195fefda50a05f9961d74681694d8741e6268",
+        "size_bytes": 54640
+      },
+      {
+        "path": "tests/test_zegrid_r52_ooc_storage_lot_a.py",
+        "sha256": "ad2acc329e7d841d7253b210540495e1a5f0774b8e06176e8f7067b4947ff07e",
+        "size_bytes": 22883
+      },
+      {
+        "path": "tests/test_zegrid_r52_ooc_storage_lot_b.py",
+        "sha256": "6102e357f9a5b1aaf06cd3bd82bba8e8111b9e7cba5398bdbe4989d775bbe955",
+        "size_bytes": 13169
+      },
+      {
+        "path": "tests/test_zegrid_r52_ooc_storage_lot_b_gate_a.py",
+        "sha256": "1b04adc9bae8f4412d4e49bf08347eb0fa072929b69e8608d117db7a8d1c8a53",
+        "size_bytes": 5803
+      },
+      {
+        "path": "tests/test_zegrid_r52_ooc_storage_lot_c.py",
+        "sha256": "be226db44cbef0425abc74ee8273f0274f2aa6c8d97cfd9ce4bcb762480d2c82",
+        "size_bytes": 6974
+      },
+      {
+        "path": "tests/test_zegrid_r53_halo_engine.py",
+        "sha256": "b1abccd1a7c65f4356554f09999684254d265da7c7d9d64e8d898553ea4be992",
+        "size_bytes": 30509
+      },
+      {
+        "path": "tests/test_zegrid_r53b_halo_provenance.py",
+        "sha256": "a2c1606aea5e212af3630aa0dfe9003a614945266ed7fe5f5ad3895fc5618da4",
+        "size_bytes": 23638
+      },
+      {
+        "path": "tests/test_zegrid_r53c_gui_halo.py",
+        "sha256": "f87482628908e94ae74d56cf481e088fed20ad868af69210f3388f347352af1a",
+        "size_bytes": 21079
+      },
+      {
+        "path": "tests/test_zegrid_r55_envelope.py",
+        "sha256": "093b749005e9567350ebfdecb2b7b6a472864f33de7c0fa55c412a3e4d1d4534",
+        "size_bytes": 13379
+      },
+      {
+        "path": "tests/test_zegrid_r55_observe_only.py",
+        "sha256": "ef823bd6ca3da846e05a1a3dc4f1f33e5990a10c6410b3d7b6b8e4790e58a390",
+        "size_bytes": 14272
+      },
+      {
+        "path": "tests/test_zegrid_r55_planner_determinism.py",
+        "sha256": "335ed5f1959068f661c92e441c1c7cb6e85052e8cfef1655735ea74934293e11",
+        "size_bytes": 24965
+      },
+      {
+        "path": "tests/test_zegrid_r55c_gpu_readiness.py",
+        "sha256": "596f2bf25e8d11b1c647c3bcfd40f7406e616bea99914d762d103ad276972238",
+        "size_bytes": 18941
+      },
+      {
+        "path": "tests/test_zegrid_r55c_rework1.py",
+        "sha256": "d897bf390950ac3aae77b6e7afed9611e04b653a7780d608cb84375b8e035393",
+        "size_bytes": 16699
+      },
+      {
+        "path": "tests/test_zegrid_r55c_rework2.py",
+        "sha256": "a1516edf977f600e0fb2e079f633f9ce100343d3da6187be68f3f18666594f97",
+        "size_bytes": 6605
+      },
+      {
+        "path": "tests/test_zegrid_r55d2_cpu_active.py",
+        "sha256": "11ee079d8371a646f2ab3c3d7631aad80507f79ec50a63926649a664d8d57dd1",
+        "size_bytes": 46622
+      },
+      {
+        "path": "tests/test_zegrid_r55d_joint_planner.py",
+        "sha256": "e3d55e533c34fc861d317c481394835cbe6d83a897ac549fe2cfa068d3257666",
+        "size_bytes": 40915
+      },
+      {
+        "path": "tests/test_zegrid_r55e10_vram_selection_headroom.py",
+        "sha256": "8d787a4afa5191339237c8b5fe150f433cdd4e9211ff51a8010273def96d6847",
+        "size_bytes": 17650
+      },
+      {
+        "path": "tests/test_zegrid_r55e11_runtime_vram_adaptation.py",
+        "sha256": "6616940369717cf223a1a4875b3f4fbe4ccb3bef9385cbe4288990a374d84723",
+        "size_bytes": 47286
+      },
+      {
+        "path": "tests/test_zegrid_r55e1_run_checkpoints.py",
+        "sha256": "dcb0cc0e5302d389cea8b23a9d192f6074d5d520077e815429c46ae4f7d92987",
+        "size_bytes": 51362
+      },
+      {
+        "path": "tests/test_zegrid_r55e2_active_gpu_prefetch.py",
+        "sha256": "d78d46c7a7de182bf89f425df1fb3c840a5f0a8f0bf1cb5cd8c96b9b9dec197b",
+        "size_bytes": 39255
+      },
+      {
+        "path": "tests/test_zegrid_r55e3_windows_beta.py",
+        "sha256": "817297923e288bb5e781b7d0d4e808c4e269b656e9ba13c29ecb3e413fc05782",
+        "size_bytes": 41197
+      },
+      {
+        "path": "tests/test_zegrid_r55e4_gui_gpu_toggle.py",
+        "sha256": "353723b2f3ce8178639b5168ca80e70d24baa42d3ca863e89025256080a8bc82",
+        "size_bytes": 14404
+      },
+      {
+        "path": "tests/test_zegrid_r55e4_rework1_legacy_gpu_config.py",
+        "sha256": "31a3e8c6a73fc25d72f3740901582094cd372a07736cd552bca754ef33782a34",
+        "size_bytes": 8388
+      },
+      {
+        "path": "tests/test_zegrid_r55e5_pipeline_liveness.py",
+        "sha256": "aadc06a9ba19bfc9000fa18213269462634c52e28bf341951f2d63f1575b44b6",
+        "size_bytes": 24459
+      },
+      {
+        "path": "tests/test_zegrid_r55e6_large_halo_auto_layout.py",
+        "sha256": "7162a23980f2f978a7815a74056ffecea1cb10420b34ad6804d0048c1a072b92",
+        "size_bytes": 25372
+      },
+      {
+        "path": "tests/test_zegrid_r55e7_active_gpu_per_tile_host_bound.py",
+        "sha256": "1d0f0d9bc0874156807fc0ea6f97e35d2f3ace2cfb5662595058e9cd3daec01f",
+        "size_bytes": 29937
+      },
+      {
+        "path": "tests/test_zegrid_r55e8_coherent_resource_adaptation.py",
+        "sha256": "4cad9bb4325732a9c956a9d171acfba0c6704dfab6d7562901012db6fadde1c5",
+        "size_bytes": 20232
+      },
+      {
+        "path": "tests/test_zegrid_r55e9_dynamic_gpu_tile_ladder.py",
+        "sha256": "1490df637df7f654fc0da6ba4e6c85752682ba37abf97a58fc9d3faf6c957d1e",
+        "size_bytes": 26837
+      },
+      {
+        "path": "tests/test_zegrid_r56_arch_rework1.py",
+        "sha256": "6032f1fc6e5e92d9642293e57a42f2c77e82c5fc2f254d313bb16a64d11a0412",
+        "size_bytes": 6120
+      },
+      {
+        "path": "tests/test_zegrid_r56_bounded_prefetch_credit.py",
+        "sha256": "cf9202d79793a94d05540d7b9f6642c5fe1dd0623754f19d1f39be8e565377bd",
+        "size_bytes": 26871
+      },
+      {
+        "path": "tests/test_zegrid_r56_rework1_credit.py",
+        "sha256": "d278e5b1d50a6c4ea84bf451357c8042af815f7dd63c7929a5f8114969408374",
+        "size_bytes": 32954
+      },
+      {
+        "path": "tests/test_zegrid_r6_file_provider.py",
+        "sha256": "70ba81fcd3352f92875560e07309474401ced0d26444acb5143992cd1a95a724",
+        "size_bytes": 14718
+      },
+      {
+        "path": "tests/test_zegrid_r7_production.py",
+        "sha256": "1775e7d42799b13f4f352bbc2513448167dde90692c953579d0a37bb606b16cf",
+        "size_bytes": 13537
+      },
+      {
+        "path": "tests/test_zegrid_reduction_batch.py",
+        "sha256": "d470f987cbc820021918c993a7bb6edf0d35bdcb52a38b11ee1a1942dc8c5c72",
+        "size_bytes": 17449
+      },
+      {
+        "path": "tests/test_zegrid_restored_gauge_admission.py",
+        "sha256": "f9dad53f4be5acb3446b39cf052bdbab242827327b77f1795e0bf166f7179bf5",
+        "size_bytes": 22553
+      },
+      {
+        "path": "tests/test_zegrid_resume_complete_gpu_rerun.py",
+        "sha256": "73119d8b7217e3c177afbf7dc6b18b3e76c9fb6c9f6d0e19a1f13c62b1d947ec",
+        "size_bytes": 17329
+      },
+      {
+        "path": "tests/test_zegrid_resume_m0_baseline_witness.py",
+        "sha256": "fa5e478aee97d918c12a5f17db377b6f93b391d3e7ebbc66ff0c5ce28e8f78d0",
+        "size_bytes": 21138
+      },
+      {
+        "path": "tests/test_zegrid_resume_m0_windows_harness.py",
+        "sha256": "0012d19c6d040a86a44eaa8bd30f7288dcdfee459f50a5c114ec100afcc0b594",
+        "size_bytes": 15575
+      },
+      {
+        "path": "tests/test_zegrid_resume_m1_conservation.py",
+        "sha256": "6d1d4e118f04bb7a9a8fbfd095a8c54bb98570126ea0ffc42f293511cc1dbefe",
+        "size_bytes": 30760
+      },
+      {
+        "path": "tests/test_zegrid_resume_m1_probe_guard.py",
+        "sha256": "34b44e5b8430601cd2cef2e868d19ee83ae7ff2772557f3d8f4d8adc54740d9f",
+        "size_bytes": 9433
+      },
+      {
+        "path": "tests/test_zegrid_resume_m2_identity.py",
+        "sha256": "7b9329ad0e20960e45831941fb2e6eb242117ba8e900a7de9e4b1e81f3f1255f",
+        "size_bytes": 8691
+      },
+      {
+        "path": "tests/test_zegrid_resume_m2_store_run.py",
+        "sha256": "43e3e2bd538fd2e168862e49f2acd7120dc8da90642d7f8bf77c8b29c1c5e054",
+        "size_bytes": 24410
+      },
+      {
+        "path": "tests/test_zegrid_resume_m3_linux_preflight.py",
+        "sha256": "2408dc29c9607503a6aa11eb8748c8ab01b83afdf1f38c3a36cb5b561ab27fd4",
+        "size_bytes": 17116
+      },
+      {
+        "path": "tests/test_zegrid_resume_m3_observers.py",
+        "sha256": "1cf13a9539ec2137831308f588310d9963a394f0be7ef12f67a52c5cd40eeba1",
+        "size_bytes": 13075
+      },
+      {
+        "path": "tests/test_zegrid_resume_m3_pipeline.py",
+        "sha256": "0072af9f610b5c231a576f2f8562b1832eb36c484040f28ea96fa11186b461ab",
+        "size_bytes": 12378
+      },
+      {
+        "path": "tests/test_zegrid_resume_m3_pressure_runner.py",
+        "sha256": "6ec5f90ff1eae7e3fb6f747f0c430ac16d4a43fa9d7ac7fd3d06f5f70222808d",
+        "size_bytes": 12430
+      },
+      {
+        "path": "tests/test_zegrid_resume_m3_product_seam.py",
+        "sha256": "d0698e115a5f61993c2f8b4234d76d66aec7f4636a357f03f2a101fd794e041d",
+        "size_bytes": 5298
+      },
+      {
+        "path": "tests/test_zegrid_resume_m3_protocol_contract.py",
+        "sha256": "daf0563a49d1170ef5f01bb9ed55d465875fc59532f8e650fdeaa6f43b9e9b35",
+        "size_bytes": 2987
+      },
+      {
+        "path": "tests/test_zegrid_resume_m3_recovery.py",
+        "sha256": "81d752ebf3068793fee4bb1ac7287178748e66e604ed155364eff7b9865043d6",
+        "size_bytes": 19366
+      },
+      {
+        "path": "tests/test_zegrid_resume_m4.py",
+        "sha256": "a5290bb7b8bfab9c9690838a8d3f019c37135bbd6c6b1d17265758f89acd9a96",
+        "size_bytes": 40678
+      },
+      {
+        "path": "tests/test_zegrid_resume_m4_e2e.py",
+        "sha256": "f5b2765e8a8db31144ac1bd00575dc06bc3c6427e2a78b26eec29773bc616fda",
+        "size_bytes": 12282
+      },
+      {
+        "path": "tests/test_zegrid_resume_telemetry_truth.py",
+        "sha256": "2dd982f19daf62dd753b8d327ddb1440b91c04199e9aeeb1c76c65812c566701",
+        "size_bytes": 18886
+      },
+      {
+        "path": "tests/test_zegrid_root_deliverables.py",
+        "sha256": "2a9d4e67ef5977ce2df410d1cdf4cd1283b22adc1f815437c255b06a0c4c812e",
+        "size_bytes": 9581
+      },
+      {
+        "path": "tests/test_zegrid_routine_e2e.py",
+        "sha256": "c3c232f73dbfa7f8610f7c5d3e4c54a806625241b8fda06c81b79e922c1c58fd",
+        "size_bytes": 3823
+      },
+      {
+        "path": "tests/test_zegrid_rss_bench_m5b.py",
+        "sha256": "c2e57ce3b6d4d9671f5f2026abe71070a8cf696622333f43e3b95135607ce6d9",
+        "size_bytes": 35980
+      },
+      {
+        "path": "tests/test_zegrid_run_registry_m1.py",
+        "sha256": "24238739eacdf47bba91aab4225ad54ef521325be02ebe1ca93a3f6206a1e836",
+        "size_bytes": 22757
+      },
+      {
+        "path": "tests/test_zegrid_run_store_m2.py",
+        "sha256": "096bc2f304d1d9e66fc5eeadac4d9068b2cf976f7c16f20b9873bfd64973942a",
+        "size_bytes": 39134
+      },
+      {
+        "path": "tests/test_zegrid_run_store_m2_io.py",
+        "sha256": "4b3947177d6947c4de2fc0929f43f25416c49e4bf80474eccc911a4ecacde098",
+        "size_bytes": 18201
+      },
+      {
+        "path": "tests/test_zegrid_run_store_m2_kill.py",
+        "sha256": "78cf3f6f4f9134557a2d6aaaa9a8068b8fd810db2a2b60621eaf51fa46efbc46",
+        "size_bytes": 11388
+      },
+      {
+        "path": "tests/test_zegrid_scheduler_gui_advanced.py",
+        "sha256": "8c4d1ea296ba23a7dd23e418934e047fef2987417f2ee5fbdfca2d0a8f059154",
+        "size_bytes": 12924
+      },
+      {
+        "path": "tests/test_zegrid_shadow_contract.py",
+        "sha256": "c1d0e75c24cfc89d39af8258b20963a354f64d2cc59d31e083554815cca2759f",
+        "size_bytes": 23017
+      },
+      {
+        "path": "tests/test_zegrid_shadow_contract_v2.py",
+        "sha256": "2fe533ccba47b75ca8d1a7e30f971bac59f985737f67de1dc72ffa2a4f2414a2",
+        "size_bytes": 46443
+      },
+      {
+        "path": "tests/test_zegrid_stack_instrumentation.py",
+        "sha256": "1663d212ddb4fca5b2f9c1981b43bb13e714615f926b88f1844e411f3c8e2c0d",
+        "size_bytes": 19134
+      },
+      {
+        "path": "tests/test_zegrid_visible_artifacts.py",
+        "sha256": "f548ffda488f90b7fb0f6f7e8a7f76ad67e2c43abd8e09717a07968c3532ef3f",
+        "size_bytes": 10676
+      },
+      {
+        "path": "tests/test_zegrid_vram_high_water_sampling.py",
+        "sha256": "54a377344a7d9d5820e9c0285a22318b1dea3ed5df1f9ae7526b807d9f75f456",
+        "size_bytes": 14494
+      },
+      {
+        "path": "tests/test_zegrid_wcs01_rgb_cube.py",
+        "sha256": "dcfbd40295388b29f227630aab60d112aef09a58a3f36b9f8cea342857b68db0",
+        "size_bytes": 15518
+      },
+      {
+        "path": "tests/test_zegrid_wcs02_header_only.py",
+        "sha256": "40777361f18e94558bc0267e251285ce3f587db7b0b1a31213dc804cd88c0234",
+        "size_bytes": 5894
+      },
+      {
+        "path": "tests/test_zegrid_windows_gpu_probe_fallback.py",
+        "sha256": "cf140dd2b53d65e9037288d0b2d2f471aa12183e5985b389b144a3d7640a9544",
+        "size_bytes": 19500
+      },
+      {
+        "path": "tests/test_zegrid_windows_observability_r1.py",
+        "sha256": "97da4061f54145271753b48eeb7ac0e35b8a6b1e1f97c8c13d0e5d4314a34691",
+        "size_bytes": 14540
+      },
+      {
+        "path": "tests/test_zemosaic_gui_window_title.py",
+        "sha256": "329dd510961f9f31d2e6f740101633f31e7fe3cc46a200148ae400568fb04705",
+        "size_bytes": 4313
+      },
+      {
+        "path": "tests/test_zesoftware_interop.py",
+        "sha256": "448b274fc4055d10b3b4ddb2430a5ef7bf917c0db1d45e814f1b12f8f0ae08ac",
+        "size_bytes": 5828
+      },
+      {
+        "path": "tests/test_zesolver_adapter.py",
+        "sha256": "d60493d5d9e8cb52fab0bf45b214fb9a8a2295fd6e91d8a37217a56a6d2da90d",
+        "size_bytes": 13965
+      },
+      {
+        "path": "tests/test_zesolver_filter_cancel_hg2.py",
+        "sha256": "1c5a99e0db522e2feb8deda5acd78b173883d763b1db66befce33aca71af32ff",
+        "size_bytes": 20674
+      },
+      {
+        "path": "tests/test_zesolver_filter_handoff.py",
+        "sha256": "8a1d95cdb5cca6c0af67f1b2ff33b1a005f14510feafc6897a39dad3b56ba19b",
+        "size_bytes": 21318
+      },
+      {
+        "path": "tests/test_zesolver_filter_handoff_hg2.py",
+        "sha256": "15d36d4241d58ffbfe3bee6cc04b2c26967a25a4d23f155a2b0b2a35b9e5acc7",
+        "size_bytes": 33716
+      },
+      {
+        "path": "tests/test_zesolver_filter_qt.py",
+        "sha256": "58047a71af4ba16f31b2de64406fe4d8905e178dfd2f11a8a47dc2a272a3ca29",
+        "size_bytes": 25520
+      },
+      {
+        "path": "tests/test_zesolver_hardening.py",
+        "sha256": "d80b5e9b2b6343a8ed57dba08655d6ecb4ac3f868ebdc675366ba3ac8eacea98",
+        "size_bytes": 27772
+      },
+      {
+        "path": "tests/zegrid_live_commit_harness.py",
+        "sha256": "e02e1a97249689ba5373c96470beec71390a18074218e708b4b93e59b62c2a2f",
+        "size_bytes": 10216
+      },
+      {
+        "path": "tests/zegrid_p0_worker_harness.py",
+        "sha256": "8eef04fd061820371b90c7a26d3394c015660b7e6d919ba3c6b21d397ea19ffa",
+        "size_bytes": 10912
+      }
+    ],
+    "path": "archives/tests/zeMosaic-tests-556eccc-20261206.zip",
+    "sha256": "6654a2e315e76b17a393e56f3253cdc36039cb7e321505ec8c37fb8ca1cde660",
+    "size_bytes": 1637237
+  }
+}
