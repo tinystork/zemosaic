@@ -56,8 +56,10 @@ GIB = 2 ** 30
 #: Large enough to dominate the aggregate at the tight budget below.
 GAUGE_COMPUTE_BYTES = 900 * MIB
 #: Tight plan budget: the compute-phase gauge alone cannot fit.
-TIGHT_RAW = 800 * MIB
-TIGHT_B_PLAN = (4 * TIGHT_RAW) // 5
+#: B is the TARGET (671088640 = historical 4/5 of 800 MiB); raw is its canonical
+#: 9/10 inverse so the real engine envelope validates (floor(9*raw/10) == B).
+TIGHT_B_PLAN = 640 * MIB
+TIGHT_RAW = (10 * TIGHT_B_PLAN + 8) // 9
 
 
 # ---------------------------------------------------------------------------
@@ -238,25 +240,61 @@ def test_restored_gauge_resume_runs_its_pending_cells(tmp_path, monkeypatch):
         zz, "available_memory_bytes", lambda: int(TIGHT_RAW)
     )
     seen = []
+    forwarded = []
     real = zz._prepare_stack_cell
 
-    def spy(task):
+    def spy(task, **kwargs):
         seen.append(str(task[0].cell_id))
-        return real(task)
+        forwarded.append(kwargs)
+        return real(task, **kwargs)
 
     monkeypatch.setattr(zz, "_prepare_stack_cell", spy)
 
+    # The GPU hardware mock inside RERUN._run (R55._fake_gpu_available) overwrites
+    # ``available_memory_bytes`` to 12 GiB; wrap it so the RESUME keeps the
+    # canonical TIGHT raw (otherwise the tight-restoration predicate is vacuous).
+    real_fake_gpu = RERUN.R55._fake_gpu_available
+
+    def fake_gpu_tight(mp):
+        real_fake_gpu(mp)
+        mp.setattr(zz, "available_memory_bytes", lambda: int(TIGHT_RAW))
+
+    monkeypatch.setattr(RERUN.R55, "_fake_gpu_available", fake_gpu_tight)
+
     RERUN._run(tmp_path, monkeypatch, use_gpu=True, resume_mode="auto")
     assert seen == sorted(removed_ids), (seen, removed_ids)
+    # The two pending-cell calls carry the ACTUAL keyword contract and are
+    # forwarded to the real helper (never swallowed/defaulted by the spy).
+    assert len(forwarded) == len(removed)
+    for kw in forwarded:
+        assert isinstance(kw.get("cache_workers"), int) and kw["cache_workers"] >= 0
+        assert isinstance(kw.get("recovery_attempt"), int) and kw["recovery_attempt"] >= 0
     manifest = RERUN._published_manifest(out)
     block = manifest["r55_scheduler"]
     assert block["status"] == "executed"
-    assert block["worker_adaptation"]["gauge_phase"]["basis"] == "restored"
-    assert block["worker_adaptation"]["gauge_phase"]["compute_priced"] is False
-    assert (
-        block["worker_adaptation"]["gauge_phase"]["restored_resident_bytes"]
-        > 0
-    )
+    # Non-vacuous budget proof: the ACTUAL resume plan/envelope used the canonical
+    # TIGHT raw/budget (not the 12 GiB GPU-mock override).
+    assert block["plan_observation"]["raw_available_bytes"] == TIGHT_RAW
+    assert block["plan_observation"]["budget_bytes"] == TIGHT_B_PLAN
+    assert block["final_envelope"]["raw_available_bytes"] == TIGHT_RAW
+    assert block["final_envelope"]["budget_bytes"] == TIGHT_B_PLAN
+    assert block["execution"]["backend"] == "gpu"
+    # The 900 MiB compute, under the single 15 % margin, exceeds the tight budget
+    # (so the ONLY way this plan is admitted is the restored residency pricing).
+    margin_num, margin_den = block["worker_adaptation"]["margin"]
+    margined_compute = (
+        int(GAUGE_COMPUTE_BYTES) * (margin_den + margin_num) + margin_den - 1
+    ) // margin_den
+    assert margined_compute > TIGHT_B_PLAN
+    gauge_phase = block["worker_adaptation"]["gauge_phase"]
+    assert gauge_phase["basis"] == "restored"
+    assert gauge_phase["compute_priced"] is False
+    assert gauge_phase["restored_resident_bytes"] > 0
+    # Actual GPU manifest counters (not fabricated): final backend is GPU and the
+    # two pending cells were executed by THIS attempt.
+    gpu = manifest["gpu"]
+    assert gpu["final_backend"] == "gpu"
+    assert gpu["executed_this_attempt"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -305,13 +343,15 @@ def test_fresh_run_prices_the_gauge_compute_exactly_as_today(
 ):
     descs, canvas, bundle = _bundle(tmp_path, monkeypatch)
     # A higher budget admits the compute plan so its numbers can be asserted.
-    monkeypatch.setattr(zz, "available_memory_bytes", lambda: 4 * GIB)
+    high_B = (4 * (4 * GIB)) // 5  # TARGET B (historical 4/5 value)
+    high_raw = (10 * high_B + 8) // 9  # canonical 9/10 inverse raw
+    monkeypatch.setattr(zz, "available_memory_bytes", lambda: high_raw)
     high = zz._build_execution_bundle(
         canvas,
         descs,
         None,
-        raw_available_bytes=4 * GIB,
-        budget_bytes=(4 * (4 * GIB)) // 5,
+        raw_available_bytes=high_raw,
+        budget_bytes=high_B,
         cpu_count=4,
         cache_root=str(tmp_path / "cache"),
         pinned_layout=(2, 2),

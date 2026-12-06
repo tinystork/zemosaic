@@ -299,7 +299,7 @@ def test_config_json_to_effective_helper_is_executable(tmp_path):
 def test_off_bundle_facts_and_request_keep_historical_shape(m106):
     bundle = _bundle(
         m106,
-        raw=(8992230604 * 5 + 3) // 4,
+        raw=(8992230604 * 10 + 8) // 9,
         budget=8992230604,
         decoupling=False,
     )
@@ -327,7 +327,7 @@ def test_off_bundle_facts_and_request_keep_historical_shape(m106):
 
 
 def test_off_plan_hash_and_payload_identical_to_legacy_default(m106):
-    raw = (8992230604 * 5 + 3) // 4
+    raw = (8992230604 * 10 + 8) // 9
     legacy = _bundle(
         m106, raw=raw, budget=8992230604, decoupling=None
     )
@@ -393,7 +393,7 @@ def test_on_derives_distinct_counts_workers_under_same_budget(m106):
     budget = 3221225472  # 3 GiB -> Np 3, Nc 4 on the M106 model
     bundle = _bundle(
         m106,
-        raw=(budget * 5) // 4,
+        raw=(budget * 10 + 8) // 9,
         budget=budget,
         decoupling=True,
     )
@@ -440,7 +440,7 @@ def test_budget_reduces_counts_and_then_refuses(m106):
     small = 1073741824  # 1 GiB -> only ONE counts worker fits
     bundle = _bundle(
         m106,
-        raw=(small * 5) // 4,
+        raw=(small * 10 + 8) // 9,
         budget=small,
         decoupling=True,
     )
@@ -539,7 +539,7 @@ def test_swap_credit_forces_one_counts_and_one_pairs_worker(m106):
     budget = 3221225472
     bundle = _bundle(
         m106,
-        raw=(budget * 5) // 4,
+        raw=(budget * 10 + 8) // 9,
         budget=budget,
         decoupling=True,
     )
@@ -618,7 +618,7 @@ def test_cpu_shrink_trail_reports_pair_then_counts(m106, monkeypatch):
     """Bundle Np=3 pair-bound; shrink to Np=2 makes counts dominate."""
     budget = 3221225472
     bundle = _bundle(
-        m106, raw=(budget * 5) // 4, budget=budget, decoupling=True
+        m106, raw=(budget * 10 + 8) // 9, budget=budget, decoupling=True
     )
     fp = int(bundle.gauge_memory_model["footprint_bytes"])
     fc = 2_000_000_000
@@ -655,7 +655,7 @@ def test_planned_gpu_shrink_trail_reports_pair_then_counts(m106, monkeypatch):
     vram = 2 * GIB
     bundle = _bundle(
         m106,
-        raw=(budget * 5) // 4,
+        raw=(budget * 10 + 8) // 9,
         budget=budget,
         halo=16,
         decoupling=True,
@@ -708,7 +708,7 @@ def test_restored_gauge_excludes_counts_pool(m106):
     budget = 3221225472
     bundle = _bundle(
         m106,
-        raw=(budget * 5) // 4,
+        raw=(budget * 10 + 8) // 9,
         budget=budget,
         decoupling=True,
     )
@@ -898,7 +898,7 @@ def _external_bundle(tmp_path, descs, *, decoupling):
             descs,
             None,
             raw_available_bytes=raw,
-            budget_bytes=(4 * raw) // 5,
+            budget_bytes=(9 * raw) // 10,
             cpu_count=8,
             cache_root=str(tmp_path / "cache"),
             force_external=True,
@@ -948,7 +948,7 @@ def test_planned_gpu_class_consumes_counts_facts_without_physical_gpu(m106):
     vram = 2 * GIB
     bundle = _bundle(
         m106,
-        raw=(budget * 5 + 3) // 4,
+        raw=(budget * 10 + 8) // 9,
         budget=budget,
         cpu=16,
         halo=128,

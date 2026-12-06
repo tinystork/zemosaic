@@ -28,6 +28,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import sys
 from types import SimpleNamespace
 
@@ -678,3 +679,245 @@ def test_execute_end_to_end_on_synthetic_corpus(tmp_path, monkeypatch, capsys):
         assert str(tmp_path) not in json.dumps(report)
     finally:
         zz._STACK_R40_WORKER_COORDS = real_coords
+
+
+# ---------------------------------------------------------------------------
+# I. HEAD resolution: ordinary checkout, linked worktree (common dir), fail-closed
+# ---------------------------------------------------------------------------
+
+_SHA_A = "1" * 40
+_SHA_B = "2" * 40
+_SHA_C = "3" * 40
+
+
+def _write_head(gitdir, text):
+    gitdir.mkdir(parents=True, exist_ok=True)
+    (gitdir / "HEAD").write_text(text, encoding="utf-8")
+
+
+def _write_loose_ref(gitdir, ref, sha):
+    path = gitdir / ref
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(sha + "\n", encoding="utf-8")
+
+
+def _write_packed_ref(gitdir, ref, sha):
+    gitdir.mkdir(parents=True, exist_ok=True)
+    (gitdir / "packed-refs").write_text(
+        f"# pack-refs with: peeled fully-peeled sorted\n{sha} {ref}\n",
+        encoding="utf-8",
+    )
+
+
+def test_git_head_ordinary_dir_loose_ref(tmp_path):
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, "ref: refs/heads/main\n")
+    _write_loose_ref(git, "refs/heads/main", _SHA_A)
+    assert runner._git_head(wt) == _SHA_A
+
+
+def test_git_head_ordinary_dir_packed_ref(tmp_path):
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, "ref: refs/heads/main\n")
+    _write_packed_ref(git, "refs/heads/main", _SHA_B)
+    assert runner._git_head(wt) == _SHA_B
+
+
+def test_git_head_linked_worktree_relative_commondir_loose(tmp_path):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    gitdir = tmp_path / "gitdirs" / "wt1"
+    common = tmp_path / "gitdirs" / "common"
+    _write_head(gitdir, "ref: refs/heads/feature\n")
+    (gitdir / "commondir").write_text("../common\n", encoding="utf-8")
+    _write_loose_ref(common, "refs/heads/feature", _SHA_A)
+    (wt / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    assert runner._git_head(wt) == _SHA_A
+
+
+def test_git_head_linked_worktree_relative_commondir_packed(tmp_path):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    gitdir = tmp_path / "gitdirs" / "wt1"
+    common = tmp_path / "gitdirs" / "common"
+    _write_head(gitdir, "ref: refs/heads/feature\n")
+    (gitdir / "commondir").write_text("../common\n", encoding="utf-8")
+    _write_packed_ref(common, "refs/heads/feature", _SHA_B)
+    (wt / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    assert runner._git_head(wt) == _SHA_B
+
+
+def test_git_head_linked_worktree_absolute_commondir(tmp_path):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    gitdir = tmp_path / "gitdirs" / "wt1"
+    common = tmp_path / "gitdirs" / "common"
+    _write_head(gitdir, "ref: refs/heads/feature\n")
+    (gitdir / "commondir").write_text(f"{common}\n", encoding="utf-8")
+    _write_loose_ref(common, "refs/heads/feature", _SHA_C)
+    (wt / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    assert runner._git_head(wt) == _SHA_C
+
+
+def test_git_head_detached_sha(tmp_path):
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, _SHA_A + "\n")
+    assert runner._git_head(wt) == _SHA_A
+
+
+def test_git_head_relative_gitdir_pointer_file(tmp_path):
+    """A relative ``gitdir:`` pointer is resolved against the worktree root."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    real = tmp_path / "realgit"
+    _write_head(real, "ref: refs/heads/main\n")
+    _write_loose_ref(real, "refs/heads/main", _SHA_A)
+    (wt / ".git").write_text("gitdir: ../realgit\n", encoding="utf-8")
+    assert runner._git_head(wt) == _SHA_A
+
+
+def test_git_head_malformed_head(tmp_path):
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, "not-a-sha\n")
+    assert runner._git_head(wt) is None
+
+
+def test_git_head_non_40_hex_detached_refused(tmp_path):
+    """A detached HEAD that is not a genuine 40-hex sha is refused (fail closed)."""
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, "abc123\n")
+    assert runner._git_head(wt) is None
+
+
+def test_git_head_missing_ref(tmp_path):
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, "ref: refs/heads/nowhere\n")
+    assert runner._git_head(wt) is None
+
+
+def test_git_head_malformed_loose_ref(tmp_path):
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, "ref: refs/heads/main\n")
+    _write_loose_ref(git, "refs/heads/main", "not-a-sha")
+    assert runner._git_head(wt) is None
+
+
+def test_git_head_malformed_packed_ref(tmp_path):
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, "ref: refs/heads/main\n")
+    (git / "packed-refs").write_text("xyz refs/heads/main\n", encoding="utf-8")
+    assert runner._git_head(wt) is None
+
+
+def test_git_head_missing_git(tmp_path):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    assert runner._git_head(wt) is None
+
+
+def test_git_head_head_ref_traversal_refused(tmp_path):
+    """A ``..`` HEAD ref must be refused BEFORE any lookup (never escape the dir)."""
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, "ref: ../outside\n")
+    (wt / "outside").write_text(_SHA_A + "\n", encoding="utf-8")  # would be reached otherwise
+    assert runner._git_head(wt) is None
+
+
+def test_git_head_head_ref_absolute_refused(tmp_path):
+    """An absolute HEAD ref is refused (a 40-hex file exists there to prove it)."""
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    outside = tmp_path / "outside"
+    outside.write_text(_SHA_A + "\n", encoding="utf-8")
+    _write_head(git, f"ref: {outside}\n")
+    assert runner._git_head(wt) is None
+
+
+def test_git_head_head_ref_not_a_ref_refused(tmp_path):
+    """A bare non-ref name is refused even if a 40-hex file of that name exists."""
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, "ref: nonsense\n")
+    (git / "nonsense").write_text(_SHA_A + "\n", encoding="utf-8")
+    assert runner._git_head(wt) is None
+
+
+def test_git_head_head_ref_backslash_refused(tmp_path):
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, "ref: ..\\outside\n")
+    (wt / "outside").write_text(_SHA_A + "\n", encoding="utf-8")
+    assert runner._git_head(wt) is None
+
+
+def test_git_head_head_ref_dot_component_refused(tmp_path):
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, "ref: refs/heads/.hidden\n")
+    _write_loose_ref(git, "refs/heads/.hidden", _SHA_A)
+    assert runner._git_head(wt) is None
+
+
+def test_git_head_head_ref_dotdot_component_refused(tmp_path):
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, "ref: refs/heads/a..b\n")
+    _write_loose_ref(git, "refs/heads/a..b", _SHA_A)
+    assert runner._git_head(wt) is None
+
+
+def test_git_head_head_ref_lock_suffix_refused(tmp_path):
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    _write_head(git, "ref: refs/heads/main.lock\n")
+    _write_loose_ref(git, "refs/heads/main.lock", _SHA_A)
+    assert runner._git_head(wt) is None
+
+
+def test_git_head_head_ref_forbidden_punctuation_refused(tmp_path):
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    for bad in ("refs/heads/a b", "refs/heads/a~b", "refs/heads/a^b",
+                "refs/heads/a:b", "refs/heads/a?b", "refs/heads/a*b",
+                "refs/heads/a[b", "refs/heads/a."):
+        _write_head(git, f"ref: {bad}\n")
+        _write_loose_ref(git, bad, _SHA_A)
+        assert runner._git_head(wt) is None, bad
+
+
+def test_git_head_valid_nested_branch_name(tmp_path):
+    """Legitimate dots/dashes/underscores/slashes must NOT be over-rejected."""
+    wt = tmp_path / "wt"
+    git = wt / ".git"
+    ref = "refs/heads/feature/v2.1-rc_beta"
+    _write_head(git, f"ref: {ref}\n")
+    _write_loose_ref(git, ref, _SHA_A)
+    assert runner._git_head(wt) == _SHA_A
+
+
+def test_git_head_real_linked_worktree_read_only():
+    """The helper resolves THIS real linked worktree's HEAD (read-only).
+
+    The expected value comes from git itself (not a constructed constant), proving
+    the helper returns the real checked-out HEAD rather than a fabricated value.
+    """
+    import subprocess
+
+    repo_root = runner._repo_root()
+    assert (repo_root / ".git").is_file()  # a linked-worktree pointer file
+    head = runner._git_head(repo_root)
+    assert head is not None
+    assert re.fullmatch(r"[0-9a-f]{40}", head)
+    expected = subprocess.check_output(
+        ["git", "-C", str(repo_root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    assert head == expected

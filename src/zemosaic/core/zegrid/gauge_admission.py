@@ -592,8 +592,9 @@ def evaluate_groups(
 
     ``groups`` are the overlap groups of the plan (typically produced by
     :func:`groups_from_envelopes`); ``b_ram`` is the integer plan budget
-    ``floor(4*A/5)``; ``credit`` carries the G1a decision and the run-level
-    eligibility facts. No fact is read from the host here.
+    ``(9*A)//10`` (the canonical RAM contract plan factor); ``credit`` carries
+    the G1a decision and the run-level eligibility facts. No fact is read from
+    the host here.
 
     With an absent/``ram_only`` policy the returned numbers, verdict and hashes
     are byte-identical to the current path

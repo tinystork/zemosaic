@@ -373,7 +373,7 @@ def _session(**overrides):
     return zgcredit.GaugeCreditSession(**data)
 
 
-def _bundle(raw=10 * GIB, budget=(4 * 10 * GIB) // 5):
+def _bundle(raw=10 * GIB, budget=(9 * 10 * GIB) // 10):
     return SimpleNamespace(
         envelope=SimpleNamespace(
             raw_available_bytes=int(raw), budget_bytes=int(budget)
@@ -388,7 +388,7 @@ def test_o2_block_is_absent_for_ram_only_and_complete_for_bounded_swap():
     assert zz._gauge_swap_diagnostics_block(policy=None) is None
 
     session = _session()
-    # 10 GiB of raw gauge footprint against B_ram = 8 GiB needs ~2 GiB of
+    # 10 GiB of raw gauge footprint against B_ram = 9 GiB needs ~2.5 GiB of
     # credit, which the injected 6 GiB swap device covers.
     decision = session.decision_for_bundle(
         _bundle(), p_gauge_raw=10 * GIB

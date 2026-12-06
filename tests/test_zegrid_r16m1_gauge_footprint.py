@@ -9,8 +9,8 @@ therefore admit more workers than the machine can hold (OOM risk).
 Fix (production side; the R16 rule itself is unchanged):
 * the footprint is derived from the ACTUAL pixel areas
   (`gauge_footprint_bytes` / `cache_footprint_bytes`), and
-* the caller budgets on `RAM_SAFETY_FRACTION` (0.8) of the available RAM,
-so `workers * footprint <= 0.8 * available` holds at the decision point.
+* the caller budgets on `RAM_SAFETY_FRACTION` (9/10) of the available RAM,
+so `workers * footprint <= RAM_SAFETY_FRACTION * available` holds at the decision point.
 """
 
 from __future__ import annotations

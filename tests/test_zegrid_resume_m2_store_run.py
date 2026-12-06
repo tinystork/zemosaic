@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import multiprocessing
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -131,8 +133,8 @@ def _resolve_published_generation(out_dir: Path, store_dir: Path):
     return generation
 
 
-def _store_diagnostics(generation) -> dict:
-    """Read the durable-store diagnostics from the verified generation manifest."""
+def _per_cell_diagnostics(generation) -> dict:
+    """The full per_cell_diagnostics block from the verified manifest."""
     manifest = generation.path(zpub.ROLE_MANIFEST)
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))
@@ -141,7 +143,12 @@ def _store_diagnostics(generation) -> dict:
             f"the verified generation manifest {manifest} is unreadable: "
             f"{type(exc).__name__}: {exc}"
         )
-    return (data.get("per_cell_diagnostics") or {}).get("r55_durable_store") or {}
+    return data.get("per_cell_diagnostics") or {}
+
+
+def _store_diagnostics(generation) -> dict:
+    """Read the durable-store diagnostics from the verified generation manifest."""
+    return _per_cell_diagnostics(generation).get("r55_durable_store") or {}
 
 
 def _require_durable_store_active(generation, store_dir: Path) -> dict:
@@ -188,25 +195,15 @@ def _digest(array) -> str:
     return zrs._sha256_bytes(contiguous.tobytes())
 
 
-def _run_with_store(inp: Path, out_dir: Path, store_dir: Path) -> dict:
+def _run_with_store(inp: Path, out_dir: Path, store_dir: Path,
+                    available_bytes: int | None = None) -> dict:
     produced: dict[str, dict] = {}
     released: list[dict] = []
     store_reports: list[dict] = []
     events: list[tuple[str, str]] = []
 
-    real_consume = zz._consume_stack_cell
     real_release = zrr.RunResultRegistry.release_payload
     real_commit = zrs.RunCellStore.commit_cell
-
-    def _consume(prepared, **kw):
-        out = real_consume(prepared, **kw)
-        if isinstance(out, dict) and out.get("status") == "complete":
-            produced[str(out["cell_id"])] = {
-                "science": _digest(out["core"]["science_core"]),
-                "patch_science": _digest(out["patch"]["science"]),
-                "valid_mask": _digest(out["core"]["valid_mask_core"]),
-            }
-        return out
 
     def _release(self, cell_id, **kwargs):
         result = real_release(self, cell_id, **kwargs)
@@ -215,6 +212,17 @@ def _run_with_store(inp: Path, out_dir: Path, store_dir: Path) -> dict:
         return result
 
     def _commit(self, result, **kwargs):
+        # Producer digests are captured at the PARENT commit boundary, BEFORE the
+        # durable write. ``_consume_stack_cell`` runs inside executor CHILD
+        # processes (the active stream mode forks workers), so a parent-local dict
+        # mutated from inside it is never populated; ``commit_cell`` runs in the
+        # parent and receives the actual incoming produced arrays.
+        if isinstance(result, dict) and result.get("status") == "complete":
+            produced[str(result["cell_id"])] = {
+                "science": _digest(result["core"]["science_core"]),
+                "patch_science": _digest(result["patch"]["science"]),
+                "valid_mask": _digest(result["core"]["valid_mask_core"]),
+            }
         receipt = real_commit(self, result, **kwargs)
         events.append(("commit", str(result.get("cell_id"))))
         store_reports.append(self.report())
@@ -222,7 +230,8 @@ def _run_with_store(inp: Path, out_dir: Path, store_dir: Path) -> dict:
 
     exc = None
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(zz, "_consume_stack_cell", _consume)
+        if available_bytes is not None:
+            mp.setattr(zz, "available_memory_bytes", lambda: int(available_bytes))
         mp.setattr(zrr.RunResultRegistry, "release_payload", _release)
         mp.setattr(zrs.RunCellStore, "commit_cell", _commit)
         try:
@@ -358,6 +367,109 @@ def test_m2_real_cpu_run_commits_then_releases_and_reloads_identical_payloads(
             zpub.ROLE_COVERAGE
         ]["file"]
         assert manifest["science_reference"] == manifest["outputs"]["science"]
+    finally:
+        store.close()
+
+
+@pytest.mark.skipif(
+    multiprocessing.get_context().get_start_method() != "fork",
+    reason="Fork-specific child-inherited instrumentation; spawn is not exercised by this probe",
+)
+def test_m2_multi_process_mode_capture_is_process_safe(tmp_path):
+    """The commit-boundary capture holds when cells are consumed in child processes.
+
+    A high SYNTHETIC RAM observation (no physical over-allocation) drives the
+    active plan into the multi-worker stream executor, where ``_consume_stack_cell``
+    runs in forked worker child processes. This is the exact mode that made the
+    historical parent-dict consumer capture return 0 cells against 4 durable
+    commits (current 4==0) and 1 cell on the base (4==1).
+
+    The real-RAM admission floor is deliberately NOT re-checked here: the plan is
+    driven by a synthetic observation (so the product's 1200 MiB corpus floor is
+    not the gate) and the actual execution is the file-backed stream mode over the
+    tiny 8-frame/512px fixture, whose resident footprint is bounded by the
+    streaming tile, not the corpus. A genuine failure fails loudly via
+    ``_require_successful_store_run`` rather than silently skipping.
+    """
+    base = tmp_path
+    inp, names, hashes = M0._write_corpus(base)
+    out_dir = base / "out"
+    store_dir = base / "run_store"
+
+    parent_pid = os.getpid()
+    old_style_capture: dict[str, None] = {}
+    pid_log = base / "consume_pids.txt"
+    pid_fh = pid_log.open("a", buffering=1)
+    real_consume = zz._consume_stack_cell
+
+    def _consume_probe(prepared, **kw):
+        out = real_consume(prepared, **kw)
+        if isinstance(out, dict) and out.get("status") == "complete":
+            pid_fh.write(f"{os.getpid()} {out['cell_id']}\n")
+            # The historical (broken) capture: mutate a parent-local dict from
+            # inside the consumer, which runs in a forked child process.
+            old_style_capture[str(out["cell_id"])] = None
+        return out
+
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(zz, "_consume_stack_cell", _consume_probe)
+            run = _run_with_store(
+                inp, out_dir, store_dir, available_bytes=16 * 2 ** 30
+            )
+    finally:
+        pid_fh.close()
+
+    _require_successful_store_run(run)
+
+    # Consumption really happened in worker child processes (never the parent), so
+    # the old parent-dict capture stayed empty — the historical 4==0 failure.
+    consume_pids = [
+        int(line.split()[0])
+        for line in pid_log.read_text().splitlines()
+        if line.strip()
+    ]
+    assert consume_pids, "no COMPLETE consumption observed"
+    child_pids = {p for p in consume_pids if p != parent_pid}
+    assert len(child_pids) >= 2, (parent_pid, consume_pids)
+    assert len(old_style_capture) < len(run["produced"]), (
+        old_style_capture, run["produced"],
+    )
+
+    generation = _resolve_published_generation(out_dir, store_dir)
+    diag = _require_durable_store_active(generation, store_dir)
+    pcd = _per_cell_diagnostics(generation)
+    # The plan really admitted the multi-worker executor (not the serial path).
+    assert int(pcd.get("workers", 1)) >= 2, pcd
+
+    # The commit-boundary capture is complete and matches the durable commits.
+    assert diag["commits"] == len(run["produced"]), (diag, run["produced"])
+    assert len(run["produced"]) >= 2, run["produced"]
+    assert {cid for kind, cid in run["events"] if kind == "release"} == set(
+        run["produced"]
+    )
+
+    # Original durability contract: one commit before one release per cell, and
+    # the store re-supplies the exact producer bytes.
+    events = run["events"]
+    for cell_id in run["produced"]:
+        commit_at = [
+            i for i, (kind, cid) in enumerate(events)
+            if kind == "commit" and cid == cell_id
+        ]
+        release_at = [
+            i for i, (kind, cid) in enumerate(events)
+            if kind == "release" and cid == cell_id
+        ]
+        assert len(commit_at) == 1 and len(release_at) == 1, (cell_id, events)
+        assert commit_at[0] < release_at[0], (cell_id, events)
+    store = zrs.RunCellStore.open(store_dir, identity=None, read_only=True)
+    try:
+        for cell_id, digests in run["produced"].items():
+            payload = store.load_payload(cell_id)
+            assert _digest(payload["core"]["science_core"]) == digests["science"]
+            assert _digest(payload["patch"]["science"]) == digests["patch_science"]
+            assert _digest(payload["core"]["valid_mask_core"]) == digests["valid_mask"]
     finally:
         store.close()
 

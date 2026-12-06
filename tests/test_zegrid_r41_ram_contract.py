@@ -2,8 +2,8 @@
 
 Scope: :mod:`zemosaic.core.zegrid.ram_contract` ONLY. No product call site is
 touched. These tests pin the exact integer budgets, the immutable/auditable
-records, the bounded admission loop between the 80 % plan budget and the 90 %
-admission ceiling, and the no-growth replanning invariants.
+records, the bounded admission loop under the equal-margin (90 % PLAN == 90 %
+ADMIT, empty tolerance band) policy, and the no-growth replanning invariants.
 """
 
 from __future__ import annotations
@@ -90,10 +90,10 @@ class _Meter:
 # ---------------------------------------------------------------------------
 
 def test_budget_formulas_exact_integer():
-    assert rc.plan_budget_bytes(100) == (4 * 100) // 5 == 80
+    assert rc.plan_budget_bytes(100) == (9 * 100) // 10 == 90
     assert rc.admit_budget_bytes(100) == (9 * 100) // 10 == 90
     # odd / non-divisible values floor (never round up)
-    assert rc.plan_budget_bytes(101) == 80  # 404 // 5
+    assert rc.plan_budget_bytes(101) == 90  # 909 // 10
     assert rc.admit_budget_bytes(101) == 90  # 909 // 10
     assert rc.plan_budget_bytes(1) == 0
     assert rc.admit_budget_bytes(1) == 0
@@ -101,22 +101,23 @@ def test_budget_formulas_exact_integer():
 
 def test_budget_formulas_no_float_precision_on_huge_integers():
     huge = 10 ** 40 + 7
-    assert rc.plan_budget_bytes(huge) == (4 * huge) // 5
+    assert rc.plan_budget_bytes(huge) == (9 * huge) // 10
     assert rc.admit_budget_bytes(huge) == (9 * huge) // 10
     # integer arithmetic must NOT silently degrade to float
-    assert rc.plan_budget_bytes(huge) != int((4 * huge) / 5) or (4 * huge) % 5 == 0
+    assert rc.plan_budget_bytes(huge) != int((9 * huge) / 10) or (9 * huge) % 10 == 0
     # a value where float64 and int disagree
     tricky = 2 ** 61 + 1
-    assert rc.plan_budget_bytes(tricky) == (4 * tricky) // 5
+    assert rc.plan_budget_bytes(tricky) == (9 * tricky) // 10
     assert rc.admit_budget_bytes(tricky) == (9 * tricky) // 10
 
 
 def test_each_factor_applied_once_to_its_own_raw_observation():
     plan_obs = rc.Observation.plan(20 * GB)
-    admit_obs = rc.Observation.admit(18 * GB)
-    assert plan_obs.budget_bytes == 16 * GB
-    assert admit_obs.budget_bytes == (9 * 18 * GB) // 10  # 16.2 GiB, exact int
-    # NEVER 0.9 * B_plan
+    admit_obs = rc.Observation.admit(17 * GB)  # independent fresh raw (not coincident)
+    assert plan_obs.budget_bytes == 18 * GB  # (9*20GiB)//10
+    assert admit_obs.budget_bytes == (9 * 17 * GB) // 10  # 15.3 GiB, exact int
+    # The factor applies to the FRESH raw, never to B_plan (which would give
+    # 0.9 * 18 GiB = 16.2 GiB) and never squared.
     assert admit_obs.budget_bytes != (9 * plan_obs.budget_bytes) // 10
 
 
@@ -162,7 +163,7 @@ def test_records_are_frozen_and_json_safe():
     assert back["envelope"]["layout"] == [6, 4]
     assert back["envelope"]["aggregate_bytes"] == 16 * GB
     assert isinstance(back["observation"]["budget_bytes"], int)
-    assert back["envelope"]["factor_num"] == 4 and back["envelope"]["factor_den"] == 5
+    assert back["envelope"]["factor_num"] == 9 and back["envelope"]["factor_den"] == 10
     assert "factor" not in back["envelope"]  # L4: no serialized float factor
     assert "factor" not in back["observation"]
 
@@ -173,14 +174,14 @@ def test_observation_records_phase_factor_budget():
     assert (o.factor_num, o.factor_den) == (9, 10)
     assert o.raw_available_bytes == 1000 and o.budget_bytes == 900
     p = rc.Observation.plan(1000)
-    assert p.phase == rc.PHASE_PLAN and p.budget_bytes == 800
+    assert p.phase == rc.PHASE_PLAN and p.budget_bytes == 900
 
 
 # ---------------------------------------------------------------------------
 # 3. Admission controller: the 20 -> 18 / 17 GiB contract
 # ---------------------------------------------------------------------------
 
-def test_20gib_plan_admitted_unchanged_at_18gib_with_tolerance():
+def test_20gib_plan_admitted_unchanged_at_18gib():
     plan = _env(aggregate=16 * GB, raw=20 * GB)
     meter = _Meter(18 * GB)
 
@@ -190,12 +191,12 @@ def test_20gib_plan_admitted_unchanged_at_18gib_with_tolerance():
     out = rc.AdmissionController().run(plan, meter, rebuild)
     assert out.plan is plan
     assert out.replans == 0
-    assert out.tolerance is True  # 14.4 < 16 <= 16.2 GiB
+    assert out.tolerance is False  # equal margin: the 4/5..9/10 dead band is empty
     assert out.final_observation.raw_available_bytes == 18 * GB
     assert meter.calls == 2  # fresh admission observation + fresh launch observation
 
 
-def test_20gib_plan_misses_at_17gib_and_rebuilds_at_13_6_never_15_3():
+def test_20gib_plan_misses_at_17gib_and_rebuilds_at_15_3():
     plan = _env(aggregate=16 * GB, raw=20 * GB)
     meter = _Meter(17 * GB)
     seen = []
@@ -205,26 +206,27 @@ def test_20gib_plan_misses_at_17gib_and_rebuilds_at_13_6_never_15_3():
         return _env(aggregate=b_plan, raw=17 * GB)  # fits its own B_plan exactly
 
     out = rc.AdmissionController().run(plan, meter, rebuild)
-    assert seen == [(4 * 17 * GB) // 5]  # 13.6 GiB exactly
-    assert seen[0] == (4 * 17 * GB) // 5
-    assert seen[0] != (9 * 17 * GB) // 10  # NEVER the admission ceiling
+    # Under the equal-margin policy the fresh PLAN budget equals the fresh ADMIT
+    # budget: floor(9/10 * 17 GiB) = 15.3 GiB (never the retired 4/5 13.6 GiB,
+    # and never an extra 0.9 applied to the rebuilt budget).
+    assert seen == [(9 * 17 * GB) // 10]
+    assert seen[0] == (9 * 17 * GB) // 10
+    assert seen[0] != (4 * 17 * GB) // 5  # the retired 4/5 budget is gone
     assert out.replans == 1
-    assert out.tolerance is False  # 13.6 <= 13.6 -> no slack used
+    assert out.tolerance is False  # equal margin: empty dead band
     assert meter.calls == 3
     assert out.history[-1].aggregate_bytes == seen[0]
 
 
-def test_tolerance_true_false_and_exact_boundaries():
-    # raw=1000 -> B_plan=800, B_admit=900.
-    # tolerance TRUE iff 800 < aggregate <= 900.
+def test_tolerance_flag_is_false_at_all_boundaries():
+    # raw=1000 -> B_plan=B_admit=900 (equal margin). The dead band is empty, so
+    # requires_tolerance is always False below, at, and over the ceiling.
+    for aggregate in (800, 900, 901):
+        assert rc.requires_tolerance(aggregate, 1000) is False
     plan = _env(aggregate=900, raw=1000)
     out = rc.AdmissionController().run(plan, _Meter(1000), lambda *a: None)
-    assert out.tolerance is True  # exact ceiling accepted
+    assert out.tolerance is False  # exact ceiling accepted, no dead band
     assert out.replans == 0
-
-    plan2 = _env(aggregate=800, raw=1000)
-    out2 = rc.AdmissionController().run(plan2, _Meter(1000), lambda *a: None)
-    assert out2.tolerance is False  # exactly the plan budget -> no slack
 
 
 def test_one_byte_over_ceiling_triggers_replan():
@@ -237,8 +239,8 @@ def test_one_byte_over_ceiling_triggers_replan():
         return _env(aggregate=b_plan, raw=1000)
 
     out = rc.AdmissionController().run(plan, meter, rebuild)
-    assert seen == [800]  # rebuilt under the PLAN budget from the same raw obs
-    assert out.plan.aggregate_bytes == 800
+    assert seen == [900]  # rebuilt under the 9/10 PLAN budget from the same raw obs
+    assert out.plan.aggregate_bytes == 900
     assert out.replans == 1
 
 
@@ -383,8 +385,9 @@ def test_no_growth_rejects_pinned_geometry_mutation():
 
 
 def test_tolerance_flag_is_purely_descriptive():
-    # exactly B_admit -> admitted with the flag; one above -> NOT admitted.
-    assert rc.requires_tolerance(900, 1000) is True
+    # Equal margin (B_plan == B_admit): the tolerance band is empty, so the
+    # descriptive flag is always False and never changes the admission decision.
+    assert rc.requires_tolerance(900, 1000) is False
     assert rc.requires_tolerance(901, 1000) is False
     assert rc.requires_tolerance(800, 1000) is False
 
@@ -426,7 +429,7 @@ def test_feasible_concurrency_reduces_k_and_refuses_one_cell():
 # ---------------------------------------------------------------------------
 def _lying_run(candidate_factory):
     # initial aggregate 901 misses B_admit=900 -> a rebuild is requested with
-    # B_plan=800 from the SAME raw 1000.
+    # B_plan=900 from the SAME raw 1000.
     initial = _env(aggregate=901, raw=1000)
     meter = _Meter(1000)
 
@@ -438,13 +441,13 @@ def _lying_run(candidate_factory):
 
 def test_h1_accepts_a_truthful_rebuild():
     out = _lying_run(lambda b: _env(aggregate=b, raw=1000, budget=b))
-    assert out.plan.aggregate_bytes == 800
+    assert out.plan.aggregate_bytes == 900
     assert out.replans == 1
 
 
-def test_h1_rejects_aggregate_over_b_plan_but_within_admit():
-    # B_plan=800, B_admit=900: 801 is inside the admission ceiling but OVER the
-    # plan budget -> must FAIL, not bypass the 80 % budget.
+def test_h1_rejects_aggregate_over_b_plan():
+    # B_plan=B_admit=900 (equal margin): a rebuilt aggregate one byte over the
+    # plan budget must FAIL, never bypass the 9/10 budget.
     with pytest.raises(rc.InvalidEnvelope, match="B_plan"):
         _lying_run(lambda b: _env(aggregate=b + 1, raw=1000, budget=b))
 
@@ -456,7 +459,7 @@ def test_h1_rejects_aggregate_inconsistent_with_stack_cache():
 
 def test_h1_rejects_wrong_raw():
     with pytest.raises(rc.InvalidEnvelope, match="raw"):
-        # raw=1001 still floors to budget 800, so the mismatch is the RAW itself
+        # raw=1001 still floors to budget 900, so the mismatch is the RAW itself
         _lying_run(lambda b: _env(aggregate=b, raw=1001, budget=b))
 
 
@@ -468,7 +471,7 @@ def test_h1_rejects_wrong_budget():
 def test_h1_rejects_wrong_factor():
     with pytest.raises(rc.InvalidEnvelope, match="factor"):
         _lying_run(
-            lambda b: _env(aggregate=b, raw=1000, factor=(9, 10), budget=(9 * 1000) // 10)
+            lambda b: _env(aggregate=b, raw=1000, factor=(4, 5), budget=(4 * 1000) // 5)
         )
 
 
@@ -487,7 +490,7 @@ def test_h1_mismatch_raises_before_any_later_admission():
 
     with pytest.raises(rc.InvalidEnvelope):
         rc.AdmissionController().run(_env(aggregate=901, raw=1000), _Meter(1000), rebuild)
-    assert calls == [800]
+    assert calls == [900]
 
 
 # ---------------------------------------------------------------------------

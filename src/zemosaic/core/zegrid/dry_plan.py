@@ -39,7 +39,12 @@ from typing import Mapping, Sequence
 
 from . import scheduler as zsched
 from . import streaming as zstream
-from .ram_contract import PROCESS_BASELINE_BYTES
+from .ram_contract import (
+    PLAN_FACTOR_DEN,
+    PLAN_FACTOR_NUM,
+    PROCESS_BASELINE_BYTES,
+    plan_budget_bytes,
+)
 from .resource_envelope import (
     BACKEND_CPU,
     DEFAULT_MARGIN_DEN,
@@ -171,8 +176,8 @@ def _empty_report(spec: DryPlanSpec | None, refusal_class: str, detail: str) -> 
         "budget": {
             "raw_available_bytes": (None if raw is None else int(raw)),
             "plan_budget_bytes": (None if budget is None else int(budget)),
-            "factor_num": 4,
-            "factor_den": 5,
+            "factor_num": PLAN_FACTOR_NUM,
+            "factor_den": PLAN_FACTOR_DEN,
             "margin_num": int(DEFAULT_MARGIN_NUM),
             "margin_den": int(DEFAULT_MARGIN_DEN),
         },
@@ -233,7 +238,7 @@ def build_dry_plan(spec: DryPlanSpec) -> dict:
                              f"non-positive raw RAM observation {raw}")
 
     budget = (
-        (4 * raw) // 5
+        plan_budget_bytes(raw)
         if spec.plan_budget_bytes is None
         else _require_int(spec.plan_budget_bytes, "plan_budget_bytes")
     )
@@ -309,8 +314,8 @@ def build_dry_plan(spec: DryPlanSpec) -> dict:
         backend=BACKEND_CPU,
         budget_bytes=int(budget),
         raw_available_bytes=int(raw),
-        factor_num=4,
-        factor_den=5,
+        factor_num=PLAN_FACTOR_NUM,
+        factor_den=PLAN_FACTOR_DEN,
         cpu_logical=_require_int(spec.cpu_logical, "cpu_logical", minimum=1),
         units_total=len(cells),
         shared_bytes=int(PROCESS_BASELINE_BYTES),
@@ -505,8 +510,8 @@ def build_dry_plan(spec: DryPlanSpec) -> dict:
         "budget": {
             "raw_available_bytes": int(raw),
             "plan_budget_bytes": int(budget),
-            "factor_num": 4,
-            "factor_den": 5,
+            "factor_num": PLAN_FACTOR_NUM,
+            "factor_den": PLAN_FACTOR_DEN,
             "margin_num": int(DEFAULT_MARGIN_NUM),
             "margin_den": int(DEFAULT_MARGIN_DEN),
         },

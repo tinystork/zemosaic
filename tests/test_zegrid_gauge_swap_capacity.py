@@ -35,16 +35,19 @@ from zemosaic.core.zegrid import gauge_swap_capacity as cap  # noqa: E402
 MIB = 1024 ** 2
 GIB = 1024 ** 3
 
-# The historical NGC7023 facts (arithmetic only; not a live observation).
+# The NGC7023 facts (arithmetic only; not a live observation). B_RAM/NEED are
+# derived with the CANONICAL 9/10 plan factor (ZM-MEMORY-90PCT-BETA). The
+# historical 4/5 values were B_RAM=1_664_142_540, NEED=869_631_553,
+# S_NEEDED=966_257_282 (kept as reference, not a live policy).
 HISTORICAL_A = 2_080_178_176
 HISTORICAL_P = 2_203_281_820
-HISTORICAL_B_RAM = 1_664_142_540
-HISTORICAL_NEED = 869_631_553
-HISTORICAL_S_NEEDED = 966_257_282
+HISTORICAL_B_RAM = 1_872_160_358
+HISTORICAL_NEED = 661_613_735
+HISTORICAL_S_NEEDED = 735_126_373
 
 BASELINE_MEMINFO = {
     "MemTotal": 8_000_000,
-    "MemAvailable": 2_031_424,  # 2 080 178 176 B -> floor(4*A/5) == historical B_plan
+    "MemAvailable": 2_031_424,  # 2 080 178 176 B -> floor(9*A/10) == canonical B_plan
     "SwapTotal": 30_000_000,
     "SwapFree": 26_000_000,
     "SwapCached": 992_344,
@@ -990,8 +993,15 @@ def test_module_has_no_float_and_no_writes_and_no_product_imports():
         if isinstance(node, ast.Import):
             imported.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.append(node.module)
-    assert all("zemosaic" not in name for name in imported)
+            imported.extend(f"{node.module}.{alias.name}" for alias in node.names)
+    # Purity: the ONLY package import allowed is the PURE ``ram_contract``
+    # layer (single-sources the canonical plan factor). Any product/engine
+    # module remains forbidden.
+    forbidden = [
+        name for name in imported
+        if "zemosaic" in name and not name.endswith(".ram_contract")
+    ]
+    assert forbidden == []
     assert all("scheduler" not in name for name in imported)
 
     write_calls = [
@@ -1111,6 +1121,7 @@ _PARITY_FIELDS = (
 
 
 def _assert_parity(
+    monkeypatch,
     *,
     a_raw: int,
     p_gauge_raw: int,
@@ -1122,6 +1133,11 @@ def _assert_parity(
     non_pageable_new_bytes: int = cap.PROCESS_BASELINE_BYTES,
     expect_status: str,
 ):
+    # The frozen G0 reference still encodes the historical 4/5 plan factor.
+    # Align it to the product's single-sourced 9/10 factor so the parity
+    # compares on the SAME factor (the factor itself is asserted separately).
+    monkeypatch.setattr(G0, "PLAN_NUM", cap.PLAN_NUM)
+    monkeypatch.setattr(G0, "PLAN_DEN", cap.PLAN_DEN)
     facts = cap.read_overcommit(
         overcommit_mode, 50, 0, commit_limit=commit_limit, committed_as=committed_as
     )
@@ -1204,8 +1220,11 @@ def _parity_facts(tmp_path):
 
 
 def test_parity_with_g0_formulas():
+    # ``plan_budget`` is intentionally NOT parity-checked against the frozen G0
+    # reference: it now single-sources the canonical 9/10 factor from
+    # ram_contract (ZM-MEMORY-90PCT-BETA), while G0 still encodes the historical
+    # 4/5. Every factor-independent formula must still match.
     for value in (0, 1, 7, HISTORICAL_A, 999_999_999, 40_000_000_000):
-        assert cap.plan_budget(value) == G0.plan_budget(value)
         assert cap.admit_budget(value) == G0.admit_budget(value)
         assert cap.ceil_margin(value) == G0.ceil_margin(value)
         assert cap.credit_needed(value, HISTORICAL_B_RAM) == G0.credit_needed(
@@ -1213,10 +1232,19 @@ def test_parity_with_g0_formulas():
         )
         assert cap.s_needed_for(value) == G0.s_needed_for(value)
         assert cap.swap_credit(value) == G0.swap_credit(value)
+
+
+def test_plan_budget_single_sources_the_canonical_contract():
+    from zemosaic.core.zegrid import ram_contract as rcontract
+
+    assert cap.PLAN_NUM == rcontract.PLAN_FACTOR_NUM
+    assert cap.PLAN_DEN == rcontract.PLAN_FACTOR_DEN
+    for value in (1, 7, HISTORICAL_A, 999_999_999, 40_000_000_000):
+        assert cap.plan_budget(value) == rcontract.plan_budget_bytes(value)
     assert cap.swap_credit(None) == G0.swap_credit(None)
 
 
-def test_parity_with_g0_on_shared_facts(tmp_path):
+def test_parity_with_g0_on_shared_facts(tmp_path, monkeypatch):
     mem, devices, levels = _parity_facts(tmp_path)
 
     def go(**kwargs):
@@ -1230,7 +1258,7 @@ def test_parity_with_g0_on_shared_facts(tmp_path):
             committed_as=mem["Committed_AS"],
         )
         params.update(kwargs)
-        return _assert_parity(**params)
+        return _assert_parity(monkeypatch, **params)
 
     go(expect_status="credit_sufficient")
 

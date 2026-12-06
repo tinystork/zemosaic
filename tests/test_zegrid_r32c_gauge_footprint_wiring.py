@@ -262,7 +262,8 @@ def _wide_geometry_corpus():
 
 def _external_bundle(tmp_path, descs, canvas=None):
     canvas = zg.build_canvas(descs) if canvas is None else canvas
-    raw = 1280 * MIB  # B_plan = 1024 MiB
+    budget = 1024 * MIB  # TARGET B_plan (unchanged)
+    raw = (10 * budget + 8) // 9  # canonical 9/10 inverse: floor(9*raw/10) == budget
     with mock.patch.object(zz, "_STACK_STORAGE_PROFILE", "bounded"), mock.patch.object(
         zal, "ScientificFloors", _tiny_floors
     ), mock.patch.object(
@@ -279,7 +280,7 @@ def _external_bundle(tmp_path, descs, canvas=None):
             descs,
             None,
             raw_available_bytes=raw,
-            budget_bytes=(4 * raw) // 5,
+            budget_bytes=budget,
             cpu_count=8,
             cache_root=str(tmp_path / "cache"),
             force_external=True,
@@ -418,7 +419,8 @@ def _spy_source_polygon(monkeypatch):
 def _small_bundle(tmp_path, descs, *, pinned=None, model=None, footprints=None,
                   restored=None, canvas=None):
     canvas = zg.build_canvas(descs) if canvas is None else canvas
-    raw = 2 * GIB
+    budget = (4 * (2 * GIB)) // 5  # TARGET B_plan = 1717986918 (historical 4/5 value)
+    raw = (10 * budget + 8) // 9  # canonical 9/10 inverse: floor(9*raw/10) == budget
     with mock.patch.object(zz, "_STACK_STORAGE_PROFILE", "bounded"), mock.patch.object(
         zal, "ScientificFloors", _tiny_floors
     ), mock.patch.object(
@@ -435,7 +437,7 @@ def _small_bundle(tmp_path, descs, *, pinned=None, model=None, footprints=None,
             descs,
             footprints,
             raw_available_bytes=raw,
-            budget_bytes=(4 * raw) // 5,
+            budget_bytes=budget,
             cpu_count=8,
             cache_root=str(tmp_path / "cache"),
             pinned_layout=pinned,
@@ -543,7 +545,11 @@ def test_product_dense_to_bounded_retry_projects_exactly_n(tmp_path, monkeypatch
     canvas = zg.build_canvas(frames)
 
     budget = 4096 * MIB
-    raw = budget * zz.rcontract.PLAN_FACTOR_DEN // zz.rcontract.PLAN_FACTOR_NUM
+    # Canonical 9/10 INVERSE (ceil, not floor): the forward budget must equal target.
+    raw = (
+        budget * zz.rcontract.PLAN_FACTOR_DEN
+        + zz.rcontract.PLAN_FACTOR_NUM - 1
+    ) // zz.rcontract.PLAN_FACTOR_NUM
     monkeypatch.setattr(zal, "FITTED_MEMORY_MODEL", _HugeModel())
     monkeypatch.setattr(zz, "_estimate_streaming_bytes", _fake_stream_bytes)
     zz._storage_policy_reset(None)

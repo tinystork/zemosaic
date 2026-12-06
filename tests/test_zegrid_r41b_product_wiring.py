@@ -1,4 +1,4 @@
-"""ZM-ZEGRID-R41-B — product wiring of the host-RAM contract (80 % plan / 90 % admit).
+"""ZM-ZEGRID-R41-B — product wiring of the host-RAM contract (equal-margin 9/10).
 
 Covers the FOCUSED acceptance surface on the REAL product seam
 (``_build_execution_bundle`` / ``_run_single`` / ``run_zegrid_mode``), NOT on a
@@ -8,8 +8,8 @@ re-implementation:
    JOINT-FEASIBLE FINER Auto layout (planner evidence);
 * B  an impossible initial plan refuses BEFORE the gauge (spy proves the gauge
    was never called);
-* C  the 20 GiB plan admitted unchanged at 18 GiB (tolerance) and replanned under
-   13.6 GiB (never 15.3 GiB) at 17 GiB;
+* C  the 20 GiB plan admitted unchanged at 18 GiB (tolerance False) and replanned
+   under 15.3 GiB (== fresh ADMIT budget) at 17 GiB;
 * D  Auto never regrows; a pinned geometry is invariant (only tile/concurrency
    may shrink);
 * E  ``auto`` resolves on the FINAL admitted membership, before the R37 gate;
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -56,6 +57,7 @@ from zemosaic.core.zegrid import auto_layout as zal  # noqa: E402
 from zemosaic.core.zegrid import geometry as zg  # noqa: E402
 from zemosaic.core.zegrid import parallel as zpar  # noqa: E402
 from zemosaic.core.zegrid import ram_contract as rc  # noqa: E402
+from zemosaic.core.zegrid import scheduler as zsched  # noqa: E402
 
 MIB = 2 ** 20
 GB = 2 ** 30
@@ -265,16 +267,28 @@ def test_b_impossible_plan_refuses_before_the_gauge(tmp_path, monkeypatch):
         calls["gauge"] += 1
         raise AssertionError("the global gauge must NOT run when no bundle exists")
 
+    def _stack_spy(*a, **k):
+        calls["stack"] += 1
+        raise AssertionError("the cell stack must NOT run when no bundle exists")
+
     monkeypatch.setattr(zz.zphot, "compute_global_gauge", _gauge_spy)
+    monkeypatch.setattr(zz, "_consume_stack_cell", _stack_spy)
     # Real, positive RAM, but no bound can ever fit: every mode is infeasible.
     monkeypatch.setattr(zz, "available_memory_bytes", lambda: 4 * GB)
     monkeypatch.setattr(zal, "ScientificFloors", _tiny_floors)
     monkeypatch.setattr(zal, "FITTED_MEMORY_MODEL", _AreaModel(8 * GB))
     monkeypatch.setattr(zz, "_estimate_streaming_bytes", lambda *a, **k: 64 * GB)
 
-    with pytest.raises((zal.LayoutInfeasible, zpar.ModeInfeasible)):
+    with pytest.raises(RuntimeError) as excinfo:
         zz.run_zegrid_mode(str(inp), str(out))
+    # The public wrapper is a RuntimeError whose TYPED cause is the RAM refusal;
+    # the gauge/stack spies stay zero (no bundle -> no gauge/stack).
+    assert "R55-D2 active refused before the gauge/stack" in str(excinfo.value)
+    cause = excinfo.value.__cause__
+    assert isinstance(cause, zsched.PlanRefused), cause
+    assert cause.reason_code == "R55_REFUSE_HOST_RAM"
     assert calls["gauge"] == 0
+    assert calls["stack"] == 0
     assert not (out / "zegrid_manifest.json").exists()
 
 
@@ -295,11 +309,11 @@ def _env(aggregate, raw, *, layout=(6, 4), rank=24, cpu_tile=128, k=1):
     )
 
 
-def test_c_20gib_plan_admitted_at_18_and_replanned_under_13_6():
+def test_c_20gib_plan_admitted_at_18_and_replanned_under_15_3():
     plan = _env(16 * GB, 20 * GB)
 
     out = rc.AdmissionController().run(plan, lambda: 18 * GB, lambda *a: None)
-    assert out.replans == 0 and out.tolerance is True
+    assert out.replans == 0 and out.tolerance is False  # equal margin: empty band
     assert out.plan.aggregate_bytes == 16 * GB
 
     seen = []
@@ -309,8 +323,7 @@ def test_c_20gib_plan_admitted_at_18_and_replanned_under_13_6():
         return _env(b_plan, 17 * GB)
 
     out2 = rc.AdmissionController().run(plan, lambda: 17 * GB, rebuild)
-    assert seen == [(4 * 17 * GB) // 5]        # 13.6 GiB
-    assert (9 * 17 * GB) // 10 not in seen     # NEVER 15.3 GiB (0.9 * B_plan)
+    assert seen == [(9 * 17 * GB) // 10]  # 15.3 GiB (== fresh ADMIT budget)
     assert out2.replans == 1
 
 
@@ -342,16 +355,23 @@ def test_d2_pinned_geometry_is_invariant_or_refuses(monkeypatch):
     _neutralize_shared_reserve(monkeypatch)
     monkeypatch.setattr(zal, "ScientificFloors", _tiny_floors)
     monkeypatch.setattr(zal, "FITTED_MEMORY_MODEL", _FakeModel(10 ** 12))  # inmem fails
-    table = {128: 8000, 112: 7000, 96: 6000, 80: 5000, 64: 4000, 48: 3000, 32: 2000}
+    # Tile totals are in MiB so the real 340 MiB parent reserve (15 % margin) does
+    # not swamp the desired tile geometry; the DENSE stack still reduces K.
+    u = MIB
+    table = {128: 8000 * u, 112: 7000 * u, 96: 6000 * u, 80: 5000 * u,
+             64: 4000 * u, 48: 3000 * u, 32: 2000 * u}
     monkeypatch.setattr(zz, "_estimate_streaming_bytes",
                         lambda n, hw, tile=zz.STREAM_TILE_SIZE, channels=3:
-                        int(table.get(int(tile) if tile is not None else 128, 8000)))
+                        int(table.get(int(tile) if tile is not None else 128, 8000 * u)))
 
-    # (i) tile 128 does not fit B_plan=8000, tile 64 does -> SAME 2x2, smaller tile.
-    big = _bundle(canvas, descs, raw=10000, budget=8000, pinned_layout=(2, 2),
+    # (i) tile 128 fits B_plan=9200 MiB (raw 10223 MiB), tile 64 fits 4600 MiB
+    # (raw 5112 MiB) -> SAME 2x2, smaller tile.
+    big = _bundle(canvas, descs, raw=10223 * MIB,
+                  budget=rc.plan_budget_bytes(10223 * MIB), pinned_layout=(2, 2),
                   max_cells_in_flight=4)
     assert big.envelope.cpu_tile == 128
-    small = _bundle(canvas, descs, raw=5000, budget=4000, pinned_layout=(2, 2),
+    small = _bundle(canvas, descs, raw=5112 * MIB,
+                    budget=rc.plan_budget_bytes(5112 * MIB), pinned_layout=(2, 2),
                     max_cpu_tile=big.envelope.cpu_tile,
                     max_cells_in_flight=big.envelope.cells_in_flight)
     assert small.envelope.layout == (2, 2) == big.envelope.layout
@@ -361,7 +381,8 @@ def test_d2_pinned_geometry_is_invariant_or_refuses(monkeypatch):
 
     # (ii) no permitted tile fits -> quantitative refusal, geometry NEVER changes.
     with pytest.raises((zal.LayoutInfeasible, zpar.ModeInfeasible)) as exc:
-        _bundle(canvas, descs, raw=1000, budget=1000, pinned_layout=(2, 2))
+        _bundle(canvas, descs, raw=2500 * MIB,
+                budget=rc.plan_budget_bytes(2500 * MIB), pinned_layout=(2, 2))
     assert "2x2" in str(exc.value)
 
 
@@ -424,7 +445,7 @@ def test_i_preflight_and_runtime_agree_on_the_same_raw(tmp_path, monkeypatch):
 
     assert pf.report["available_bytes"] == pin
     assert pf.report["ram_budget_bytes"] == rc.plan_budget_bytes(pin)
-    assert pf.report["plan_factor"] == {"num": 4, "den": 5}
+    assert pf.report["plan_factor"] == {"num": 9, "den": 10}
     assert pf.report["admit_factor"] == {"num": 9, "den": 10}
     contract = pf.report["ram_contract"]
     assert contract["joint_plan"] is not None
@@ -513,9 +534,11 @@ def test_f_admitted_bundle_values_reach_the_executor(tmp_path, monkeypatch):
     seen = []
     real = zz.run_canonical_stack_streaming
 
-    def spy(provider, request, tile_size=None, fixed=None):
+    def spy(provider, request, tile_size=None, fixed=None, phase_profiler=None,
+            **kwargs):
         seen.append(int(tile_size) if tile_size is not None else None)
-        return real(provider, request, tile_size=tile_size, fixed=fixed)
+        return real(provider, request, tile_size=tile_size, fixed=fixed,
+                    phase_profiler=phase_profiler, **kwargs)
 
     monkeypatch.setattr(zz, "run_canonical_stack_streaming", spy)
     zz.run_zegrid_mode(str(inp), str(out))
@@ -524,7 +547,7 @@ def test_f_admitted_bundle_values_reach_the_executor(tmp_path, monkeypatch):
     pcd = m["per_cell_diagnostics"]
     contract = pcd["ram_contract"]
     assert contract["schema"] == "zemosaic-zegrid-r41-ram-contract-v1"
-    assert contract["plan_factor"] == {"num": 4, "den": 5}
+    assert contract["plan_factor"] == {"num": 9, "den": 10}
     assert contract["admit_factor"] == {"num": 9, "den": 10}
     assert contract["plan_observation"]["budget_bytes"] == rc.plan_budget_bytes(8 * GB)
     assert contract["replans"] >= 0
@@ -560,12 +583,13 @@ def test_ladder_reselects_non_monotone_tile_before_refusing(monkeypatch):
     _neutralize_shared_reserve(monkeypatch)
     monkeypatch.setattr(zal, "ScientificFloors", _tiny_floors)
     monkeypatch.setattr(zal, "FITTED_MEMORY_MODEL", _FakeModel(10 ** 12))
-    table = {128: 9000, 112: 9000, 96: 9000, 80: 9000,
-             64: 4000, 48: 9000, 32: 9000}   # NON-monotone: 48/32 are worse than 64
+    u = MIB
+    table = {128: 9000 * u, 112: 9000 * u, 96: 9000 * u, 80: 9000 * u,
+             64: 4000 * u, 48: 9000 * u, 32: 9000 * u}  # NON-monotone: 48/32 worse than 64
     monkeypatch.setattr(zz, "_estimate_streaming_bytes",
                         lambda n, hw, tile=zz.STREAM_TILE_SIZE, channels=3:
-                        int(table.get(int(tile) if tile is not None else 128, 9000)))
-    b = _bundle(canvas, descs, raw=5000, budget=4000)
+                        int(table.get(int(tile) if tile is not None else 128, 9000 * u)))
+    b = _bundle(canvas, descs, raw=5112 * MIB, budget=rc.plan_budget_bytes(5112 * MIB))
     assert b.envelope.cpu_tile == 64
     assert b.cpu_streaming["selected_tile_size"] == 64
     trials = {int(t["tile"]): t["fits"] for t in b.cpu_streaming["trials"]}
@@ -579,7 +603,7 @@ def test_ladder_reselects_non_monotone_tile_before_refusing(monkeypatch):
     _real_worst_64 = max(
         zz._estimate_streaming_bytes(n, hw, 64) for n, hw in _cells
     )
-    assert _real_worst_64 == 4000
+    assert _real_worst_64 == 4000 * u
     assert b.cpu_streaming["predicted_peak_bytes"] == _real_worst_64 != 0
     assert b.cpu_streaming["stream_bound_bytes"] == _real_worst_64
     # The standard trial schema is preserved (tile / bound_bytes / fits).
@@ -594,15 +618,51 @@ def test_ladder_pinned_cannot_recover_refuses_quantitatively(monkeypatch):
     _neutralize_shared_reserve(monkeypatch)
     monkeypatch.setattr(zal, "ScientificFloors", _tiny_floors)
     monkeypatch.setattr(zal, "FITTED_MEMORY_MODEL", _FakeModel(10 ** 12))
+    u = MIB
+    stream_bound = 9000 * u  # every ladder tile's constant stream bound
     monkeypatch.setattr(zz, "_estimate_streaming_bytes",
-                        lambda n, hw, tile=zz.STREAM_TILE_SIZE, channels=3: 9000)
+                        lambda n, hw, tile=zz.STREAM_TILE_SIZE, channels=3:
+                        stream_bound)
+    raw = 5000 * MIB
+    budget = rc.plan_budget_bytes(raw)
+    # Coherent 9/10 and independently scaled: the parent reserve ALONE fits the
+    # budget, but every ladder tile's margin-applied host peak does NOT (a
+    # positive gap proves the refusal is about the tile cost, not the reserve).
+    assert budget > rc.PROCESS_BASELINE_BYTES
+    assert (stream_bound * 115 + 99) // 100 > budget
     with pytest.raises((zal.LayoutInfeasible, zpar.ModeInfeasible)) as exc:
-        _bundle(canvas, descs, raw=5000, budget=4000, pinned_layout=(2, 2))
-    assert "MiB" in str(exc.value)
+        _bundle(canvas, descs, raw=raw, budget=budget, pinned_layout=(2, 2))
+
+    # Structured refusal facts (never just the message string).
+    refusal = exc.value.refusal
+    assert refusal["kind"] == "host_ram"
+    assert refusal["source"] == "pinned_joint_aggregate"
+    assert refusal["joint"]["reason_code"] == "R55_REFUSE_HOST_RAM"
+    # Actual reported budget equals the INDEPENDENT 9/10 literal (4500 MiB),
+    # not only the rc helper.
+    assert refusal["budget_bytes"] == (9 * raw) // 10 == 4500 * MIB
+
+    # Parse the actual detail: peak / margin / budget are the real reported numbers.
+    detail = refusal["joint"]["detail"]
+    m = re.search(
+        r"host peak (\d+) B with margin (\d+)/(\d+) exceeds budget (\d+) B",
+        detail,
+    )
+    assert m is not None, detail
+    peak = int(m.group(1))
+    margin_num, margin_den = int(m.group(2)), int(m.group(3))
+    reported_budget = int(m.group(4))
+    assert peak == stream_bound == 9000 * MIB
+    assert (margin_num, margin_den) == (15, 100)
+    assert reported_budget == budget == 4500 * MIB
+    # Independent ceiling margin + positive deficit.
+    margined = (peak * (margin_den + margin_num) + margin_den - 1) // margin_den
+    assert margined == 10852761600
+    assert margined - reported_budget == 6134169600 > 0
 
 
 # ---------------------------------------------------------------------------
-# H — GPU host pre-execution fallback + runtime GPU->CPU fresh 80/90
+# H — GPU host pre-execution fallback + runtime GPU->CPU fresh 9/10
 # ---------------------------------------------------------------------------
 
 def _gpu_on(monkeypatch, *, gpu_tile, vram=4 * GB):
@@ -622,14 +682,17 @@ def test_h_gpu_host_bound_pre_execution_fallback(monkeypatch):
     _neutralize_shared_reserve(monkeypatch)
     monkeypatch.setattr(zal, "ScientificFloors", _tiny_floors)
     monkeypatch.setattr(zal, "FITTED_MEMORY_MODEL", _FakeModel(10 ** 12))
-    table = {128: 4000, 112: 4000, 96: 4000, 80: 4000, 64: 4000, 48: 4000, 32: 4000}
-    table[48] = 90000            # the GPU's own tile busts...
-    table[32] = 90000            # ...and so does the only smaller GPU ladder tile
+    u = MIB
+    table = {128: 4000 * u, 112: 4000 * u, 96: 4000 * u, 80: 4000 * u,
+             64: 4000 * u, 48: 4000 * u, 32: 4000 * u}
+    table[48] = 90000 * u       # the GPU's own tile busts...
+    table[32] = 90000 * u       # ...and so does the only smaller GPU ladder tile
     monkeypatch.setattr(zz, "_estimate_streaming_bytes",
                         lambda n, hw, tile=zz.STREAM_TILE_SIZE, channels=3:
-                        int(table.get(int(tile) if tile is not None else 128, 90000)))
+                        int(table.get(int(tile) if tile is not None else 128, 90000 * u)))
     _gpu_on(monkeypatch, gpu_tile=48)
-    b = _bundle(canvas, descs, raw=5000, budget=4000, gpu_used=True,
+    b = _bundle(canvas, descs, raw=5112 * MIB,
+                budget=rc.plan_budget_bytes(5112 * MIB), gpu_used=True,
                 vram_budget_bytes=4 * GB)
     assert b.gpu_used is False
     assert b.envelope.backend == rc.BACKEND_CPU
@@ -638,16 +701,19 @@ def test_h_gpu_host_bound_pre_execution_fallback(monkeypatch):
     assert b.gpu_pre_execution_fallback["reason"] == "gpu_stream_host_ram_infeasible"
     # The CPU fallback bundle is fully planned (not a stale/second guess).
     assert b.plan["mode"] in ("stream", "inmem")
-    assert b.envelope.aggregate_bytes <= 4000
+    assert b.envelope.aggregate_bytes <= 4000 * u
 
 
-def test_h2_gpu_allowed_when_no_cpu_fallback_fits(monkeypatch):
-    """R36 F-M2 (D) restored: a feasible GPU plan is NOT aborted by an infeasible
-    CPU fallback — it is recorded, never raised.
+def test_h2_gpu_selected_and_cpu_fallback_never_aborts(monkeypatch):
+    """The GPU plan is selected and never aborted by the CPU fallback.
 
-    Construction: the REAL shared parent reserve is kept; the layout is admitted
-    via a CPU ladder tile that fits B_plan PER-CELL, but the JOINT CPU stack
-    aggregate (shared + bound) busts B_plan, while the GPU's own tile fits.
+    THIS fixture (fresh, same observation): shared parent reserve = 340 MiB,
+    CPU stream bound = 500 MiB, budget = plan_budget_bytes(1000 MiB) = 900 MiB.
+    The K-reduced CPU fallback fits (K=1 host peak 500 MiB, 15 % margin 575 MiB
+    <= 900 MiB), so the fallback is FEASIBLE and the GPU plan is still selected.
+    The production branch that keeps a GPU success with NO CPU fallback
+    (~11054/11837, later-pressure / frozen-GPU) is a SEPARATE case and is NOT
+    waived by this re-expression.
     """
     descs = _corpus()
     canvas = zg.build_canvas(descs)
@@ -667,9 +733,76 @@ def test_h2_gpu_allowed_when_no_cpu_fallback_fits(monkeypatch):
     assert b.gpu_used is True
     assert b.envelope.backend == rc.BACKEND_GPU
     assert b.cpu_fallback_info["applicable"] is True
+    assert b.cpu_fallback_info["feasible"] is True
+    assert b.cpu_fallback_plan is not None
+    assert b.cpu_fallback_tasks is not None
+
+
+def test_h3_gpu_kept_when_cpu_fallback_is_infeasible(monkeypatch):
+    """UNIT FAULT INJECTION: the GPU success with NO CPU fallback branch (R36 F-M2 D).
+
+    A REAL GPU plan succeeds via the real planner; only the SUBSEQUENT CPU fallback
+    calls are fault-injected to raise a marked ``ModeInfeasible``. The bundle must
+    KEEP the GPU plan and record the fallback as unavailable (feasible False, tile
+    None, reason=marker, plan/tasks None) rather than abort. This is NOT actual
+    later-pressure / frozen-GPU / physical-GPU validation.
+    """
+    descs = _corpus()
+    canvas = zg.build_canvas(descs)
+    _neutralize_workers_only(monkeypatch)
+    monkeypatch.setattr(zal, "ScientificFloors", _tiny_floors)
+    monkeypatch.setattr(zal, "FITTED_MEMORY_MODEL", _FakeModel(10 ** 12))  # inmem fails
+    mib = 1024 * 1024
+    table = {t: 500 * mib for t in zz.CPU_STREAMING_TILE_LADDER}
+    table[40] = 10 * mib           # the GPU's own tile is small
+    monkeypatch.setattr(zz, "_estimate_streaming_bytes",
+                        lambda n, hw, tile=zz.STREAM_TILE_SIZE, channels=3:
+                        int(table.get(int(tile) if tile is not None else 128, 500 * mib)))
+    _gpu_on(monkeypatch, gpu_tile=40)
+
+    marker = "injected CPU fallback refusal after successful real GPU plan"
+    real = zpar.plan_cell_concurrency
+    gpu_succeeded = {"flag": False}
+    calls = []  # {"gpu": bool, "real_success": bool, "injected": bool}
+
+    def wrapped(cell_bounds, cpu, ram_budget_bytes, *, gpu_backend=False, **kwargs):
+        rec = {"gpu": bool(gpu_backend), "real_success": False, "injected": False}
+        calls.append(rec)
+        if gpu_backend:
+            result = real(cell_bounds, cpu, ram_budget_bytes,
+                          gpu_backend=True, **kwargs)
+            gpu_succeeded["flag"] = True
+            rec["real_success"] = True
+            return result
+        if not gpu_succeeded["flag"]:
+            # Initial CPU/layout admission: delegate to the real planner.
+            return real(cell_bounds, cpu, ram_budget_bytes,
+                        gpu_backend=False, **kwargs)
+        # CPU fallback AFTER a successful GPU plan: inject the refusal.
+        rec["injected"] = True
+        raise zpar.ModeInfeasible(marker)
+
+    monkeypatch.setattr(zpar, "plan_cell_concurrency", wrapped)
+    raw = 1000 * mib
+    b = _bundle(canvas, descs, raw=raw, budget=rc.plan_budget_bytes(raw),
+                gpu_used=True, vram_budget_bytes=4 * GB)
+
+    assert b.gpu_used is True
+    assert b.envelope.backend == rc.BACKEND_GPU
+    assert b.cpu_fallback_info["applicable"] is True
     assert b.cpu_fallback_info["feasible"] is False
+    assert b.cpu_fallback_info["tile"] is None
+    assert b.cpu_fallback_info["reason"] == marker
+    assert b.cpu_fallback_info["used"] is False
     assert b.cpu_fallback_plan is None
     assert b.cpu_fallback_tasks is None
+
+    # A real GPU success occurred BEFORE the injected CPU fallback refusals.
+    gpu_ok = [i for i, c in enumerate(calls) if c["gpu"] and c["real_success"]]
+    cpu_refused = [i for i, c in enumerate(calls) if (not c["gpu"]) and c["injected"]]
+    assert len(gpu_ok) == 1, calls
+    assert len(cpu_refused) >= 1, calls
+    assert gpu_ok[0] < min(cpu_refused), calls
 
 
 # ---------------------------------------------------------------------------

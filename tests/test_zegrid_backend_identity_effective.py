@@ -430,10 +430,37 @@ def test_a_real_backend_switch_is_still_refused(tmp_path):
 
 
 def test_run_single_builds_both_identities_with_the_effective_backend():
+    import ast
+
     source = (
         REPO_ROOT / "src" / "zemosaic" / "zemosaic_zegrid_mode.py"
     ).read_text(encoding="utf-8")
-    assert source.count("effective_backend=_effective_backend") == 2
+    tree = ast.parse(source)
+    fn = next(
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_run_single"
+    )
+    # The TWO relevant durable-identity builds, each passing the resolved
+    # `_effective_backend` (a Name, never a literal / requested / gpu_used
+    # expression). Unrelated same-keyword consumers (the passive shadow
+    # observer) are not counted.
+    builds = []
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.Call):
+            continue
+        if not (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "_r55_build_run_store_identity"
+        ):
+            continue
+        kw = {k.arg: k.value for k in node.keywords}
+        assert "effective_backend" in kw, ast.dump(node)
+        value = kw["effective_backend"]
+        assert isinstance(value, ast.Name) and value.id == "_effective_backend", (
+            ast.dump(value)
+        )
+        builds.append(node)
+    assert len(builds) == 2, len(builds)
     # ZM-ZEGRID-HARDENING-PASS (H6): TWO documented resolutions, both required:
     # the pre-admission one (host-selected -> plan gate) and the post-admission
     # one (final executed value -> identity). They are equal on every resume

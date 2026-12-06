@@ -193,8 +193,9 @@ _CHANNELS_F32_PLANE_BYTES = 3 * 4   # the float32 RGB plane the task keeps
 # ZM-ZEGRID-R17 (R16-M1 fix): the production decision budgets on a FRACTION of the
 # available RAM so the workers' peak (which is on top of the main process and the
 # product) cannot exhaust the machine. The rule itself is unchanged; the caller
-# applies this headroom to the `available_bytes` it passes.
-RAM_SAFETY_FRACTION = 0.8
+# applies this headroom to the `available_bytes` it passes. The fraction is
+# SINGLE-SOURCED from the canonical 9/10 plan factor (ZM-MEMORY-90PCT-BETA).
+RAM_SAFETY_FRACTION = rcontract.PLAN_FACTOR_NUM / rcontract.PLAN_FACTOR_DEN  # 9/10
 
 
 def gauge_footprint_bytes(canvas_px: int) -> int:

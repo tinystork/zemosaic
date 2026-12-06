@@ -4393,7 +4393,7 @@ def _compute_phase5_vram_budget_bytes(
     reserve_mb = max(0, reserve_mb)
     frac_battery = _clamp_fraction(cfg.get("phase5_vram_frac_battery"), 0.25)
     frac_hybrid = _clamp_fraction(cfg.get("phase5_vram_frac_hybrid_ac"), 0.60)
-    frac_ac = _clamp_fraction(cfg.get("phase5_vram_frac_ac"), 0.80)
+    frac_ac = _clamp_fraction(cfg.get("phase5_vram_frac_ac"), 0.90)
     hard_cap_mb = _coerce_int(cfg.get("phase5_vram_hard_cap_mb"), 0)
     hard_cap_bytes = hard_cap_mb * 1024 * 1024 if hard_cap_mb > 0 else None
 

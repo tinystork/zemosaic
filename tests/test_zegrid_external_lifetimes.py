@@ -473,17 +473,61 @@ def test_simulated_gpu_fallback_sticky_and_sink_rollback(tmp_path, monkeypatch):
 
     # Let the request say "gpu" and let the resolver accept it; the real CuPy
     # kernel is never reached because the first GPU call is the injected OOM.
+    # The point-of-use VRAM probe is a control-only snapshot so the REAL
+    # point-of-use validator passes and the GPU reduce branch is reached.
     monkeypatch.setattr(xstream, "_resolve_backend", lambda token: str(token))
+    monkeypatch.setattr(xstream, "probe_gpu_backend", lambda: {
+        "available": True,
+        "device": "control-only-no-device",
+        "cupy_version": "control-only",
+        "vram_total_bytes": 8 * 2 ** 30,
+        "vram_free_bytes": 4 * 2 ** 30,
+        "reason": None,
+    })
     armed = {"oom": True}
     real_reduce = xstream.reduce_spooled_tile
     gpu_calls: list[str] = []
+    rollback_witness: list[tuple[int, int]] = []
+    gpu_tile_object = {}
+    prewrite_checkpoint = {}
+    replay_observed: list[bool] = []
 
     def _fake(tile, p1, request, *, column_batch, rejection_sink=None,
               rejection_mask=None, backend="cpu", block_probe=None):
         gpu_calls.append(str(backend))
         if backend == "gpu" and armed["oom"]:
             armed["oom"] = False
+            gpu_tile_object["tile"] = tile
+            if rejection_sink is not None:
+                prewrite_checkpoint["snap"] = rejection_sink.checkpoint()
+                before = int(rejection_sink.true_count)
+                writes_before = int(rejection_sink.writes)
+                # A legitimate partial bool block write BEFORE the OOM: the
+                # counters must increase, then be rolled back on the CPU replay.
+                n = len(frames)
+                rejection_sink[
+                    (slice(None), slice(0, 1), slice(0, 1), slice(None))
+                ] = np.ones((n, 1, 1, 3), dtype=bool)
+                after = int(rejection_sink.true_count)
+                writes_after = int(rejection_sink.writes)
+                rollback_witness.append((before, after))
+                assert after > before, "the injected sink write must increase the count"
+                assert writes_after > writes_before, (
+                    "the injected sink write must increase writes"
+                )
             raise _FakeCupyOOM("simulated device OOM during reduction")
+        if backend == "cpu" and "tile" in gpu_tile_object and not replay_observed:
+            # First CPU replay of the SAME tile: the handle is identical and the
+            # sink is FULLY restored to the pre-write checkpoint (all counters).
+            assert tile is gpu_tile_object["tile"], (
+                "the CPU replay must re-reduce the SAME tile handle"
+            )
+            if rejection_sink is not None and "snap" in prewrite_checkpoint:
+                assert rejection_sink.checkpoint() == prewrite_checkpoint["snap"], (
+                    "the sink must be fully restored to the pre-write checkpoint "
+                    "before the CPU replay"
+                )
+            replay_observed.append(True)
         return real_reduce(
             tile, p1, request,
             column_batch=column_batch,
@@ -523,3 +567,9 @@ def test_simulated_gpu_fallback_sticky_and_sink_rollback(tmp_path, monkeypatch):
     assert set(gpu_calls[1:]) == {"cpu"}
     assert fallback_out["fallback_count"] == 1
     assert fallback_out["requested_backend"] == "gpu"
+    # The injected sink write really happened (counter increased), and the
+    # rollback restored the checkpoint so the replayed tile is counted once.
+    assert rollback_witness, "the OOM must fire after a real sink write"
+    before, after = rollback_witness[0]
+    assert after > before, "the injected sink write must increase the count"
+    assert replay_observed, "the first CPU replay must be observed (same tile + restored sink)"

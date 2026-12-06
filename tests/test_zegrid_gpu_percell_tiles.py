@@ -1078,6 +1078,25 @@ def _current_pointers(out):
     return sorted((Path(out) / zpub.PUBLICATION_DIRNAME).glob("*/CURRENT.json"))
 
 
+def _load_shadow_events(out):
+    """Load the passive shadow_contract events (chronological, ts_mono)."""
+    rows = []
+    root = Path(out) / "deep-telemetry"
+    if not root.is_dir():
+        return rows
+    for attempt in sorted(root.glob("attempt-*")):
+        for p in sorted(attempt.glob("events*.jsonl")):
+            for line in p.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if rec.get("event") == "shadow_contract":
+                    rows.append(rec)
+    rows.sort(key=lambda r: r.get("ts_mono", 0.0))
+    return rows
+
+
 def _committed_percell_tiles(store):
     """The executed per-Cell tile recorded on every durable commit."""
     tiles = {}
@@ -1126,6 +1145,10 @@ def test_heterogeneous_percell_finalization_publishes_reference_and_tiles(
     from zemosaic.core.zegrid import run_publication as zpub
     from zemosaic.core.zegrid import scheduler as zsched
 
+    # Rework-9 F3: enable the passive shadow observer for THIS SAME run so we
+    # can assert the real producer-wiring (ADMIT/RUN per-cell identity/scope).
+    monkeypatch.setenv("ZEMOSAIC_SHADOW_CONTRACT", "1")
+    monkeypatch.setenv("ZEMOSAIC_DEEP_TELEMETRY", "1")
     out, store = _hetero_percell_run(tmp_path, monkeypatch)
 
     state = zres.read_state(store)
@@ -1221,6 +1244,36 @@ def test_heterogeneous_percell_finalization_publishes_reference_and_tiles(
             envelope=obj["envelope"],
             tile_ladder=obj["ladder"],
         )
+
+    # Rework-9 F3: the passive shadow observer ran through the REAL producer
+    # wiring. Assert per-cell ADMIT/RUN identity/scope continuity (this is the
+    # regression the manually-seeded helper test cannot prove).
+    shadow_rows = _load_shadow_events(out)
+    admit_rows = [
+        r["data"] for r in shadow_rows if r["data"].get("phase") == "ADMIT"
+    ]
+    run_rows = [
+        r["data"] for r in shadow_rows if r["data"].get("phase") == "RUN"
+    ]
+    assert len(admit_rows) == 9, len(admit_rows)
+    assert len(run_rows) == 9, len(run_rows)
+    by_cell_admit = {r["cell_id"]: r for r in admit_rows}
+    by_cell_run = {r["cell_id"]: r for r in run_rows}
+    assert set(by_cell_admit) == set(by_cell_run) == set(tiles)
+    for cid, admit in by_cell_admit.items():
+        run = by_cell_run[cid]
+        # Same cell/context identity, ADMIT source phase/revision, per-cell scope.
+        assert run["context_id"] == admit["context_id"]
+        assert run["source_phase"] == admit["phase"] == "ADMIT"
+        assert run["source_revision"] == admit["revision"] == 0
+        assert admit["vram_scope"] == "per_cell"
+        assert run["vram_scope"] == "per_cell"
+        # RUN V0 reference equals the ADMIT per-cell workspace (immutable).
+        assert run["current_vram_reservation_bytes"] == admit[
+            "current_vram_reservation_bytes"
+        ]
+        # The fresh RUN device workspace stays separate (V0 not overwritten).
+        assert "run_vram_reservation_bytes" in run
 
 
 def test_complete_durable_replay_publishes_frozen_percell_truth(

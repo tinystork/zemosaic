@@ -640,7 +640,7 @@ def test_credit_not_applicable_for_gpu_gauge():
          adm.REASON_CREDIT_UNKNOWN_CAPACITY, "credit_decision_missing"),
         (lambda: _capacity_decision(swap_free=512 * MIB),
          adm.REASON_CREDIT_SWAP_BELOW_MINIMUM, "effective_swap_below_minimum"),
-        (lambda: _capacity_decision(swap_free=3 * GIB),
+        (lambda: _capacity_decision(swap_free=2 * GIB),
          adm.REASON_CREDIT_INSUFFICIENT, "credit_below_credit_needed"),
         (lambda: _capacity_decision(
             overcommit_mode=2, commit_limit=1 * GIB, committed_as=0),

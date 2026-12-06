@@ -49,3 +49,13 @@ def test_phase5_budget_keeps_plan_cap_on_battery():
     assert budget_bytes == 128 * MB
     assert meta["fraction"] == 0.25
     assert "plan_cap" in meta["reasons"]
+
+
+def test_phase5_ac_fraction_user_override_is_preserved():
+    """An explicit lower AC fraction override is preserved, never forced to 90 %."""
+    ctx = _make_ctx(power_plugged=True, on_battery=False, is_hybrid=False)
+    budget_bytes, meta = zw._compute_phase5_vram_budget_bytes(
+        ctx, {"phase5_vram_frac_ac": 0.70}, False
+    )
+    assert meta["fraction"] == 0.70
+    assert budget_bytes > 0

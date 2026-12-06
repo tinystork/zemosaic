@@ -539,7 +539,7 @@ def _make_tan(i, h, w, scale, ra_step, source_path):
 
 @pytest.fixture
 def bundle_env(tmp_path, monkeypatch):
-    """Tile 128 needs 128 MiB, tile 64 needs 64 MiB; geometry is pinned."""
+    """Tile 128 needs 128 decimal MB, tile 64 needs 64 decimal MB; geometry is pinned."""
     monkeypatch.setattr(zal, "ScientificFloors", _tiny_floors)
     monkeypatch.setattr(zal, "FITTED_MEMORY_MODEL", _HugeInmem())
     monkeypatch.setattr(
@@ -566,8 +566,8 @@ def bundle_env(tmp_path, monkeypatch):
     return SimpleNamespace(descs=descs, canvas=canvas)
 
 
-RAW_HIGH = 375_000_000  # plan budget 300 MB -> tile 128 fits
-RAW_LOW = 93_750_000    # plan budget 75 MB -> tile 128 refused
+RAW_HIGH = 375_000_000  # 9/10 plan budget 337.5 MB -> tile 128 fits
+RAW_LOW = 93_750_000    # 9/10 plan budget 84.375 MB -> tile 128 refused
 
 
 def _bundle(env, *, raw, frozen=None, gpu_used=False, vram=None):
@@ -576,7 +576,7 @@ def _bundle(env, *, raw, frozen=None, gpu_used=False, vram=None):
         env.descs,
         None,
         raw_available_bytes=int(raw),
-        budget_bytes=(4 * int(raw)) // 5,
+        budget_bytes=rcontract.plan_budget_bytes(raw),
         pinned_layout=(2, 2),
         halo_px=4,
         cpu_count=4,
@@ -616,8 +616,8 @@ def test_reduced_ram_frozen_ram_tile_emits_capacity_refusal(bundle_env):
     assert exc.frozen_backend == "cpu"
     assert exc.frozen_tile_px == 128
     assert exc.required_bytes == 128_000_000
-    assert exc.available_bytes == 75_000_000
-    assert exc.deficit_bytes == 53_000_000
+    assert exc.available_bytes == (9 * RAW_LOW) // 10
+    assert exc.deficit_bytes == 128_000_000 - (9 * RAW_LOW) // 10
     assert "frozen tile_px=128" in message
     assert "backend=cpu" in message
     assert "class=ram_tile" in message

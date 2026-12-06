@@ -46,7 +46,10 @@ CELLS = tuple(f"r0000c{i:04d}" for i in range(10))
 FRAMES = tuple(f"f{i}" for i in range(12))
 
 A_RAW = 10 * GIB
-B_RAM = (4 * A_RAW) // 5  # 8 GiB: the bundle's own 4/5 plan budget
+# B_RAM is the canonical 90 % plan budget (floor(9*A/10) = 9 GiB). The whole
+# file is aligned to the 9/10 factor so the credit evaluator's B_ram matches
+# the engine's plan budget by construction (ZM-MEMORY-90PCT-BETA + T17 rework).
+B_RAM = (9 * A_RAW) // 10  # 9 GiB
 
 
 # ---------------------------------------------------------------------------
@@ -123,8 +126,8 @@ def _host():
     return renv.HostEnvelope(
         observation_source="test.available_bytes",
         raw_available_bytes=A_RAW,
-        factor_num=4,
-        factor_den=5,
+        factor_num=9,
+        factor_den=10,
         budget_bytes=B_RAM,
         reserve_bytes=0,
         process_baseline_bytes=100,
@@ -209,8 +212,8 @@ def _ctx(**overrides):
         backend=renv.BACKEND_CPU,
         budget_bytes=B_RAM,
         raw_available_bytes=A_RAW,
-        factor_num=4,
-        factor_den=5,
+        factor_num=9,
+        factor_den=10,
         cpu_logical=8,
         units_total=len(CELLS),
         shared_bytes=340 * MIB,
@@ -665,8 +668,8 @@ def test_m1_ram_contract_diagnostics_publish_the_effective_value():
     def _bundle(gauge_workers):
         envelope = SimpleNamespace(
             raw_available_bytes=A_RAW,
-            factor_num=4,
-            factor_den=5,
+            factor_num=9,
+            factor_den=10,
             budget_bytes=B_RAM,
             layout=(2, 2),
             shared_bytes=0,
@@ -794,8 +797,8 @@ def test_g4_ram_contract_helper_publishes_the_whole_o1_observation():
 
     envelope = SimpleNamespace(
         raw_available_bytes=A_RAW,
-        factor_num=4,
-        factor_den=5,
+        factor_num=9,
+        factor_den=10,
         budget_bytes=B_RAM,
         layout=(2, 2),
         shared_bytes=0,
@@ -1239,6 +1242,80 @@ def test_external_decide_credits_the_gauge_and_keeps_the_external_stack_ram_only
     assert stack.credit_applied is False
     assert stack.ceiling_bytes == B_RAM
     assert stack.admitted is True
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_factor_drift_mismatch_fails_closed_to_ram_only_not_invalid_credit(
+    tmp_path, monkeypatch, external
+):
+    """Routing hardening: a plan-factor drift (credit B_ram != bundle budget)
+    must fail closed to a typed PlanRefused (RAM-only) on BOTH paths, never
+    rebuild a mismatched credit and raise InvalidCredit.
+    """
+    import os as os_mod
+
+    from zemosaic import zemosaic_zegrid_mode as zz
+    from zemosaic.core.zegrid import auto_layout as zal
+    from zemosaic.core.zegrid import geometry as zg
+    from zemosaic.core.zegrid import parallel as zpar
+
+    descs = _tiny_corpus()
+    canvas = zg.build_canvas(descs)
+    floors = zal.ScientificFloors
+    monkeypatch.setattr(
+        zal,
+        "ScientificFloors",
+        lambda *_a, **_k: floors(
+            min_patch_area_px=1,
+            min_contributors=1,
+            max_halo_overhead=1e9,
+        ),
+    )
+    monkeypatch.setattr(
+        zz, "_STACK_STORAGE_PROFILE", "bounded" if external else "dense"
+    )
+    monkeypatch.setattr(zpar, "_PER_WORKER_BASELINE_BYTES", 0)
+    monkeypatch.setattr(zpar, "_CACHE_PER_WORKER_FOOTPRINT_BYTES", 0)
+    monkeypatch.setattr(zpar, "cache_footprint_bytes", lambda px: 0)
+    monkeypatch.setattr(os_mod, "cpu_count", lambda: 3)
+    monkeypatch.setattr(zal, "FITTED_MEMORY_MODEL", _FakeModel(100 * MIB))
+    monkeypatch.setattr(
+        zz,
+        "_estimate_streaming_bytes",
+        lambda n, hw, tile=zz.STREAM_TILE_SIZE, channels=3, **kw: 100 * MIB,
+    )
+    monkeypatch.setattr(
+        zz, "_bundle_gauge_footprint_bytes", lambda bundle, canvas_px: 9 * GIB
+    )
+    # Simulate a plan-factor drift: the credit evaluator regresses to 4/5 while
+    # the engine envelope stays 9/10, so decision_for_bundle fails closed.
+    monkeypatch.setattr(cap, "PLAN_NUM", 4)
+    monkeypatch.setattr(cap, "PLAN_DEN", 5)
+
+    bundle = zz._build_execution_bundle(
+        canvas,
+        descs,
+        None,
+        raw_available_bytes=A_RAW,
+        budget_bytes=B_RAM,
+        cpu_count=8,
+        cache_root=str(tmp_path / "cache"),
+        force_external=bool(external),
+    )
+    kwargs = dict(
+        bundle=bundle,
+        cell_ctxs=bundle.cell_ctxs,
+        canvas=canvas,
+        halo_px=8,
+        cache_root=tmp_path,
+        output_dir=tmp_path,
+        frame_ids=[d.frame_id.logical_path for d in descs],
+    )
+    # The mismatched decision is never rebuilt into a credit: the gauge cannot
+    # fit B_ram RAM-only, so the engine surfaces a typed PlanRefused (never
+    # InvalidCredit).
+    with pytest.raises(zs.PlanRefused):
+        zz._r55_active_decide(**kwargs, gauge_credit=_session())
 
 
 def test_external_stack_over_b_ram_is_refused_even_with_gauge_credit():

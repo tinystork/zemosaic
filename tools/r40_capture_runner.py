@@ -195,6 +195,7 @@ def _load_core():
 _DRIVE_ABSOLUTE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _UNC_RE = re.compile(r"^\\\\[^\\]+\\")
 _FILE_URI_RE = re.compile(r"^file://", re.IGNORECASE)
+_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def _has_traversal(raw: str) -> bool:
@@ -219,34 +220,87 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _is_valid_git_ref_name(ref: str) -> bool:
+    """Bounded validation of a symbolic-HEAD git ref name (``refs/...`` only).
+
+    Mirrors the relevant ``git check-ref-format`` rules: a symbolic HEAD ref is a
+    full ref name, so it must start with ``refs/``; it must not be an absolute
+    path, must not traverse upward (``..``) or carry dot/backslash/whitespace/
+    control components, and must not contain git's forbidden punctuation. This is
+    validated BEFORE any file lookup so a malformed HEAD can never read outside
+    the git dir.
+    """
+    if not ref or not ref.startswith("refs/"):
+        return False
+    if ".." in ref or "//" in ref or ref.endswith(("/", ".")) or "@{" in ref:
+        return False
+    for ch in ref:
+        o = ord(ch)
+        if o < 32 or o == 127 or ch in " ~^:?*[\\":
+            return False
+    for comp in ref.split("/"):
+        if not comp or comp.startswith(".") or comp.endswith(".lock"):
+            return False
+    return True
+
+
 def _git_head(repo_root: Path) -> str | None:
-    """Best-effort HEAD sha WITHOUT invoking a subprocess (mirrors R37-E)."""
+    """Best-effort HEAD sha WITHOUT invoking a subprocess (mirrors R37-E).
+
+    Resolves ordinary checkouts (``.git`` directory), submodule pointer files
+    (``.git`` -> a full git dir) and linked worktrees (``.git`` -> per-worktree
+    gitdir -> common git dir). Returns a genuine 40-hex SHA only; a missing or
+    malformed HEAD/ref resolves to ``None`` so the caller fails closed.
+    """
     try:
         git = repo_root / ".git"
         if git.is_file():  # worktree / submodule pointer file
             text = git.read_text(encoding="utf-8").strip()
-            if text.lower().startswith("gitdir:"):
-                target = Path(text.split(":", 1)[1].strip())
-                if not target.is_absolute():
-                    target = git.parent / target
-                git = target
+            if not text.lower().startswith("gitdir:"):
+                return None
+            target = Path(text.split(":", 1)[1].strip())
+            if not target.is_absolute():
+                target = git.parent / target
+            git = target
+
         head = (git / "HEAD").read_text(encoding="utf-8").strip()
-        if head.startswith("ref:"):
-            ref = head.split(" ", 1)[1].strip()
-            ref_file = git / ref
-            if ref_file.is_file():
-                return ref_file.read_text(encoding="utf-8").strip()
-            packed = git / "packed-refs"
-            if packed.is_file():
-                for line in packed.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if not line or line.startswith(("#", "^")):
-                        continue
-                    sha, _, name = line.partition(" ")
-                    if name.strip() == ref:
-                        return sha.strip()
+        if not head.startswith("ref:"):
+            # detached HEAD: the HEAD file holds the sha directly
+            return head if _HEX_SHA_RE.match(head) else None
+
+        ref = head[4:].strip()
+        if not _is_valid_git_ref_name(ref):
             return None
-        return head
+
+        # In a linked worktree the branch/tag refs and packed-refs live in the
+        # COMMON git dir; only per-worktree refs (e.g. refs/bisect/*) live in the
+        # worktree gitdir. Resolve the common dir and search both, loose first.
+        common = git
+        commondir_file = git / "commondir"
+        if commondir_file.is_file():
+            rel = commondir_file.read_text(encoding="utf-8").strip()
+            if rel:
+                target = Path(rel)
+                common = target if target.is_absolute() else git / target
+
+        for base in (git, common):
+            ref_file = base / ref
+            if ref_file.is_file():
+                sha = ref_file.read_text(encoding="utf-8").strip()
+                return sha if _HEX_SHA_RE.match(sha) else None
+
+        for base in (common, git):
+            packed = base / "packed-refs"
+            if not packed.is_file():
+                continue
+            for line in packed.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith(("#", "^")):
+                    continue
+                sha, _, name = line.partition(" ")
+                if name.strip() == ref:
+                    return sha if _HEX_SHA_RE.match(sha) else None
+        return None
     except Exception:
         return None
 

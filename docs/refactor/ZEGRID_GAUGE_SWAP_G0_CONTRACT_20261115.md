@@ -13,6 +13,23 @@
 
 ---
 
+## 0. ADDENDUM — ZM-MEMORY-90PCT-BETA (2026-11-16)
+
+Le facteur de plan `B_ram` de ce contrat a été **aligné sur 90 %** par la mission
+`ZM-MEMORY-90PCT-BETA` puis réconcilié (mission `ZM-TEST-GATES-20261206`, T17) :
+`B_ram = floor(9*A/10)` (au lieu de `floor(4*A/5)`), **single-source** depuis
+`ram_contract.plan_budget_bytes`, désormais égal à `B_admit`. Le crédit swap reste
+`floor(9*S_effectif/10)`, la marge unique 15 % reste inchangée, aucune double
+marge/réservation ni financement des stacks n'est introduit.
+
+- La table de notation ci-dessous conserve `floor(4*A/5)` comme **valeur
+  historique** (pré-90 %) ; ce n'est plus le facteur actif.
+- L'outil de référence gelé `tools/zegrid_gauge_swap/g0_capacity.py` reste
+  archivé en 4/5. Les vecteurs HISTORICAL des tests sont recalculés à 9/10
+  depuis les mêmes faits historiques ; les anciennes valeurs 4/5 restent
+  indiquées en commentaire. La parité produit/G0 est vérifiée à facteur de
+  plan identique (9/10), avec un oracle arithmétique indépendant pour ce facteur.
+
 ## 0. Résumé exécutif — ce que G0 ferme
 
 1. **Formule** : crédit uniquement pour le groupe d'overlap singleton `gauge` **compute**,

@@ -307,10 +307,10 @@ def auto_tune_parallel_plan(
         0.9,
     )
     target_gpu_fraction = _clamp(
-        _extract_config(cfg, "parallel_gpu_vram_fraction", 0.8),
+        _extract_config(cfg, "parallel_gpu_vram_fraction", 0.9),
         0.1,
         0.9,
-        0.8,
+        0.9,
     )
     max_cpu_workers = _safe_int(_extract_config(cfg, "parallel_max_cpu_workers", 0), 0)
 
@@ -357,6 +357,8 @@ def auto_tune_parallel_plan(
         gpu_baseline = gpu_total or gpu_free
         if gpu_baseline:
             # Use VRAM total as the main budget, but still respect current free memory to stay safe.
+            # The existing operation headroom is separate from the configured
+            # ceiling: a default 0.9 fraction yields 0.81 of total VRAM here.
             gpu_budget_total = gpu_baseline * target_gpu_fraction * 0.9
             if gpu_free:
                 gpu_budget_total = min(gpu_budget_total, gpu_free * 0.98)

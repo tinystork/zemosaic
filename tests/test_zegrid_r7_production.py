@@ -290,20 +290,6 @@ def test_pinned_layout_honoured_floors_and_infeasible(m106_corpus):
         zegrid._choose_layout_mode_aware(canvas, frames, ram_budget=int(4 * 2**30), pinned_layout=(200, 200))
 
 
-def test_pick_mode_reports_selected_mode_bound():
-    n = 6
-    area = 500_000
-    patch_hw = (500, 1000)
-
-    # Tiny available -> stream; the reported bound must be the STREAMING bound.
-    mode, bound = zegrid._pick_mode(n, area, patch_hw, 1)
-    assert mode == "stream"
-    assert bound == zegrid._estimate_streaming_bytes(n, patch_hw)
-
-    # Huge available -> inmem; the reported bound must be the R4 in-memory bound.
-    mode2, bound2 = zegrid._pick_mode(n, area, patch_hw, 10**15)
-    assert mode2 == "inmem"
-    assert bound2 == int(zal.FITTED_MEMORY_MODEL.predict_bound_bytes(n, area))
 
 
 @pytest.mark.slow

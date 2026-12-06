@@ -189,6 +189,35 @@ def test_external_caller_publishes_gpu_fallback(tmp_path, monkeypatch):
             backend=backend,
         )
 
+    # HARDWARE-SIMULATED GPU boundary (CPU-only CI): the real caller must reach
+    # the GPU reduce branch (where the injected OOM fires) WITHOUT a physical CUDA
+    # device and WITHOUT importing CuPy. Two availability gates are supplied at
+    # their existing external-stream boundaries:
+    #   1. `_resolve_backend` — accept the requested "gpu" token (resolution);
+    #   2. the point-of-use VRAM probe — a valid "control-only" snapshot.
+    # No GPU kernel ever runs: the OOM is raised at the reduce boundary and the
+    # CPU re-reduce is the REAL NumPy path. This is a hardware-simulated OOM
+    # boundary, NOT a claim of physical GPU qualification.
+    real_resolve_backend = zz.zext._resolve_backend
+
+    def _simulated_resolve_backend(backend):
+        if isinstance(backend, str) and backend.strip().lower() == "gpu":
+            return "gpu"
+        return real_resolve_backend(backend)
+
+    monkeypatch.setattr(zz.zext, "_resolve_backend", _simulated_resolve_backend)
+    monkeypatch.setattr(
+        zz.zext,
+        "probe_gpu_backend",
+        lambda: {
+            "available": True,
+            "device": "control-only-no-device",
+            "cupy_version": "14.1.1",
+            "vram_total_bytes": 8 * 2 ** 30,
+            "vram_free_bytes": 4 * 2 ** 30,
+            "reason": None,
+        },
+    )
     monkeypatch.setattr(zz.zext, "reduce_spooled_tile", _always_oom)
     expected_tiles = len(
         list(zz.zext._iter_tiles(patch.patch_shape_hw[0],

@@ -148,7 +148,7 @@ def _bundle(
     return zz._build_execution_bundle(
         canvas, descs, None,
         raw_available_bytes=int(raw),
-        budget_bytes=(4 * int(raw)) // 5,
+        budget_bytes=(9 * int(raw)) // 10,
         cpu_count=8,
         cache_root=str(tmp_path / "cache"),
         pinned_layout=(2, 2),
@@ -164,7 +164,7 @@ def _bundle(
 def test_frozen_inmem_downgrades_to_ram_tile_when_inmem_infeasible(
     tmp_path, monkeypatch
 ):
-    # budget = 150 MiB; the frozen in-memory class needs 200 MiB (infeasible),
+    # budget = 168.75 MiB; the frozen in-memory class needs 200 MiB (infeasible),
     # the RAM-tiled class needs 10 MiB per tile (feasible).
     bundle = _bundle(
         tmp_path, monkeypatch, inmem_bytes=200 * MIB, raw=int(187.5 * MIB)
@@ -185,10 +185,10 @@ def test_frozen_inmem_downgrades_to_ram_tile_when_inmem_infeasible(
     assert record["reason"]
     observation = record["ram_observation"]
     assert observation["raw_available_bytes"] == int(187.5 * MIB)
-    assert observation["plan_budget_bytes"] == (4 * int(187.5 * MIB)) // 5
+    assert observation["plan_budget_bytes"] == (9 * int(187.5 * MIB)) // 10
     assert observation["inmem_required_bytes"] == 200 * MIB
     assert observation["ram_tile_required_bytes"] == 10 * MIB
-    assert observation["deficit_bytes"] == 200 * MIB - (4 * int(187.5 * MIB)) // 5
+    assert observation["deficit_bytes"] == 200 * MIB - (9 * int(187.5 * MIB)) // 10
     # The block is strict JSON (it is published verbatim).
     json.dumps(block)
     # ... and the layout view carries the SAME explicit record.
@@ -205,7 +205,7 @@ def test_frozen_inmem_downgrades_to_ram_tile_when_inmem_infeasible(
 def test_frozen_inmem_is_kept_when_it_still_fits(tmp_path, monkeypatch):
     """The planner prefers streaming for speed here; the resume must not.
 
-    In-memory 100 MiB admits K=1 under a 150 MiB budget, while streaming
+    In-memory 100 MiB admits K=1 under a 168.75 MiB budget, while streaming
     10 MiB admits K=4 — the makespan comparison picks streaming. A frozen
     ``inmem`` class that still fits is pinned instead: no transition is
     recorded (no gratuitous downgrade).

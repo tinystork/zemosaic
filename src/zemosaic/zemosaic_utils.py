@@ -6178,8 +6178,8 @@ def gpu_reproject_and_coadd_impl(data_list, wcs_list, shape_out, **kwargs):
     def _gpu_mean_path() -> tuple[np.ndarray, np.ndarray]:
         accumulator_bytes = 2 * H * W * float32_bytes
         memory_guard = int(accumulator_bytes * 2.5)
-        if not gpu_memory_sufficient(memory_guard, safety_fraction=0.8):
-            allowed = _get_gpu_allowed_bytes(0.8)
+        if not gpu_memory_sufficient(memory_guard, safety_fraction=0.9):
+            allowed = _get_gpu_allowed_bytes(0.9)
             _log_gpu_event(
                 "gpu_fallback_insufficient_memory",
                 "WARN",

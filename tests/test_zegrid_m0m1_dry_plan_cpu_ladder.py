@@ -293,7 +293,9 @@ def test_below_32_tile_science_is_bit_exact(tile, rejection, combine):
 
 # 31.7 GiB box replayed at the real M33 PLAN budget: (4 * raw) // 5 == 10,022 MiB.
 _M33_RAW = 13_136_035_840
-_M33_BUDGET_MIB = 10_022
+# Canonical 9/10 plan budget (ZM-MEMORY-90PCT-BETA); the historical 4/5 value
+# was 10_022 MiB exactly.
+_M33_BUDGET_BYTES = (9 * _M33_RAW) // 10
 
 
 def _m33_spec(**over):
@@ -317,12 +319,12 @@ def _m33_spec(**over):
     return zdry.DryPlanSpec(**base)
 
 
-def test_m33_replay_refuses_tile32_at_10022_mib_and_selects_below_32():
+def test_m33_replay_refuses_tile32_and_selects_below_32():
     report = zdry.build_dry_plan(_m33_spec())
-    assert report["budget"]["plan_budget_bytes"] == _M33_BUDGET_MIB * MIB
+    assert report["budget"]["plan_budget_bytes"] == _M33_BUDGET_BYTES
     trials = {t["tile"]: t for t in report["cpu"]["trials"]}
     assert trials[32]["feasible"] is False
-    assert trials[32]["predicted_bound_bytes"] > _M33_BUDGET_MIB * MIB
+    assert trials[32]["predicted_bound_bytes"] > _M33_BUDGET_BYTES
     selected = report["cpu"]["selected_tile"]
     assert selected is not None and selected < 32
     assert report["cpu"]["selected_working_set"] == "ram_tile"
@@ -438,7 +440,7 @@ def test_dry_plan_gpu_ladder_is_separate_and_never_below_32():
     assert report["gpu"]["ladder"] == list(zz.GPU_STREAMING_TILE_LADDER)
     assert report["gpu"]["minimum_tile_size"] == 32
     assert report["gpu"]["selected_tile"] is None
-    assert report["cpu"]["selected_tile"] == 20  # CPU choice independent of GPU
+    assert report["cpu"]["selected_tile"] == 24  # CPU choice independent of GPU
     with pytest.raises(ValueError):
         zdry.build_dry_plan(_m33_spec(gpu_ladder=(32, 16)))
 
@@ -453,12 +455,13 @@ def test_product_bundle_selects_below_32_and_publishes_executor_tile(monkeypatch
     _neutralize(monkeypatch)
     monkeypatch.setattr(zal, "FITTED_MEMORY_MODEL", _FakeModel(1 << 60))
     # Values are TOTAL peaks (they include the 340 MiB process baseline), so the
-    # ACTIVE facts' ADDED bound is what the scheduler compares to B_plan.
+    # ACTIVE facts' ADDED bound is what the scheduler compares to B_plan. Coarser
+    # rungs carry a large ADDED bound (160 MiB); the 16 rung carries 8 MiB.
     table = {
-        128: 60 * MIB, 112: 60 * MIB, 96: 60 * MIB, 80: 60 * MIB,
-        64: 60 * MIB, 48: 60 * MIB, 32: 60 * MIB, 24: 60 * MIB,
-        20: 60 * MIB, 16: 8 * MIB, 12: 8 * MIB, 10: 8 * MIB,
-        8: 8 * MIB,
+        128: 500 * MIB, 112: 500 * MIB, 96: 500 * MIB, 80: 500 * MIB,
+        64: 500 * MIB, 48: 500 * MIB, 32: 500 * MIB, 24: 500 * MIB,
+        20: 500 * MIB, 16: 348 * MIB, 12: 348 * MIB, 10: 348 * MIB,
+        8: 348 * MIB,
     }
     monkeypatch.setattr(
         zz, "_estimate_streaming_bytes",
@@ -466,8 +469,8 @@ def test_product_bundle_selects_below_32_and_publishes_executor_tile(monkeypatch
             table[int(tile) if tile is not None else zz.STREAM_TILE_SIZE]
         ),
     )
-    raw = 64 * MIB
-    budget = (4 * raw) // 5
+    raw = 500 * MIB
+    budget = (9 * raw) // 10
     bundle = zz._build_execution_bundle(
         canvas, descs, None,
         raw_available_bytes=raw, budget_bytes=budget,
@@ -482,7 +485,10 @@ def test_product_bundle_selects_below_32_and_publishes_executor_tile(monkeypatch
     # Every executed stream cell task carries the SELECTED below-32 rung.
     stream_tasks = [t for t in bundle.cell_tasks if t[4] == "stream"]
     assert stream_tasks
-    assert all(int(t[5]) == 8 * MIB for t in stream_tasks)
+    # The stream task's bound is the selected rung's TOTAL streaming peak
+    # (the table value for tile 16), preserving the equality-to-selected-mode
+    # proof.
+    assert all(int(t[5]) == table[16] for t in stream_tasks)
     # The worker initializer seam publishes the SAME tile to the executor.
     zz._init_stack_worker([], None, None, None, (), None, tile_size=bundle.cpu_streaming_tile)
     assert zz._STACK_TILE_SIZE == 16
@@ -525,8 +531,8 @@ def test_active_planner_selects_below_32_and_maps_it(tmp_path, monkeypatch):
             table[int(tile) if tile is not None else zz.STREAM_TILE_SIZE]
         ),
     )
-    raw = 500 * MIB
-    budget = (4 * raw) // 5
+    raw = 700 * MIB
+    budget = (9 * raw) // 10
     bundle = zz._build_execution_bundle(
         canvas, descs, None,
         raw_available_bytes=raw, budget_bytes=budget,

@@ -899,7 +899,7 @@ def test_phase5_chunk_budget_is_distinct_mechanism():
         vram_free_bytes=6 * 1024**3,
     )
     budget, meta = zw._compute_phase5_vram_budget_bytes(ac, {}, False)
-    assert meta["fraction"] == 0.80
+    assert meta["fraction"] == 0.90
     assert budget > 0
     assert isinstance(budget, int)
     battery = SimpleNamespace(

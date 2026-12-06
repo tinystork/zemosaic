@@ -44,6 +44,22 @@ LP_RAW = 18359980032
 LP_VRAM_FREE = 7463763968
 LP_VRAM_BUDGET = 5224634777
 LP_GPU_TILES = (192, 128, 112, 96, 80, 64, 48, 32)
+# The CURRENT 90 % VRAM policy admits a larger max tile than the historical
+# 70 % witness (192). Independent oracle from frozen model constants:
+# W(t) = N*c*W*(t + 2*halo)^2 + FIXED, budget90 = floor(9*free/10).
+LP_GPU_BUDGET_90PCT = (LP_VRAM_FREE * 9) // 10
+LP_GPU_TILE_90PCT = 243  # W(243)=6694221472 <= budget90 < W(244)=6745584256
+
+
+def _lp_gpu_workspace_bytes(tile):
+    """Independent device workspace for ONE LP341 tile (frozen model constants)."""
+    return (
+        LP_N_FRAMES * 3 * zgpu.GPU_WORKSPACE_BYTES_PER_CELL
+        * (int(tile) + 2 * zgpu.GPU_TAPER_HALO_PX) ** 2
+        + zgpu.GPU_TILE_FIXED_OVERHEAD_BYTES
+    )
+
+
 LP_SHARED = rcontract.PROCESS_BASELINE_BYTES
 
 
@@ -503,12 +519,15 @@ class _LPBundle:
     gpu_streaming_tile: int | None = None
     gpu_streaming_host_peak_bytes: int | None = None
     gpu_used: bool = False
+    gpu_parity_qualified: bool = False
     gpu_pre_execution_fallback: object = None
     plan: dict = dataclasses.field(default_factory=dict)
     chosen_mode: str = "stream"
     cells_in_flight: int = 1
     cache_workers_per_cell: int = 14
     per_cell_footprint: int = 0
+    gauge_counts_workers: int | None = None
+    gauge_counts_footprint_bytes: int | None = None
 
 
 def _lp341_bundle():
@@ -517,9 +536,12 @@ def _lp341_bundle():
     canvas_px = int(LP_CANVAS_HW[0]) * int(LP_CANVAS_HW[1])
     return _LPBundle(
         envelope=SimpleNamespace(
-            raw_available_bytes=int(LP_RAW),
-            factor_num=4,
-            factor_den=5,
+            # CURRENT product envelope: canonical 9/10 (raw = ceil(10*B/9)),
+            # preserving the TARGET B EXACT; historical 4/5 pairing was
+            # raw=LP_RAW / B=LP_B_PLAN.
+            raw_available_bytes=int((10 * LP_B_PLAN + 8) // 9),
+            factor_num=9,
+            factor_den=10,
             budget_bytes=int(LP_B_PLAN),
             layout=(3, 3),
             refinement_rank=1,
@@ -591,8 +613,15 @@ def test_lp341_faithful_product_witness_is_admitted_with_an_honest_depth(monkeyp
     decision = _lp341_decide(monkeypatch)
     chosen = decision.plan_set.chosen
     assert decision.mapping["backend"] == "gpu"
+    # Independent 90 % VRAM tile oracle: frozen workspace boundary (243 fits,
+    # 244 does not); the production chooser is only an ADDITIONAL parity check.
+    assert _lp_gpu_workspace_bytes(243) <= LP_GPU_BUDGET_90PCT
+    assert _lp_gpu_workspace_bytes(244) > LP_GPU_BUDGET_90PCT
+    assert zgpu.choose_gpu_tile_size(
+        LP_N_FRAMES, 3, LP_WORST_PATCH_HW, LP_GPU_BUDGET_90PCT
+    ) == LP_GPU_TILE_90PCT
     # Honest depth from the REAL product decision (no forcing).
-    assert int(decision.mapping["gpu_streaming_tile"]) == 192
+    assert int(decision.mapping["gpu_streaming_tile"]) == LP_GPU_TILE_90PCT
     assert int(decision.mapping["units_in_flight"]) == 1
     assert int(decision.mapping["workers_per_unit"]) == 14
     assert int(decision.mapping["prefetch_units"]) == 2
@@ -601,7 +630,7 @@ def test_lp341_faithful_product_witness_is_admitted_with_an_honest_depth(monkeyp
     assert int(facts["per_unit_cache"]) == LP_PER_UNIT_CACHE
     assert int(facts["per_unit_prefetch_disk"]) == LP_PER_UNIT_CACHE
     assert int(facts["per_unit_prefetch_host"]) == LP_WORST_PATCH_PX * 13
-    added = int(dict(decision.gpu_host_bound_by_tile)[192])
+    added = int(dict(decision.gpu_host_bound_by_tile)[LP_GPU_TILE_90PCT])
     assert int(facts["concurrent_producer_bytes"]) == max(
         int(
             rcontract.cache_per_cell_bytes(
@@ -624,11 +653,20 @@ def test_lp341_faithful_product_witness_is_admitted_with_an_honest_depth(monkeyp
     )
     assert 2 * LP_WORST_PATCH_PX * 13 < owner
     # Parity PLAN == RUN: the chosen host peak is the unified projection.
+    # The projection includes the freshly-computed global gauge residency.
+    gauge_resident = int(facts["gauge_resident_bytes"])  # required (KeyError if absent)
+    assert gauge_resident > 0
+    # Independent fresh-gauge residency oracle (frozen model constants):
+    # N*(48 coeff + 8 weight + 2 flags) + sum(len("lp341_i")) + N*512 exclusions
+    # == 341*58 + 2959 + 174592 == 197329.
+    assert gauge_resident == 197329
+    # Manual independent projected host sum (not the production projector).
     assert int(chosen.host_peak_bytes) == (
         int(zz.rcontract.PROCESS_BASELINE_BYTES)
         + added
         + owner
         + 2 * int(facts["per_unit_prefetch_host"])
+        + gauge_resident
     )
     assert int(decision.plan_set.aggregate_host_peak_bytes) <= LP_B_PLAN
     # The aggregate is 95.4 % of B_plan and its limiting term is the GAUGE
@@ -655,13 +693,15 @@ def test_lp341_plan_admit_run_publish_the_same_projected_host_peak(monkeypatch):
         bundle, mapping=mapping, decision=decision, stage="preflight"
     )
     chosen = decision.plan_set.chosen
+    # The QUALIFIED ACTIVE GPU admission records the parity truth (never guessed).
+    assert applied.gpu_parity_qualified is True
     assert applied.envelope.aggregate_rule == (
         rcontract.AGGREGATE_RULE_PROJECTED_HOST_PEAK
     )
     assert applied.envelope.prefetch_units == 2
     assert int(applied.envelope.aggregate_bytes) == int(chosen.host_peak_bytes)
     runtime = zz._r55_gpu_host_aggregate_for_tile(
-        decision, bundle, 192, prefetch_units=2
+        decision, bundle, LP_GPU_TILE_90PCT, prefetch_units=2
     )
     assert int(runtime) == int(chosen.host_peak_bytes)
     # The scheduler phase envelope publishes the same value.

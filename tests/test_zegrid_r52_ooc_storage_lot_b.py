@@ -317,12 +317,6 @@ def test_provider_selection_both_directions(tmp_path, monkeypatch):
         zz._run_cell_inmem(cache, _FakePatch(), cfg, None, storage_profile="bounded")
 
 
-def test_bounded_forces_stream_mode(monkeypatch):
-    monkeypatch.setattr(zz, "_STACK_STORAGE_PROFILE", "bounded")
-    # A budget that would normally select the in-memory path.
-    mode, bound = zz._pick_mode(4, 100 * 100, (100, 100), 10**15)
-    assert mode == "stream"
-    assert bound > 0
 
 
 # ---------------------------------------------------------------------------

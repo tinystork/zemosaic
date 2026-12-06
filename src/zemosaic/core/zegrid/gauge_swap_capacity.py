@@ -9,7 +9,10 @@ Scope (mission ``ZM-GAUGE-SWAP-G1A-20261115``, contract
   (``not_applicable`` / ``unlimited`` / ``limited`` / ``unknown``);
 * evaluate the frozen integer credit formula for ONE gauge compute phase;
 * never write anything, never launch anything, and never import product code
-  (``zemosaic_zegrid_mode``, the scheduler or any engine module).
+  (``zemosaic_zegrid_mode``, the scheduler or any engine module). The ONLY
+  non-stdlib import is :mod:`zemosaic.core.zegrid.ram_contract`, the PURE
+  dependency-light RAM contract layer, imported solely to single-source the
+  canonical plan factor.
 
 Design rules frozen by G0:
 
@@ -47,14 +50,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple
 
+from zemosaic.core.zegrid import ram_contract as _rcontract
+
 #: Stable schema identifier carried by every serialized decision.
 SCHEMA = "gauge-swap-capacity-v1"
 
 MIB = 1024 * 1024
 GIB = 1024 ** 3
 
-#: Budget factors (unchanged by this mission).
-PLAN_NUM, PLAN_DEN = 4, 5
+#: Plan budget factor is SINGLE-SOURCED from the canonical RAM contract
+#: (``ram_contract.PLAN_FACTOR_NUM/DEN``), never redefined here. The 90 % beta
+#: (ZM-MEMORY-90PCT-BETA) raised the plan factor 4/5 -> 9/10; the credit
+#: evaluator must track it so ``b_ram`` equals the bundle's plan budget.
+PLAN_NUM, PLAN_DEN = _rcontract.PLAN_FACTOR_NUM, _rcontract.PLAN_FACTOR_DEN
 CREDIT_NUM, CREDIT_DEN = 9, 10
 MARGIN_NUM, MARGIN_DEN = 15, 100
 
@@ -143,7 +151,7 @@ def _as_int(name: str, value: int) -> int:
 
 
 def plan_budget(available_bytes: int) -> int:
-    """``B_plan = floor(4*A/5)`` — unchanged by the swap policy."""
+    """``B_plan = (PLAN_NUM*A)//PLAN_DEN`` — single-sourced from the RAM contract."""
     return (PLAN_NUM * _as_int("available_bytes", available_bytes)) // PLAN_DEN
 
 

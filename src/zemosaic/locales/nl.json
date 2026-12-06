@@ -1035,5 +1035,7 @@
     "qt_zegrid_resume_staging_recovery": "Staging van een crash van dezelfde run gevonden (geen CURRENT.json): hervatten. De engine verifieert identiteit/commits en publiceert; gestagede bytes gelden niet als compleet.",
     "qt_zegrid_resume_pre_marker_residue": "Leeg pre-marker-residu van dezelfde run gevonden ({generations}, geen CURRENT.json): hervatten. Het geldt nooit als volledige publicatie; er wordt niets verwijderd of gewijzigd en de engine publiceert een NIEUWE generatie.",
     "qt_zegrid_resume_staging_refused": "Er bestaat geen geverifieerde publicatie voor de geselecteerde run en de staging van dezelfde run is niet aantoonbaar veilig ({reason}). Er is niets gewijzigd.",
-    "qt_zegrid_resume_publication_ownership": "De publicatieroot bevat inhoud die niet bij de geselecteerde run hoort ({reason}). Kies een andere uitvoermap; er is niets gewijzigd."
+    "qt_zegrid_resume_publication_ownership": "De publicatieroot bevat inhoud die niet bij de geselecteerde run hoort ({reason}). Kies een andere uitvoermap; er is niets gewijzigd.",
+    "qt_field_zegrid_gpu_percell_label": "Adaptieve GPU-tegels per cel — experimenteel",
+    "qt_field_zegrid_gpu_percell_tip": "Experimenteel en standaard uitgeschakeld. Indien ingeschakeld bij een ZeGrid ACTIVE-run met GPU, wordt elke cel gepland op zijn eigen GPU-tegelladder en start hij op zijn eigen geheugen-toegelaten tegel; de tegel van een cel kan tijdens de run alleen kleiner worden, nooit groter. Uitgeschakeld blijft het historische globale GPU-plan ongewijzigd. Wetenschap, geometrie, halo, gauge en uitvoer veranderen niet; het wordt genegeerd wanneer de GPU is uitgeschakeld of de planner niet Active is."
 }

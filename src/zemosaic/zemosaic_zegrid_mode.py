@@ -58,6 +58,7 @@ import math
 import multiprocessing as mp
 import os
 import shutil
+import sys
 import threading
 import time
 import traceback
@@ -65,6 +66,7 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, replace
 from pathlib import Path
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Callable, Optional, Sequence
 
 import numpy as np
@@ -199,6 +201,452 @@ def _shadow_contract_enabled() -> bool:
         return False
 
 
+def _shadow_platform() -> str:
+    """Truthful platform token for the frozen V2 descriptor (linux/windows/unknown)."""
+    try:
+        if sys.platform.startswith("linux"):
+            return "linux"
+        if sys.platform.startswith(("win", "cygwin")):
+            return "windows"
+    except Exception:  # noqa: BLE001 - observer never fatal
+        pass
+    return "unknown"
+
+
+# ZM-ZEGRID-V2-NATIVE-SHADOW: run-scoped immutable ADMIT context handed to the
+# per-cell RUN-phase observer. Set once per run (only when the shadow observer
+# is ON) and read at consumer_start so the RUN snapshot can carry the SAME
+# admitted budget/margin/reservation facts V0 decided with. Pure observation;
+# never a decision input.
+_SHADOW_RUN_CONTEXT: Mapping | None = None
+
+# R1/C: MONOTONIC run-scoped effective-context revision. Persists across
+# controller reentry (it is NOT reinitialized by the GPU runner), and is bumped
+# on every shrink AND every recovery/retry boundary, so a worker/resource
+# adaptation without a tile change still gets a new revision. Observation-only;
+# reset at run start and cleared at run end.
+_SHADOW_REVISION_COUNTER: int = 0
+
+
+def _reset_shadow_revision():
+    global _SHADOW_REVISION_COUNTER
+    _SHADOW_REVISION_COUNTER = 0
+
+
+def _bump_shadow_revision() -> int:
+    global _SHADOW_REVISION_COUNTER
+    _SHADOW_REVISION_COUNTER += 1
+    return _SHADOW_REVISION_COUNTER
+
+
+def _current_shadow_revision() -> int:
+    return _SHADOW_REVISION_COUNTER
+
+
+def _deep_freeze(value):
+    """Recursively freeze plain dicts into immutable MappingProxyType (pickle-safe)."""
+    if isinstance(value, dict):
+        return MappingProxyType({k: _deep_freeze(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_deep_freeze(v) for v in value)
+    return value
+
+
+def _set_shadow_run_context(ctx):
+    """Publish (or clear) the run-scoped admitted shadow context (observation).
+
+    The stored snapshot is a DEEP immutable ``MappingProxyType`` over a private
+    copy (nested ``cell_reservations`` and other mappings are frozen too), so a
+    reader can never mutate the published admitted facts through the getter and
+    the caller's seed object stays untouched.
+    """
+    global _SHADOW_RUN_CONTEXT
+    try:
+        if ctx is None:
+            _SHADOW_RUN_CONTEXT = None
+        else:
+            _SHADOW_RUN_CONTEXT = _deep_freeze(dict(ctx))
+        _reset_shadow_revision()
+    except Exception:  # noqa: BLE001 - observer never fatal
+        _SHADOW_RUN_CONTEXT = None
+
+
+def _clear_shadow_run_context():
+    """Clear the run-scoped shadow context (called at run end, never stale)."""
+    global _SHADOW_RUN_CONTEXT
+    _SHADOW_RUN_CONTEXT = None
+    _reset_shadow_revision()
+
+
+def _shadow_run_context() -> Mapping | None:
+    """The current run-scoped admitted shadow context (or ``None``)."""
+    return _SHADOW_RUN_CONTEXT
+
+
+def _shadow_admitted_per_cell_tiles(decision) -> dict:
+    """The AUTHORITATIVE per-cell admitted tile map from the per-Cell plan.
+
+    Empty for a homogeneous base plan (the global tile is then the honest
+    admitted tile). Never fabricates per-Cell tiles from a global candidate; a
+    global plan candidate is never relabelled as a per-Cell tile.
+    """
+    tiles: dict = {}
+    if decision is None:
+        return tiles
+    entries = getattr(decision, "percell_entries", None)
+    if entries is None:
+        plan = getattr(decision, "percell_plan", None)
+        entries = getattr(plan, "entries", None) if plan is not None else None
+    for entry in entries or ():
+        tiles[str(entry.cell_id)] = int(entry.tile_px)
+    return tiles
+
+
+def _shadow_admitted_per_cell_workspace(decision) -> dict:
+    """The AUTHORITATIVE per-cell ADMIT device workspace (typed entry peak).
+
+    Each frozen PerCellEntry exposes ``device_peak_bytes`` (the admitted tile's
+    device peak) — the per-Cell ADMIT workspace. Empty for a homogeneous base
+    plan (the global ``gpu_device_workspace_bytes`` reference is then labelled
+    ``global_reference``, never repeated across heterogeneous cells).
+    """
+    workspace: dict = {}
+    if decision is None:
+        return workspace
+    entries = getattr(decision, "percell_entries", None)
+    if entries is None:
+        plan = getattr(decision, "percell_plan", None)
+        entries = getattr(plan, "entries", None) if plan is not None else None
+    for entry in entries or ():
+        peak = getattr(entry, "device_peak_bytes", None)
+        if peak is not None:
+            workspace[str(entry.cell_id)] = int(peak)
+    return workspace
+
+
+def _emit_shadow_run_observation(
+    *,
+    cell_id,
+    tile_px,
+    storage_profile,
+    n_frames,
+    patch_hw,
+    backend,
+    planned_provider,
+    planned_sink,
+    mode,
+    bound,
+    revision=None,
+    fresh_raw_available_bytes=None,
+    fresh_host_budget_bytes=None,
+    fresh_vram_budget_bytes=None,
+    fresh_device_workspace_bytes=None,
+    fresh_aggregate_bytes=None,
+    fresh_cache_workers=None,
+):
+    """Emit ONE RUN-phase shadow comparison at the consumer boundary.
+
+    Runs BEFORE the measured stacking operation (called from ``consumer_start``)
+    with the ACTUAL effective tile/provider/sink facts known. Fresh RUN facts
+    (revision + raw available + host budget) come from the controller's own
+    revalidated checkpoint when available (``run_revalidated``); otherwise the
+    ADMIT facts are carried with an explicit ``admit_derived`` provenance (never
+    presented as fresh). Because V0 decided at ADMIT (a different phase), the
+    RUN snapshot is explicitly not-comparable (never a fake three-way match).
+    Pure observation; never fatal.
+    """
+    if not _shadow_contract_enabled():
+        return
+    recorder = zdeep.current()
+    if recorder is None:
+        return
+    run_ctx = _shadow_run_context()
+    if isinstance(run_ctx, Mapping):
+        # R5 scoped validation: a stale/inherited context from a DIFFERENT run
+        # (attempt) must never be reused. If the stored attempt does not match
+        # the live recorder's attempt, treat it as unavailable (UNKNOWN).
+        _live_attempt = getattr(recorder, "_attempt_id", None)
+        if (
+            _live_attempt is not None
+            and run_ctx.get("context_id") is not None
+            and str(run_ctx.get("context_id")) != str(_live_attempt)
+        ):
+            run_ctx = None
+    if not isinstance(run_ctx, Mapping):
+        # J3: a worker without the inherited run context (e.g. a spawn-based
+        # transport) emits an EXPLICIT bounded UNKNOWN signal, never a silent
+        # stale skip.
+        recorder.emit(
+            "shadow_contract",
+            cell_id=str(cell_id),
+            phase="RUN",
+            tile_px=(int(tile_px) if tile_px is not None else None),
+            comparability="not_comparable",
+            not_comparable_reason="run_context_unavailable",
+            v2_decision="UNKNOWN",
+            v2_device_decision="UNKNOWN",
+        )
+        return
+    try:
+        from .core.zegrid import shadow_contract as zshadow
+        from .core.zegrid import native_shadow as znsh
+    except Exception:  # noqa: BLE001 - observer never fatal
+        return
+    try:
+        if tile_px is None or not n_frames:
+            return
+        v1_profile = zshadow.storage_profile_to_v1(
+            storage_profile, provider_hint=planned_provider
+        )
+        reservations = dict(run_ctx.get("cell_reservations") or {})
+        cid = str(cell_id)
+        resv = reservations.get(cid)
+        _attempt_id = run_ctx.get("context_id")
+        _admit_context_id = (
+            f"{_attempt_id}:{cid}" if _attempt_id is not None else None
+        )
+        _admit_revision = run_ctx.get("revision")
+        _run_revision = _admit_revision if revision is None else int(revision)
+        # B continuity: the RUN V0/current_* workspace must read the MATCHING
+        # cell's immutable ADMIT workspace (per-cell map), else the ADMIT global
+        # reference (or unknown) — never a reconstructed global peak.
+        _per_cell_ws = dict(run_ctx.get("per_cell_workspace") or {})
+        if cid in _per_cell_ws:
+            _v0_vram_ws = int(_per_cell_ws[cid])
+            _v0_scope = "per_cell"
+        else:
+            _v0_vram_ws = run_ctx.get("v0_vram_reservation_bytes")
+            _v0_scope = "global_reference" if _v0_vram_ws is not None else "unknown"
+        _has_fresh_raw_budget = (
+            fresh_raw_available_bytes is not None
+            and fresh_host_budget_bytes is not None
+        )
+        _has_fresh_vram = fresh_vram_budget_bytes is not None
+        # Summary token is honest about mixed scope: prefetch/cells are always
+        # ADMIT-derived, so ANY fresh device fact yields "mixed" (never an
+        # overbroad "run_revalidated" covering ADMIT concurrency).
+        if (
+            _has_fresh_raw_budget
+            or _has_fresh_vram
+            or fresh_device_workspace_bytes is not None
+        ):
+            _resource_provenance = "mixed"
+        else:
+            _resource_provenance = "admit_derived"
+        # A: per-field/domain provenance (bounded scalars), never relying on the
+        # summary token alone to tell fresh RUN vs ADMIT-derived vs unknown.
+        _host_prov = "run_revalidated" if _has_fresh_raw_budget else "admit_derived"
+        _vram_prov = "run_revalidated" if _has_fresh_vram else "admit_derived"
+        _workspace_prov = (
+            "run_revalidated"
+            if fresh_device_workspace_bytes is not None else "admit_derived"
+        )
+        _bound_prov = (
+            "run_revalidated" if isinstance(bound, int) else "unknown"
+        )
+        # F1: no ADMIT aggregate fallback exists, so an absent fresh aggregate
+        # is UNKNOWN (never labelled admit_derived as if a value were inherited).
+        _aggregate_prov = (
+            "run_revalidated"
+            if fresh_aggregate_bytes is not None else "unknown"
+        )
+        ctx = znsh.ShadowCellContext(
+            cell_id=cid,
+            n_contributors=int(n_frames),
+            patch_hw=tuple(int(v) for v in patch_hw),
+            tile_px=int(tile_px),
+            tile_provenance=znsh.TILE_EXECUTED,
+            tile_scope=znsh.TILE_SCOPE_PER_CELL,
+            storage_profile=v1_profile,
+            backend=backend,
+            cache_workers=run_ctx.get("cache_workers_actual"),
+            worker_cap=run_ctx.get("worker_cap"),
+            # A: the EFFECTIVE configured executor worker limit (real producer
+            # fact) feeds V1/V2, while the admitted cap stays a SEPARATE field
+            # and the actual live population stays unknown unless known.
+            worker_limit=(
+                int(fresh_cache_workers)
+                if fresh_cache_workers is not None else None
+            ),
+            cells_in_flight=int(run_ctx.get("cells_in_flight") or 1),
+            prefetch_slots=int(run_ctx.get("prefetch_slots") or 0),
+            halo_px=znsh.DEFAULT_HALO_PX,
+            grid_halo_px=run_ctx.get("grid_halo_px"),
+            platform=run_ctx.get("platform"),
+            raw_available_bytes=int(
+                fresh_raw_available_bytes
+                if _has_fresh_raw_budget else run_ctx["raw_available_bytes"]
+            ),
+            budget_bytes=int(
+                fresh_host_budget_bytes
+                if _has_fresh_raw_budget else run_ctx["budget_bytes"]
+            ),
+            margin_num=int(run_ctx.get("margin_num") or rcontract.PLAN_FACTOR_NUM),
+            margin_den=int(run_ctx.get("margin_den") or rcontract.PLAN_FACTOR_DEN),
+            # B: keep the V0 ADMIT-sourced VRAM fields as ADMIT; the fresh RUN
+            # device facts go to SEPARATE run_* fields (never mixed into V0).
+            vram_budget_bytes=(
+                int(fresh_vram_budget_bytes)
+                if _has_fresh_vram else run_ctx.get("vram_budget_bytes")
+            ),
+            v0_decision=("ACCEPT" if isinstance(resv, int) else "REFUSE"),
+            v0_reservation_bytes=(resv if isinstance(resv, int) else None),
+            v0_reason=(
+                f"reserved (mode={mode})" if isinstance(resv, int) else "no reservation"
+            ),
+            v0_vram_reservation_bytes=_v0_vram_ws,
+            run_vram_budget_bytes=(
+                int(fresh_vram_budget_bytes)
+                if _has_fresh_vram else None
+            ),
+            run_vram_reservation_bytes=(
+                int(fresh_device_workspace_bytes)
+                if fresh_device_workspace_bytes is not None else None
+            ),
+            consumer_bound_bytes=(
+                int(bound) if isinstance(bound, int) else None
+            ),
+            run_aggregate_bytes=(
+                int(fresh_aggregate_bytes)
+                if fresh_aggregate_bytes is not None else None
+            ),
+            worker_provenance=(
+                # Same precedence as _worker_count: effective_limit -> actual
+                # -> cap_scenario.
+                "effective_limit"
+                if fresh_cache_workers is not None
+                else (
+                    "actual"
+                    if run_ctx.get("cache_workers_actual") is not None
+                    else "cap_scenario"
+                )
+            ),
+            v0_phase=znsh.PHASE_ADMIT,
+            v0_context_id=_admit_context_id,
+            v0_revision=_admit_revision,
+            phase=znsh.PHASE_RUN,
+            context_id=_admit_context_id,
+            revision=_run_revision,
+            provider=planned_provider,
+            provider_provenance="planned",
+            sink=planned_sink,
+            sink_provenance="planned",
+            resource_provenance=_resource_provenance,
+            host_provenance=_host_prov,
+            vram_provenance=_vram_prov,
+            workspace_provenance=_workspace_prov,
+            bound_provenance=_bound_prov,
+            aggregate_provenance=_aggregate_prov,
+            prefetch_provenance="admit_derived",
+            cells_provenance="admit_derived",
+            vram_scope=_v0_scope,
+        )
+        comparison = znsh.build_shadow_comparison(ctx)
+        recorder.emit(
+            "shadow_contract",
+            **znsh.shadow_telemetry_facts(comparison, cell_id=cid),
+        )
+    except Exception:  # noqa: BLE001 - observer never fatal
+        pass
+
+
+def _emit_shadow_plan_observations(
+    recorder,
+    bundle,
+    cell_ctxs,
+    *,
+    effective_backend,
+    platform,
+    context_id,
+    revision,
+):
+    """Emit PLAN-phase PREDICTION facts at the genuine planning boundary.
+
+    Called BEFORE the admission decision (from the initial plan bundle), using
+    the PLANNED tile/concurrency/budget. V0 has not decided yet, so each event
+    is ``not_comparable`` (never a fabricated ADMIT decision). Any fact not
+    resolved at this boundary is honestly partial/UNKNOWN. Pure observation;
+    never fatal.
+    """
+    try:
+        from .core.zegrid import shadow_contract as zshadow
+        from .core.zegrid import native_shadow as znsh
+    except Exception:  # noqa: BLE001 - observer never fatal
+        return
+    try:
+        profile = getattr(bundle, "storage_profile", "dense")
+        envelope = getattr(bundle, "envelope", None)
+        cell_tasks = getattr(bundle, "cell_tasks", None) or ()
+        tile = int(getattr(bundle, "cpu_streaming_tile", 1) or 1)
+        if effective_backend == "gpu":
+            gpu_tile = getattr(bundle, "gpu_streaming_tile", None)
+            if gpu_tile is not None:
+                tile = int(gpu_tile)
+        for _idx, (_row, _col, _cell, _patch, _mem) in enumerate(cell_ctxs):
+            if not _mem.patch_ids:
+                continue
+            cell_id = str(_cell.cell_id)
+            # R3 provider truth: derive the source-backed marker from the SAME
+            # frozen task the ADMIT path uses (never a fabricated cache default).
+            _task = cell_tasks[_idx] if _idx < len(cell_tasks) else None
+            try:
+                v1_profile = zshadow.storage_profile_to_v1(
+                    profile,
+                    provider_hint=_cell_provider_type_name(
+                        profile,
+                        source_backed=(
+                            _task_uses_windowed_sources(_task)
+                            if _task is not None else False
+                        ),
+                        mode=getattr(bundle, "chosen_mode", None),
+                    ),
+                )
+            except Exception:
+                v1_profile = zshadow.storage_profile_to_v1(None)
+            recorder.emit(
+                "shadow_contract",
+                **znsh.plan_telemetry_facts(
+                    cell_id=cell_id,
+                    n_contributors=len(_mem.patch_ids),
+                    patch_hw=_patch.patch_shape_hw,
+                    tile_px=tile,
+                    storage_profile=v1_profile,
+                    backend="gpu" if effective_backend == "gpu" else "cpu",
+                    cache_workers=int(
+                        getattr(bundle, "cache_workers_per_cell", 0) or 0
+                    ),
+                    cells_in_flight=int(
+                        getattr(bundle, "cells_in_flight", 1) or 1
+                    ),
+                    prefetch_slots=int(
+                        getattr(envelope, "prefetch_units", 0) or 0
+                    ),
+                    halo_px=znsh.DEFAULT_HALO_PX,
+                    platform=platform,
+                    raw_available_bytes=int(
+                        getattr(envelope, "raw_available_bytes", 1) or 1
+                    ),
+                    budget_bytes=int(
+                        getattr(envelope, "budget_bytes", 1) or 1
+                    ),
+                    margin_num=int(
+                        getattr(envelope, "factor_num", rcontract.PLAN_FACTOR_NUM)
+                    ),
+                    margin_den=int(
+                        getattr(envelope, "factor_den", rcontract.PLAN_FACTOR_DEN)
+                    ),
+                    vram_budget_bytes=None,
+                    context_id=(
+                        f"{context_id}:{cell_id}"
+                        if context_id is not None else None
+                    ),
+                    revision=revision,
+                ),
+            )
+    except Exception:  # noqa: BLE001 - observer never fatal
+        pass
+
+
 def _emit_shadow_contract_observations(
     recorder,
     final_bundle,
@@ -215,31 +663,52 @@ def _emit_shadow_contract_observations(
     gpu_streaming_tile,
     effective_backend,
     gpu_ctx,
+    per_cell_tiles=None,
+    per_cell_workspace=None,
+    platform=None,
+    context_id=None,
+    revision=None,
+    grid_halo_px=None,
 ):
-    """Compute + emit per-cell shadow comparisons (read-only, never fatal).
+    """Compute + emit per-cell ADMIT-phase shadow comparisons (read-only).
 
-    Lazy-imports :mod:`shadow_contract` (never on the OFF path), rebuilds each
-    cell's descriptor from the FINAL admitted bundle facts (including the FROZEN
-    per-cell task input-strategy fact so a source-backed bounded cell is labelled
-    ``bounded_source``, never ``bounded_cache``), runs the pure comparison, and
-    emits one bounded ``shadow_contract`` event per cell through the EXISTING deep
+    Lazy-imports :mod:`shadow_contract` and :mod:`native_shadow` (never on the
+    OFF path), rebuilds each cell's descriptor from the FINAL admitted bundle
+    facts (including the FROZEN per-cell task input-strategy fact so a
+    source-backed bounded cell is labelled ``bounded_source``, never
+    ``bounded_cache``), feeds ONE immutable shared snapshot to V1 (frozen) and
+    V2 (frozen) while recording V0's actual ADMIT decision verbatim, and emits
+    one bounded ``shadow_contract`` event per cell through the EXISTING deep
     recorder. Nothing is mutated and nothing is fed back into any decision.
+
+    The historical GLOBAL-tile defect is fixed here: the tile is resolved PER
+    CELL (a per-Cell admitted tile when ``per_cell_tiles`` names it, else the
+    global admitted tile), and its provenance/scope are recorded explicitly — a
+    global plan candidate is never relabelled as a per-Cell executed tile.
     """
     try:
         from .core.zegrid import shadow_contract as zshadow
+        from .core.zegrid import native_shadow as znsh
     except Exception:  # noqa: BLE001 - observer never fatal
         return
     try:
         profile = getattr(final_bundle, "storage_profile", "dense")
-        prefetch_units = int(
-            getattr(getattr(final_bundle, "envelope", None), "prefetch_units", 0) or 0
+        envelope = getattr(final_bundle, "envelope", None)
+        prefetch_units = int(getattr(envelope, "prefetch_units", 0) or 0)
+        margin_num = int(
+            getattr(envelope, "factor_num", rcontract.PLAN_FACTOR_NUM)
+        )
+        margin_den = int(
+            getattr(envelope, "factor_den", rcontract.PLAN_FACTOR_DEN)
         )
         vram_budget = gpu_ctx.get("vram_budget_bytes") if isinstance(gpu_ctx, dict) else None
         current_vram = getattr(final_bundle, "gpu_device_workspace_bytes", None)
         reservations = dict(getattr(final_bundle, "cell_reservations", {}) or {})
-        tile = cpu_streaming_tile
+        per_cell_tiles = dict(per_cell_tiles or {})
+        per_cell_workspace = dict(per_cell_workspace or {})
+        global_tile = cpu_streaming_tile
         if effective_backend == "gpu" and gpu_streaming_tile is not None:
-            tile = int(gpu_streaming_tile)
+            global_tile = int(gpu_streaming_tile)
         for (_row, _col, _cell, _patch, _mem), _spec, _task in zip(
             cell_ctxs, cell_specs, cell_tasks
         ):
@@ -259,34 +728,74 @@ def _emit_shadow_contract_observations(
             v1_profile = zshadow.storage_profile_to_v1(
                 profile, provider_hint=provider_hint
             )
-            comparison = zshadow.compare_cell(
-                dict(
-                    n_contributors=len(_mem.patch_ids),
-                    patch_hw=_patch.patch_shape_hw,
-                    tile_px=int(tile),
-                    storage_profile=v1_profile,
-                    backend="gpu" if effective_backend == "gpu" else "cpu",
-                    cache_workers=int(cache_workers_per_cell),
-                    cells_in_flight=int(cells_in_flight),
-                    prefetch_slots=int(prefetch_units),
-                ),
+            # PER-CELL tile fix: an admitted per-Cell tile wins; otherwise the
+            # global admitted tile is used and its scope is labelled global.
+            if cell_id in per_cell_tiles:
+                tile_px = int(per_cell_tiles[cell_id])
+                tile_scope = znsh.TILE_SCOPE_PER_CELL
+            else:
+                tile_px = int(global_tile)
+                tile_scope = znsh.TILE_SCOPE_GLOBAL
+            # B: per-cell ADMIT device workspace (typed PerCellEntry.device_peak_bytes)
+            # when available; else the global reference is explicitly labelled.
+            if cell_id in per_cell_workspace:
+                _v0_vram = int(per_cell_workspace[cell_id])
+                _vram_scope = "per_cell"
+            elif current_vram is not None:
+                _v0_vram = int(current_vram)
+                _vram_scope = "global_reference"
+            else:
+                _v0_vram = None
+                _vram_scope = "unknown"
+            _cell_context_id = (
+                f"{context_id}:{cell_id}" if context_id is not None else None
+            )
+            ctx = znsh.ShadowCellContext(
+                cell_id=cell_id,
+                n_contributors=len(_mem.patch_ids),
+                patch_hw=_patch.patch_shape_hw,
+                tile_px=tile_px,
+                tile_provenance=znsh.TILE_ADMITTED,
+                tile_scope=tile_scope,
+                storage_profile=v1_profile,
+                backend="gpu" if effective_backend == "gpu" else "cpu",
+                cache_workers=None,
+                worker_cap=int(cache_workers_per_cell),
+                cells_in_flight=int(cells_in_flight),
+                prefetch_slots=int(prefetch_units),
+                halo_px=znsh.DEFAULT_HALO_PX,
+                grid_halo_px=grid_halo_px,
+                platform=platform,
                 raw_available_bytes=int(available_now),
                 budget_bytes=int(per_cell_budget),
-                current_decision=(
+                margin_num=margin_num,
+                margin_den=margin_den,
+                vram_budget_bytes=(int(vram_budget) if vram_budget is not None else None),
+                v0_decision=(
                     "ACCEPT" if isinstance(resv, int) else "REFUSE"
                 ),
-                current_reservation_bytes=(resv if isinstance(resv, int) else None),
-                current_reason=(
-                    f"reserved (mode={chosen_mode})" if isinstance(resv, int) else "no reservation"
+                v0_reservation_bytes=(resv if isinstance(resv, int) else None),
+                v0_reason=(
+                    f"reserved (mode={chosen_mode})"
+                    if isinstance(resv, int) else "no reservation"
                 ),
-                vram_budget_bytes=(int(vram_budget) if vram_budget is not None else None),
-                current_vram_reservation_bytes=(
-                    int(current_vram) if current_vram is not None else None
-                ),
+                v0_vram_reservation_bytes=_v0_vram,
+                vram_scope=_vram_scope,
+                v0_phase=znsh.PHASE_ADMIT,
+                v0_context_id=_cell_context_id,
+                v0_revision=revision,
+                phase=znsh.PHASE_ADMIT,
+                context_id=_cell_context_id,
+                revision=revision,
+                provider=provider_hint,
+                provider_provenance="planned",
+                sink=_cell_sink_type_name(profile, mode=chosen_mode),
+                sink_provenance="planned",
             )
+            comparison = znsh.build_shadow_comparison(ctx)
             recorder.emit(
                 "shadow_contract",
-                **zshadow.telemetry_facts(comparison, cell_id=cell_id),
+                **znsh.shadow_telemetry_facts(comparison, cell_id=cell_id),
             )
     except Exception:  # noqa: BLE001 - observer never fatal
         pass
@@ -579,7 +1088,8 @@ _EXTERNAL_RETAIN_FOR_COMMIT = False
 
 # Fraction of available memory the R4 in-memory bound must fit within to select
 # the in-memory path (headroom for decode/cache transients + allocator variance).
-INMEM_AVAILABLE_FRAC = 0.80
+# SINGLE-SOURCED from the canonical 9/10 plan factor (ZM-MEMORY-90PCT-BETA).
+INMEM_AVAILABLE_FRAC = rcontract.PLAN_FACTOR_NUM / rcontract.PLAN_FACTOR_DEN  # 9/10
 # Normalization token for the ZeGrid engine when none is explicitly requested.
 DEFAULT_NORMALIZATION = "sky_mean"
 
@@ -6954,45 +7464,142 @@ def _r40_seam_capture(patches, nx, ny, result_by_cid, *, context):
     }
 
 
+def _r40_is_40_hex(sha: str) -> bool:
+    """A genuine 40-char lower-hex git sha (no substring/abbreviation)."""
+    return len(sha) == 40 and all(c in "0123456789abcdef" for c in sha)
+
+
+def _r40_valid_ref_name(ref: str) -> bool:
+    """Bound validation of a symbolic-HEAD git ref name (``refs/...`` only).
+
+    Mirrors the relevant ``git check-ref-format`` rules and runs BEFORE any file
+    lookup: the ref must start with ``refs/`` and must not be an absolute path,
+    traverse upward (``..``), carry dot/backslash/whitespace/control components or
+    git's forbidden punctuation. A malformed HEAD can therefore never read outside
+    the git dir.
+    """
+    if not ref or not ref.startswith("refs/"):
+        return False
+    if ".." in ref or "//" in ref or ref.endswith(("/", ".")) or "@{" in ref:
+        return False
+    for ch in ref:
+        o = ord(ch)
+        if o < 32 or o == 127 or ch in " ~^:?*[\\":
+            return False
+    for comp in ref.split("/"):
+        if not comp or comp.startswith(".") or comp.endswith(".lock"):
+            return False
+    return True
+
+
+def _r40_gitdir_from_pointer(pointer: Path):
+    """Resolve a ``.git`` pointer file (``gitdir:``) to its git dir, or None."""
+    try:
+        text = pointer.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):  # pragma: no cover - defensive
+        return None
+    if not text.lower().startswith("gitdir:"):
+        return None
+    target = Path(text.split(":", 1)[1].strip())
+    if not target.is_absolute():
+        target = pointer.parent / target
+    return target
+
+
+def _r40_common_dir(gitdir: Path):
+    """Resolve a per-worktree gitdir's common dir (``commondir``), else the gitdir.
+
+    A PRESENT but malformed ``commondir`` (a directory, a symlink to a directory,
+    a dangling symlink, unreadable / invalid UTF-8 / empty) returns ``None`` so
+    the caller fails closed instead of falling back to the worktree gitdir and
+    fabricating a ref provenance. Only a truly ABSENT ``commondir`` marker means
+    an ordinary repo (fall back to the gitdir itself).
+    """
+    commondir = gitdir / "commondir"
+    if not (commondir.exists() or commondir.is_symlink()):
+        return gitdir  # truly absent -> ordinary repo
+    if not commondir.is_file():
+        return None  # present but non-file (directory / symlink-to-dir / dangling)
+    try:
+        rel = commondir.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):  # pragma: no cover - defensive
+        return None
+    if not rel:
+        return None
+    target = Path(rel)
+    return target if target.is_absolute() else gitdir / target
+
+
+def _r40_head_from_gitdir(gitdir: Path, common: Path):
+    """Read HEAD of a git dir (ordinary or linked worktree) into a 40-hex sha.
+
+    ``common`` is the resolved common git dir (== ``gitdir`` for an ordinary repo).
+    Returns None (fail closed) on a missing/malformed HEAD or ref.
+    """
+    try:
+        head = (gitdir / "HEAD").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):  # pragma: no cover - defensive
+        return None
+    if not head.startswith("ref:"):
+        # detached HEAD: the HEAD file holds the sha directly
+        return head if _r40_is_40_hex(head) else None
+    ref = head[4:].strip()
+    if not _r40_valid_ref_name(ref):
+        return None
+    for base in (gitdir, common):
+        ref_file = base / ref
+        if ref_file.is_file():
+            try:
+                sha = ref_file.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError):  # pragma: no cover - defensive
+                return None
+            return sha if _r40_is_40_hex(sha) else None
+    for base in (common, gitdir):
+        packed = base / "packed-refs"
+        if not packed.is_file():
+            continue
+        try:
+            for line in packed.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith(("#", "^")):
+                    continue
+                sha, _, name = line.partition(" ")
+                if name.strip() == ref:
+                    return sha if _r40_is_40_hex(sha) else None
+        except (OSError, UnicodeDecodeError):  # pragma: no cover - defensive
+            return None
+    return None
+
+
 def _r40_repo_head(start=None):
-    """Best-effort 40-hex git HEAD of this checkout (else ``None``; never invented)."""
+    """Best-effort 40-hex git HEAD of this checkout (else ``None``; never invented).
+
+    Walks from ``start`` (or this module) up to the NEAREST ``.git`` marker,
+    resolving ordinary ``.git`` directories, ``.git`` pointer files (relative or
+    absolute gitdir) and linked worktrees (per-worktree gitdir + relative/absolute
+    ``commondir``). The nearest marker is authoritative: a malformed marker fails
+    closed (``None``) instead of silently using an unrelated outer repo. Read-only,
+    no subprocess.
+    """
     try:
         root = Path(start or __file__).resolve()
     except OSError:  # pragma: no cover - defensive
         return None
     for base in [root, *root.parents]:
-        head = base / ".git" / "HEAD"
-        if not head.is_file():
-            continue
-        try:
-            text = head.read_text(encoding="utf-8").strip()
-        except OSError:  # pragma: no cover - defensive
+        git = base / ".git"
+        if git.is_dir():
+            return _r40_head_from_gitdir(git, git)
+        if git.is_file():
+            gitdir = _r40_gitdir_from_pointer(git)
+            if gitdir is None:
+                return None
+            common = _r40_common_dir(gitdir)
+            if common is None:
+                return None
+            return _r40_head_from_gitdir(gitdir, common)
+        if git.is_symlink():
+            # A broken symlinked ``.git`` marker: fail closed, never an outer repo.
             return None
-        sha = text
-        if text.startswith("ref:"):
-            ref_name = text.split(":", 1)[1].strip()
-            ref = base / ".git" / ref_name
-            if ref.is_file():
-                try:
-                    sha = ref.read_text(encoding="utf-8").strip()
-                except OSError:  # pragma: no cover - defensive
-                    return None
-            else:
-                packed = base / ".git" / "packed-refs"
-                sha = None
-                if packed.is_file():
-                    try:
-                        for line in packed.read_text(encoding="utf-8").splitlines():
-                            if not line or line.startswith(("#", "^")):
-                                continue
-                            parts = line.split()
-                            if len(parts) == 2 and parts[1] == ref_name:
-                                sha = parts[0]
-                                break
-                    except OSError:  # pragma: no cover - defensive
-                        sha = None
-        if isinstance(sha, str) and len(sha) == 40 and all(c in "0123456789abcdef" for c in sha):
-            return sha
     return None
 
 
@@ -7776,6 +8383,63 @@ def _consume_stack_cell(prepared, *, tile_size=None):
             planned_sink=_cell_sink_type_name(storage_profile, mode=mode),
             model_bound_bytes=int(bound) if isinstance(bound, int) else None,
         )
+        # ZM-ZEGRID-V2-NATIVE-SHADOW: RUN-phase shadow snapshot. Taken AFTER the
+        # effective execution parameters are known (the ACTUAL tile this unit
+        # runs with — already shrink/backend/worker adapted) and BEFORE the
+        # measured stacking operation below. Pure observation; the admitted
+        # budget/reservation facts come from the run-scoped ADMIT context so a
+        # shrink NEVER relabels a stale planned tile as RUN.
+        if _shadow_contract_enabled():
+            # R3 containment: ALL observer-only preparation AND emission is
+            # fenced by ONE non-fatal guard. A controlled provider/sink/prep
+            # failure can never escape into the cell stack path (and no core
+            # error/cancellation is caught here: no core work is in the fence).
+            try:
+                # The EFFECTIVE tile this unit really runs with (the historical
+                # worker-global ``_STACK_TILE_SIZE`` is the CPU fallback; the
+                # explicit payload tile wins after a shrink/adaptation).
+                _run_effective_tile = tile_size
+                if _run_effective_tile is None and mode == "external":
+                    _run_effective_tile = (prepared.get("external_info") or {}).get(
+                        "tile_size"
+                    )
+                if _run_effective_tile is None:
+                    _run_effective_tile = _STACK_TILE_SIZE
+                _emit_shadow_run_observation(
+                    cell_id=cid,
+                    tile_px=int(_run_effective_tile) if _run_effective_tile is not None else None,
+                    storage_profile=storage_profile,
+                    n_frames=int(len(mem.patch_ids)) if hasattr(mem, "patch_ids") else 0,
+                    patch_hw=patch_shape_hw,
+                    backend=str(getattr(_STACK_CONFIG, "backend", "cpu")),
+                    planned_provider=_cell_provider_type_name(
+                        storage_profile, source_backed=(_src_ctx is not None), mode=mode
+                    ),
+                    planned_sink=_cell_sink_type_name(storage_profile, mode=mode),
+                    mode=str(mode),
+                    bound=bound,
+                    revision=prepared.get("_shadow_revision"),
+                    fresh_raw_available_bytes=prepared.get(
+                        "_tile_prefetch_raw_available_bytes"
+                    ),
+                    fresh_host_budget_bytes=prepared.get(
+                        "_tile_prefetch_host_budget_bytes"
+                    ),
+                    fresh_vram_budget_bytes=prepared.get(
+                        "_shadow_vram_budget_bytes"
+                    ),
+                    fresh_device_workspace_bytes=prepared.get(
+                        "_shadow_device_workspace_bytes"
+                    ),
+                    fresh_aggregate_bytes=prepared.get(
+                        "_shadow_aggregate_bytes"
+                    ),
+                    fresh_cache_workers=prepared.get(
+                        "_shadow_cache_workers_effective"
+                    ),
+                )
+            except Exception:  # noqa: BLE001 - observer never fatal
+                pass
         # ZM-ZEGRID-INSTRUMENTED-BETA: one bounded consumer-side sweep at the stack
         # window (covers any concurrent producer overlap). Observation only.
         try:
@@ -13755,11 +14419,16 @@ def _r55_active_external_decide(
     # can only shrink the gauge ladder to the frozen ONE worker.
     _credit_session = gauge_credit
     _credit_decision = None
+    _credit_valid = False
     if _credit_session is not None and not bool(facts.get("gauge_restored")):
-        _credit_decision, _ignored_credit = _credit_session.decision_for_bundle(
+        _credit_decision, _usable_credit = _credit_session.decision_for_bundle(
             bundle, p_gauge_raw=_r55_gauge_pairs_singleton_raw(facts)
         )
-        if _credit_session.grants_credit(_credit_decision):
+        # Fail closed on a rejected decision (a budget mismatch returns
+        # credit=None): fall back to RAM-only admission, never rebuild a
+        # mismatched credit from the decision.
+        _credit_valid = _usable_credit is not None
+        if _credit_valid and _credit_session.grants_credit(_credit_decision):
             facts["gauge_workers"] = 1
             # ZM-GAUGE-COUNTS-DECOUPLING: a swap credit finances exactly ONE
             # gauge worker. Counts may NEVER run concurrently on a credited
@@ -13789,7 +14458,7 @@ def _r55_active_external_decide(
             trial = _r55_trial_with_workers(facts, gauge, cache)
             requests = _r55_active_phase_requests(trial)
             _trial_credit = None
-            if _credit_session is not None:
+            if _credit_valid:
                 _trial_credit = _credit_session.plan_credit(
                     _credit_decision, workers=int(gauge)
                 )
@@ -14229,11 +14898,16 @@ def _r55_active_decide(
     # never applied, so policy ON + comfortable RAM stays byte-identical.
     _credit_session = gauge_credit
     _credit_decision = None
+    _credit_valid = False
     if _credit_session is not None and not bool(facts.get("gauge_restored")):
-        _credit_decision, _ignored_credit = _credit_session.decision_for_bundle(
+        _credit_decision, _usable_credit = _credit_session.decision_for_bundle(
             bundle, p_gauge_raw=_r55_gauge_pairs_singleton_raw(facts)
         )
-        if _credit_session.grants_credit(_credit_decision):
+        # Fail closed on a rejected decision (a budget mismatch returns
+        # credit=None): fall back to RAM-only admission, never rebuild a
+        # mismatched credit from the decision.
+        _credit_valid = _usable_credit is not None
+        if _credit_valid and _credit_session.grants_credit(_credit_decision):
             # §4.7 eligibility requires exactly one gauge worker. This is a
             # SHRINK of the admissible ladder, only taken when the credit is
             # actually granted (never on comfortable RAM).
@@ -14267,7 +14941,7 @@ def _r55_active_decide(
             trial = _r55_trial_with_workers(facts, gauge, cache)
             requests = _r55_active_phase_requests(trial)
             _trial_credit = None
-            if _credit_session is not None:
+            if _credit_valid:
                 _trial_credit = _credit_session.plan_credit(
                     _credit_decision, workers=int(gauge)
                 )
@@ -21991,6 +22665,25 @@ def _run_single(
     cpu_streaming_tile = int(_initial_bundle.cpu_streaming_tile)
     workers = int(_initial_bundle.gauge_workers)
     cache_build_workers = int(_initial_bundle.cache_build_workers)
+    # ZM-ZEGRID-V2-NATIVE-SHADOW: genuine PLAN-phase snapshot at the planning
+    # candidate boundary (BEFORE the admission decision). The planned tile/
+    # concurrency/budget come from the INITIAL bundle; V0 has not decided yet.
+    # Observation-only, fully fenced (never a fabricated ADMIT decision).
+    if _shadow_contract_enabled() and _deep is not None:
+        try:
+            _emit_shadow_plan_observations(
+                _deep,
+                _initial_bundle,
+                cell_ctxs,
+                effective_backend=(
+                    "gpu" if bool(_initial_bundle.gpu_used) else "cpu"
+                ),
+                platform=_shadow_platform(),
+                context_id=_deep_attempt_id,
+                revision=0,
+            )
+        except Exception:  # noqa: BLE001 - observer never fatal
+            pass
     _emit(
         f"ZeGrid: CPU streaming tile — selected={_cs_selected} "
         f"(preferred={cpu_streaming.get('preferred_tile_size')}, "
@@ -23728,19 +24421,87 @@ def _run_single(
     # it recomputes V1's prediction/decision from the SAME admitted facts and
     # emits a bounded ``shadow_contract`` event. Read-only: the FINAL admitted
     # bundle (and every emitted value) is byte-identical ON vs OFF.
+    #
+    # ZM-ZEGRID-V2-NATIVE-SHADOW: the SAME admitted facts are also published as
+    # the run-scoped context the consumer reads at consumer_start, so the
+    # RUN-phase snapshot carries the ADMIT budget/margin/reservation facts and a
+    # post-shrink tile is never relabelled as the stale planned one.
     if _shadow_contract_enabled() and _deep is not None:
-        _emit_shadow_contract_observations(
-            _deep, _final, cell_ctxs, cell_specs, cell_tasks,
-            available_now=available_now,
-            per_cell_budget=per_cell_budget,
-            chosen_mode=chosen_mode,
-            cells_in_flight=cells_in_flight,
-            cache_workers_per_cell=cache_workers_per_cell,
-            cpu_streaming_tile=cpu_streaming_tile,
-            gpu_streaming_tile=gpu_streaming_tile,
-            effective_backend=_effective_backend,
-            gpu_ctx=gpu_ctx,
-        )
+        # J5 containment: ALL observer-only preparation AND emission is fenced
+        # by ONE non-fatal guard. A broken envelope/platform/plan can never
+        # escape into the core admission path (and no core error is caught here
+        # because this block performs no core work).
+        try:
+            _shadow_platform_token = _shadow_platform()
+            _shadow_margin_num = int(
+                getattr(_final.envelope, "factor_num", rcontract.PLAN_FACTOR_NUM)
+            )
+            _shadow_margin_den = int(
+                getattr(_final.envelope, "factor_den", rcontract.PLAN_FACTOR_DEN)
+            )
+            _shadow_prefetch = int(
+                getattr(_final.envelope, "prefetch_units", 0) or 0
+            )
+            # J1: derive the AUTHORITATIVE per-cell admitted tile map from the
+            # actual per-Cell plan (the same source the GPU workers use), never
+            # a manual argument. Empty for a homogeneous base plan -> global
+            # fallback stays honest.
+            _shadow_per_cell_tiles = _shadow_admitted_per_cell_tiles(
+                _r55_active_gpu_decision
+            )
+            _shadow_per_cell_workspace = _shadow_admitted_per_cell_workspace(
+                _r55_active_gpu_decision
+            )
+            _emit_shadow_contract_observations(
+                _deep, _final, cell_ctxs, cell_specs, cell_tasks,
+                available_now=available_now,
+                per_cell_budget=per_cell_budget,
+                chosen_mode=chosen_mode,
+                cells_in_flight=cells_in_flight,
+                cache_workers_per_cell=cache_workers_per_cell,
+                cpu_streaming_tile=cpu_streaming_tile,
+                gpu_streaming_tile=gpu_streaming_tile,
+                effective_backend=_effective_backend,
+                gpu_ctx=gpu_ctx,
+                per_cell_tiles=_shadow_per_cell_tiles,
+                per_cell_workspace=_shadow_per_cell_workspace,
+                platform=_shadow_platform_token,
+                context_id=_deep_attempt_id,
+                revision=0,
+                grid_halo_px=halo_px,
+            )
+            _set_shadow_run_context({
+                "raw_available_bytes": int(available_now),
+                "budget_bytes": int(per_cell_budget),
+                "margin_num": _shadow_margin_num,
+                "margin_den": _shadow_margin_den,
+                "vram_budget_bytes": (
+                    gpu_ctx.get("vram_budget_bytes")
+                    if isinstance(gpu_ctx, dict) else None
+                ),
+                "v0_vram_reservation_bytes": getattr(
+                    _final, "gpu_device_workspace_bytes", None
+                ),
+                # B: the authoritative per-cell ADMIT device workspace map (typed
+                # PerCellEntry.device_peak_bytes), so the RUN V0/current_* fields
+                # read the MATCHING cell's immutable ADMIT workspace, not a global
+                # reference.
+                "per_cell_workspace": _shadow_per_cell_workspace,
+                "backend": _effective_backend,
+                "cells_in_flight": int(cells_in_flight),
+                "worker_cap": int(cache_workers_per_cell),
+                "cache_workers_actual": None,
+                "prefetch_slots": _shadow_prefetch,
+                "platform": _shadow_platform_token,
+                "context_id": _deep_attempt_id,
+                "revision": 0,
+                "grid_halo_px": halo_px,
+                "cell_reservations": dict(
+                    getattr(_final, "cell_reservations", {}) or {}
+                ),
+            })
+        except Exception:  # noqa: BLE001 - observer never fatal
+            _clear_shadow_run_context()
 
     # Per-cell bounds of the FINAL bundle (the values the workers really use).
     # ``cell_tasks`` is aligned with ``cell_specs``/``cell_ctxs``, so the FROZEN
@@ -26157,6 +26918,12 @@ def _run_single(
         """
         tile = int(gpu_mapping["gpu_streaming_tile"])
         workers = int(gpu_mapping["workers_per_unit"])
+        # R5/C: a recovery/retry ENTRY (same admitted tile, possibly a smaller
+        # effective worker set) is a NEW effective context. Bump the monotonic
+        # observation revision so the next consume records a distinct revision
+        # even without a tile change. ON-only, guarded; never a decision input.
+        if _shadow_contract_enabled() and int(recovery_retries) > 0:
+            _bump_shadow_revision()
         # ZM-CACHE-PRODUCER-HOST-RECOVERY: CPU cache-preparation workers are a
         # RUNTIME knob. A bounded producer retry (and its boundary hysteresis)
         # may declare a STRICTLY SMALLER effective count for this attempt only;
@@ -26395,6 +27162,10 @@ def _run_single(
             "units": [],
             "attempts": [],
             "last_host_facts": None,
+            # R1: MONOTONIC effective-context revision for the RUN snapshot
+            # (incremented on every run-wide shrink so EVERY affected cell gets
+            # a new revision, never derived from a per-call attempt list).
+            "shadow_revision": 0,
         }
         tile_lock = threading.Lock()
         initial_tile = int(tile)
@@ -26416,6 +27187,10 @@ def _run_single(
                     "tile": int(_entry.tile_px),
                     "shrink_history": [],
                     "units": [],
+                    # R1: per-Cell MONOTONIC effective-context revision
+                    # (incremented on this Cell's own shrink/effective-context
+                    # change; never derived from a per-call attempt list).
+                    "shadow_revision": 0,
                     # REWORK-1 (M2 provenance): a PARTIAL resume restores the
                     # already-committed Cells. Their tile is the frozen plan
                     # AFTER the durable caps/commit evidence, not something this
@@ -26517,6 +27292,11 @@ def _run_single(
                 raise
             if "empty_result" in prepared:
                 prepared["_empty_unit"] = True
+            # A: carry the ALREADY-computed effective per-cell worker limit
+            # (the memoized producer/controller fact) for the RUN observer;
+            # never re-invokes the boundary decision. ON-only, no decision input.
+            if _shadow_contract_enabled():
+                prepared["_shadow_cache_workers_effective"] = int(_cw)
             return prepared
 
         _percell_host_by_cell: dict[str, int] = {}
@@ -27171,6 +27951,8 @@ def _run_single(
                     with tile_lock:
                         _prev_tile = int(_pcell_state["tile"])
                         _pcell_state["tile"] = int(chosen)
+                        if _shadow_contract_enabled():
+                            _bump_shadow_revision()
                         _pcell_state["shrink_history"].append(
                             {
                                 "schema": _R55E11_TILE_RUNTIME_SCHEMA,
@@ -27252,6 +28034,8 @@ def _run_single(
                         tile_state["mapping"] = dict(mapping_new)
                         tile_state["candidate"] = materialized
                         tile_state["bundle"] = bundle_new
+                        if _shadow_contract_enabled():
+                            _bump_shadow_revision()
                         tile_state["attempts"].extend(
                             [dict(a) for a in shrink_attempts]
                         )
@@ -27366,6 +28150,28 @@ def _run_single(
             payload["_stack_tile_size"] = int(tile_now)
             if _pcell_state is not None:
                 payload["_percell"] = True
+            # R1/R4: MONOTONIC effective-context revision, recorded ONLY when
+            # the shadow observer is ON (the OFF path adds no shadow key and
+            # does no shadow work). A run-wide shrink increments the shared
+            # counter (so EVERY affected cell gets a new revision); a per-Cell
+            # shrink increments that Cell's own counter. Never derived from a
+            # per-call attempt list that resets.
+            if _shadow_contract_enabled():
+                payload["_shadow_revision"] = _current_shadow_revision()
+                # R2: carry the FRESH revalidated device facts (from the same
+                # ``check`` the controller already computed) so the RUN event
+                # never relabels the stale ADMIT VRAM/workspace as fresh.
+                payload["_shadow_vram_budget_bytes"] = int(
+                    check.get("vram_budget_bytes")
+                    or 0
+                )
+                payload["_shadow_device_workspace_bytes"] = int(
+                    peak_used
+                )
+                payload["_shadow_aggregate_bytes"] = int(
+                    check.get("host_aggregate_bytes")
+                    or 0
+                )
             # F2 (rework R1): carry the AUTHORITATIVE checkpoint facts for the
             # EFFECTIVE tile (post-shrink ``check``) into the consumer. The
             # executor admits the slot only when
@@ -35323,6 +36129,13 @@ def run_zegrid_mode(
                 pass
             try:
                 zdeep.close_all("run_exit")
+            except Exception:
+                pass
+            # J3: clear the run-scoped shadow context on EVERY outcome so a
+            # subsequent run/attempt in the same process can never read a stale
+            # admitted budget/margin/reservation snapshot.
+            try:
+                _clear_shadow_run_context()
             except Exception:
                 pass
 

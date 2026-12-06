@@ -1035,5 +1035,7 @@
     "qt_zegrid_resume_staging_recovery": "Sama-keyrslu staging eftir hrun fannst (ekkert CURRENT.json): heldur áfram. Vélin staðfestir auðkenni/commits og birtir; staging-gögn eru ekki talin fullkomin.",
     "qt_zegrid_resume_pre_marker_residue": "Tómt pre-marker leif sama keyrslu fannst ({generations}, ekkert CURRENT.json): heldur áfram. Það er aldrei talið fullkomin útgáfa; engu er eytt eða breytt, og vélin birtir NÝJA kynslóð.",
     "qt_zegrid_resume_staging_refused": "Engin staðfest útgáfa er til fyrir valda keyrslu og ekki er hægt að sanna að sama-keyrslu staging sé öruggt ({reason}). Engu var breytt.",
-    "qt_zegrid_resume_publication_ownership": "Útgáfurótin inniheldur efni sem tilheyrir ekki völdu keyrslunni ({reason}). Veldu aðra úttaksmöppu; engu var breytt."
+    "qt_zegrid_resume_publication_ownership": "Útgáfurótin inniheldur efni sem tilheyrir ekki völdu keyrslunni ({reason}). Veldu aðra úttaksmöppu; engu var breytt.",
+    "qt_field_zegrid_gpu_percell_label": "Aðlöguð GPU-flís á hvern reit — tilraunakennt",
+    "qt_field_zegrid_gpu_percell_tip": "Tilraunakennt og sjálfgefið óvirkt. Þegar virkt í ZeGrid-ACTIVE-keyrslu með GPU er hver reitur skipulagður á eigin GPU-flísastiga og byrjar á eigin minnis-samþykktri flís; flís reits getur aðeins minnkað í keyrslunni, aldrei stækkað. Óvirkt heldur sögulegri heildar-GPU-áætlun óbreyttri. Vísindi, rúmfræði, halo, gauge og úttak breytast ekki; þetta er hunsað þegar GPU er óvirkt eða tímaáætlunin er ekki Active."
 }

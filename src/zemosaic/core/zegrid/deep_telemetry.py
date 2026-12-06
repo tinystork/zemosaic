@@ -224,6 +224,27 @@ _SHADOW_CONTRACT_KEYS = frozenset(
         "v1_producer_owned_bytes", "v1_producer_owner_bytes",
         "qualified_count", "partially_qualified_count", "residual_unknown_count",
         "divergence", "counterfactual_label",
+        # ZM-ZEGRID-V2-NATIVE-SHADOW: phase/correlation + shared context + V2
+        # (additive; the V1 field names above are preserved verbatim).
+        "phase", "source_phase", "context_id", "revision",
+        "source_context_id", "source_revision",
+        "tile_provenance", "tile_scope",
+        "comparability", "not_comparable_reason",
+        "platform", "halo_px", "grid_halo_px",
+        "worker_cap", "worker_limit", "cache_workers_actual",
+        "provider", "provider_provenance", "sink", "sink_provenance",
+        "resource_provenance",
+        "run_vram_budget_bytes", "run_vram_reservation_bytes",
+        "consumer_bound_bytes", "run_aggregate_bytes", "worker_provenance",
+        "host_provenance", "vram_provenance", "workspace_provenance",
+        "bound_provenance", "aggregate_provenance", "prefetch_provenance",
+        "cells_provenance", "vram_scope",
+        "v2_model_version", "v2_coefficient_fingerprint",
+        "v2_decision", "v2_device_decision",
+        "v2_required_host_reservation_bytes", "v2_consumer_bound_bytes",
+        "v2_worker_reservation_bytes", "v2_producer_owned_forecast_bytes",
+        "v2_conservative_owner_inventory_bytes", "v2_overall_qualification",
+        "v2_platform", "v2_worker_domain_reason",
     }
 )
 

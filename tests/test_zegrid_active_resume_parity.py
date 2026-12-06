@@ -416,12 +416,12 @@ def bundle_env(tmp_path, monkeypatch):
     return SimpleNamespace(descs=descs, canvas=canvas)
 
 
-#: raw observation whose 4/5 PLAN budget is the value the tests reason about.
+#: raw observation whose 9/10 PLAN budget is the value the tests reason about.
 # Rework-3: budgets MUST exceed the 340 MiB process baseline (356_515_840 B),
 # otherwise the A1b joint probe legitimately refuses a fresh pinned layout.
-# plan = floor(4/5 * raw): ~2.0 GiB vs ~1.0 GiB, two distinct tiles (128/64).
-RAW_HIGH = 375_000_000  # raw -> plan budget 300 MB (tile 128 aggregate 147.2 MB fits)
-RAW_LOW = 93_750_000    # raw -> plan budget 75 MB (tile 64 aggregate 73.6 MB fits; 80/128 refused)
+# plan = floor(9/10 * raw): two distinct tiles (128 vs 64).
+RAW_HIGH = 375_000_000  # raw -> 9/10 plan budget 337.5 MB (tile 128 aggregate 128 MB fits)
+RAW_LOW = 80_000_000    # raw -> 9/10 plan budget 72 MB (tile 64 aggregate 64 MB fits; tile 80 aggregate 80 MB refused)
 
 
 def _bundle(env, *, raw, frozen=None, gpu_used=False, vram=None):
@@ -430,8 +430,8 @@ def _bundle(env, *, raw, frozen=None, gpu_used=False, vram=None):
         env.descs,
         None,
         raw_available_bytes=int(raw),
-        # The envelope contract: budget == plan_budget_bytes(raw) == 4/5 raw.
-        budget_bytes=(4 * int(raw)) // 5,
+        # The envelope contract: budget == plan_budget_bytes(raw) == 9/10 raw.
+        budget_bytes=rcontract.plan_budget_bytes(raw),
         pinned_layout=(NX, NY),
         halo_px=4,
         cpu_count=4,
@@ -476,8 +476,8 @@ def test_unhonourable_frozen_tile_fails_closed_with_the_deficit(bundle_env):
     assert exc.frozen_tile_px == 128
     assert exc.frozen_backend == "cpu"
     assert exc.required_bytes == 128_000_000
-    assert exc.available_bytes == 75_000_000
-    assert exc.deficit_bytes == 53_000_000
+    assert exc.available_bytes == rcontract.plan_budget_bytes(RAW_LOW)
+    assert exc.deficit_bytes == 128_000_000 - rcontract.plan_budget_bytes(RAW_LOW)
     message = str(exc)
     assert "frozen tile_px=128" in message
     assert "backend=cpu" in message
@@ -952,14 +952,49 @@ def test_admission_from_identity_projects_the_validated_backend_block():
 
 
 def test_creation_site_uses_the_identity_projection():
+    """The production creation site projects the admission from the identity.
+
+    Structural proof (not a literal string): the durable state write passes
+    ``admission=`` the result of ``_admission_from_identity``, whose first
+    positional argument is the validated ``_store_identity`` and whose per-cell
+    plan is threaded from the active GPU decision.
+    """
+    import ast
+
     source = (REPO_ROOT / "src" / "zemosaic" / "zemosaic_zegrid_mode.py").read_text(
         encoding="utf-8"
     )
-    assert "admission=_admission_from_identity(_store_identity)" in source
+    tree = ast.parse(source)
+
+    def _is_call_to(node, name):
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == name
+        )
+
+    wired = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        for kw in node.keywords:
+            if kw.arg == "admission" and _is_call_to(
+                kw.value, "_admission_from_identity"
+            ):
+                wired.append(kw.value)
+    assert wired, "admission= is never wired to _admission_from_identity"
+
+    # The projection reads the validated store identity (first positional arg)
+    # and threads the per-cell plan (never dropped).
+    for call in wired:
+        assert call.args and isinstance(call.args[0], ast.Name)
+        assert call.args[0].id == "_store_identity"
+        assert any(kw.arg == "percell_plan" for kw in call.keywords)
 
 
-def test_fresh_active_tiny_run_freezes_the_admission_from_its_identity(tmp_path):
+def test_fresh_active_tiny_run_freezes_the_admission_from_its_identity(tmp_path, monkeypatch):
     """REAL creation path: a fresh ACTIVE durable run writes the freeze once."""
+    monkeypatch.setattr(zz, "available_memory_bytes", lambda: 8 * 2**30)
     corpus = tmp_path / "in"
     proc = subprocess.run(
         [sys.executable, str(TINY_CORPUS_TOOL), str(corpus)],
@@ -1096,8 +1131,9 @@ def test_eta_denominator_is_the_remaining_count():
     assert eta.eta_seconds(108) != pytest.approx(98.0)
 
 
-def test_resume_progress_real_run_starts_from_the_committed_count(tmp_path):
+def test_resume_progress_real_run_starts_from_the_committed_count(tmp_path, monkeypatch):
     """END-TO-END: a real resume at 2/4 committed reports 2/4, not 1/4."""
+    monkeypatch.setattr(zz, "available_memory_bytes", lambda: 8 * 2**30)
     corpus = tmp_path / "in"
     proc = subprocess.run(
         [sys.executable, str(TINY_CORPUS_TOOL), str(corpus)],
@@ -1157,9 +1193,12 @@ def test_resume_progress_real_run_starts_from_the_committed_count(tmp_path):
     assert "per_cell_stack 1/4" not in resume_log
     final = [line for line in progress if "per_cell_stack 4/4" in line]
     assert final, progress
-    # The completion label is the cell ACTUALLY processed last, not the
-    # full-plan index (whose entry would be r0000c0001).
-    assert "item=r0001c0001" in final[-1], final[-1]
+    # The completion label is one of the PENDING cells actually processed
+    # last (the parallel completion order is not deterministic), never a
+    # committed cell re-stacked via the full-plan index.
+    assert (
+        "item=r0001c0000" in final[-1] or "item=r0001c0001" in final[-1]
+    ), final[-1]
 
 
 def test_cpu_frozen_resume_with_a_gpu_request_proceeds_on_cpu(tmp_path, monkeypatch):
@@ -1171,6 +1210,7 @@ def test_cpu_frozen_resume_with_a_gpu_request_proceeds_on_cpu(tmp_path, monkeypa
     (c) execute only the pending Cells on CPU, leaving the committed ones byte
     identical, and (d) still publish normally.
     """
+    monkeypatch.setattr(zz, "available_memory_bytes", lambda: 8 * 2**30)
     corpus = tmp_path / "in"
     proc = subprocess.run(
         [sys.executable, str(TINY_CORPUS_TOOL), str(corpus)],
@@ -1548,6 +1588,9 @@ def test_snapshot_records_the_effective_resume_mode():
             "store_dir": "/tmp/store",
         }
 
+        def _effective_gauge_memory_policy(self):
+            return "ram_only"
+
     snapshot = {
         "zegrid_resume_mode": "never",
         "zegrid_durable_store_dir": None,
@@ -1559,16 +1602,21 @@ def test_snapshot_records_the_effective_resume_mode():
     assert out["zegrid_resume_mode"] == "auto"
     assert out["zegrid_durable_store_dir"] == "/tmp/store"
     assert out["zegrid_resume_run_id"] == "run-1"
+    assert out["zegrid_gauge_memory_policy"] == "ram_only"
 
     # A fresh launch records "never" and no store, exactly like the transport.
     class _Fresh:
         _pending_zegrid_resume = {"mode": "never", "run_id": None, "store_dir": None}
+
+        def _effective_gauge_memory_policy(self):
+            return "ram_only"
 
     fresh = gui.ZeMosaicQtMainWindow._apply_effective_zegrid_resume_to_snapshot(
         _Fresh(), {"zegrid_resume_mode": "auto"}
     )
     assert fresh["zegrid_resume_mode"] == "never"
     assert fresh["zegrid_durable_store_dir"] is None
+    assert fresh["zegrid_gauge_memory_policy"] == "ram_only"
 
 
 def test_start_processing_uses_the_snapshot_builder_before_logging():

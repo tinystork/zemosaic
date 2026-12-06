@@ -149,7 +149,7 @@ def _bundle(
     return zz._build_execution_bundle(
         canvas, descs, None,
         raw_available_bytes=int(raw),
-        budget_bytes=(4 * int(raw)) // 5,
+        budget_bytes=(9 * int(raw)) // 10,
         cpu_count=8,
         cache_root=str(tmp_path / "cache"),
         pinned_layout=(2, 2),
@@ -166,7 +166,7 @@ def _bundle(
 def test_frozen_external_upgrades_to_ram_tile_when_fresh_admission_fits(
     tmp_path, monkeypatch
 ):
-    # budget = 320 MiB; the frozen external spool is single-owner, the fresh
+    # budget = 360 MiB; the frozen external spool is single-owner, the fresh
     # ram_tile plan needs 5 MiB at the frozen tile 16. The upgrade must happen
     # and carry the EXACT observation/envelope of the decision.
     raw = 400 * MIB
@@ -198,7 +198,7 @@ def test_frozen_external_upgrades_to_ram_tile_when_fresh_admission_fits(
 
     observation = record["ram_observation"]
     assert observation["raw_available_bytes"] == raw
-    assert observation["plan_budget_bytes"] == (4 * raw) // 5
+    assert observation["plan_budget_bytes"] == (9 * raw) // 10
     assert observation["frozen_tile_px"] == 16
     assert observation["frozen_column_batch"] == 1
     assert observation["ram_tile_required_bytes"] == 5 * MIB
@@ -209,7 +209,7 @@ def test_frozen_external_upgrades_to_ram_tile_when_fresh_admission_fits(
     )
     # The plan genuinely fits the budget that admitted it.
     assert bundle.envelope.aggregate_bytes <= bundle.envelope.budget_bytes
-    assert bundle.envelope.budget_bytes == (4 * raw) // 5
+    assert bundle.envelope.budget_bytes == (9 * raw) // 10
 
     # The block is strict JSON (it is published verbatim in the manifest).
     json.dumps(block)
@@ -248,7 +248,7 @@ def test_upgrade_keeps_the_frozen_tile_and_never_grows_it(
 def test_frozen_external_stays_external_when_ram_tile_does_not_fit(
     tmp_path, monkeypatch
 ):
-    # Every ladder tile needs 1000 MiB > the 320 MiB plan budget. The fresh
+    # Every ladder tile needs 1000 MiB > the 360 MiB plan budget. The fresh
     # admission misses, so the run keeps its frozen external class: no
     # transition, the frozen tile and column batch, one Cell in flight.
     bundle = _bundle(
@@ -774,7 +774,7 @@ def test_fresh_run_never_records_a_transition(tmp_path, monkeypatch):
         return zz._build_execution_bundle(
             canvas, descs, None,
             raw_available_bytes=400 * MIB,
-            budget_bytes=320 * MIB,
+            budget_bytes=360 * MIB,
             cpu_count=8,
             cache_root=str(tmp_path / "cache"),
             pinned_layout=(2, 2),

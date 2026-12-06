@@ -6,7 +6,8 @@ product admission path:
 * a FRESH rising observation grows a SHRUNK plan one bounded field at a time,
   through canonical materialization (fresh costs, never stale projections),
   and never changes the backend (no CPU->GPU promotion);
-* the 4/5 PLAN hysteresis prevents micro-rise oscillation;
+* a grow step must fit the fresh 9/10 PLAN budget (equal-margin contract, no
+  dead band); a strictly insufficient PLAN budget refuses;
 * a pinned/frozen admission is never regrown;
 * the trail publishes every grow step with step/from/to/reason_code/at.
 """
@@ -98,7 +99,7 @@ def _decision_and_bundle(tmp_path, monkeypatch, *, raw=1200 * MIB, table=None):
             table[int(tile) if tile is not None else zz.STREAM_TILE_SIZE]
         ),
     )
-    budget = (4 * int(raw)) // 5
+    budget = rcontract.plan_budget_bytes(raw)
     bundle = zz._build_execution_bundle(
         canvas, descs, None,
         raw_available_bytes=int(raw), budget_bytes=budget,
@@ -156,7 +157,14 @@ def test_f5_grow_step_is_one_field_and_retariffs_costs(tmp_path, monkeypatch):
     zs.assert_grow_only(shrunk, grown)
 
 
-def test_f5_hysteresis_rejects_micro_rise_band(tmp_path, monkeypatch):
+def test_f5_grow_requires_plan_budget_fit(tmp_path, monkeypatch):
+    """A grow step is admitted only when it fits the fresh 9/10 PLAN budget.
+
+    PLAN and ADMIT share the same 9/10 factor under the current policy, so the
+    former 4/5..9/10 dead band is empty. Growth is admitted exactly when the next
+    rung's host peak fits the PLAN budget (integer ceiling); a strictly
+    insufficient PLAN budget refuses, with no manufactured tolerance.
+    """
     _bundle, decision = _decision_and_bundle(tmp_path, monkeypatch)
     winner = _materialized_winner(decision)
     _name, shrunk, _ = zz._r55_next_materialized_shrink(
@@ -168,18 +176,30 @@ def test_f5_hysteresis_rejects_micro_rise_band(tmp_path, monkeypatch):
     )
     assert grown is not None
 
-    # The 4/5 predicate is the hysteresis: a budget that only reaches the
-    # ADMIT (9/10) band for this grown plan is NOT enough to grow.
-    raw_band = (int(grown.host_peak_bytes) * 10) // 9
-    tight_plan = rcontract.Observation.plan(raw_band)
-    assert tight_plan.budget_bytes < int(grown.host_peak_bytes)
-    assert zz._r55_grow_is_admissible(grown, tight_plan) is False
-    assert zz._r55_grow_is_admissible(grown, big_plan) is True
-    # A plan that fits admission but not the PLAN band stays inside the dead
-    # band: no grow, therefore no shrink<->grow oscillation.
-    assert rcontract.requires_tolerance(
-        int(grown.host_peak_bytes), raw_band
-    ) or int(grown.host_peak_bytes) > rcontract.admit_budget_bytes(raw_band)
+    peak = int(grown.host_peak_bytes)
+    assert peak > 0
+    # Smallest raw whose exact 9/10 PLAN budget reaches the grown peak:
+    # (9 * raw) // 10 >= peak  <=>  raw >= ceil(peak * 10 / 9).
+    threshold_raw = (peak * 10 + 8) // 9
+    assert rcontract.plan_budget_bytes(threshold_raw) >= peak
+    assert zz._r55_grow_is_admissible(
+        grown, rcontract.Observation.plan(threshold_raw)
+    ) is True
+
+    # One raw below the threshold leaves the PLAN budget strictly insufficient:
+    # the grow step is refused (never a manufactured tolerance).
+    below_raw = threshold_raw - 1
+    assert rcontract.plan_budget_bytes(below_raw) < peak
+    assert zz._r55_grow_is_admissible(
+        grown, rcontract.Observation.plan(below_raw)
+    ) is False
+
+    # Equal margin: PLAN and ADMIT budgets are identical, so the historical
+    # 4/5..9/10 dead band is empty and requires_tolerance is always False.
+    assert rcontract.plan_budget_bytes(below_raw) == rcontract.admit_budget_bytes(
+        below_raw
+    )
+    assert rcontract.requires_tolerance(peak, below_raw) is False
 
 
 def test_f5_pinned_admission_is_never_regrown(tmp_path, monkeypatch):
