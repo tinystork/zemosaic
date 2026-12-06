@@ -181,11 +181,14 @@ def _deep_emit(event, **facts):
 # ZM-MEMORY-CONTRACT-P3B-SHADOW (T3): passive shadow observer of V1.
 #
 # OPT-IN, default OFF, read-only, non-blocking. When OFF the ONLY cost is a
-# single boolean check of ``_shadow_contract_enabled()`` (env read); no import,
-# no prediction, no log, no allocation. When ON it recomputes what the frozen
-# offline memory_contract_v1 would have predicted/decided from the SAME resource
-# state + execution parameters and emits it through the existing deep telemetry
-# as a bounded ``shadow_contract`` event. It never mutates any decision/reservation/
+# single boolean check of ``_shadow_contract_enabled()`` (env read + one
+# recorder attribute read); no import, no prediction, no log, no allocation.
+# When ON it recomputes what the frozen offline memory_contract_v1 would have
+# predicted/decided from the SAME resource state + execution parameters and
+# emits it through the existing deep telemetry as a bounded ``shadow_contract``
+# event. Activation is RUN-SCOPED: the expert ``ZEMOSAIC_SHADOW_CONTRACT`` env
+# switch, OR the GUI logging level DEBUG (which already enables deep telemetry
+# for the run). It never mutates any decision/reservation/
 # execution/science value; ``shadow_contract`` is imported lazily INSIDE the guard
 # so it is never imported on any scheduler/admission/execution path or when OFF.
 # ---------------------------------------------------------------------------
@@ -194,9 +197,36 @@ _SHADOW_CONTRACT_TRUE = frozenset({"1", "true", "yes", "on"})
 
 
 def _shadow_contract_enabled() -> bool:
-    """Whether the passive shadow observer is explicitly opted in (default OFF)."""
+    """Whether the passive shadow observer is ACTIVE for this run (default OFF).
+
+    Effective activation is RUN-SCOPED and has exactly two sources:
+
+    * the explicit expert ``ZEMOSAIC_SHADOW_CONTRACT`` env opt-in (unchanged,
+      process-scoped; headless/expert compatibility); or
+    * the run-scoped opt-in carried by the live deep-telemetry recorder. The
+      engine enables that recorder — and stamps this opt-in on it — when the
+      EXISTING GUI logging dropdown is ``DEBUG`` (ZeAlfie -> ZeMosaic worker
+      already transports that intent as ``deep_telemetry``). No shell or
+      environment preparation is required, and nothing process-global is
+      mutated.
+
+    The recorder object is deliberately the carrier: it is the ONE object
+    created for this run, inherited by forked cell workers exactly like the
+    rest of the run state (each pid writes its own events file), and closed at
+    run exit — so a later INFO/WARN/ERROR run in the same process starts with no
+    recorder and therefore no activation. A SPAWNED cell worker receives the same
+    run identity through the existing product initializer
+    (``deep_telemetry_spec``) and attaches its own bounded pid-scoped writer; a
+    spawned process that is NOT handed that spec stays honestly OFF. Neither can
+    ever read a stale attempt's facts.
+
+    OFF cost stays one env lookup plus one attribute read: no import, no
+    prediction, no allocation.
+    """
     try:
-        return os.environ.get(_SHADOW_CONTRACT_ENV, "").strip().lower() in _SHADOW_CONTRACT_TRUE
+        if os.environ.get(_SHADOW_CONTRACT_ENV, "").strip().lower() in _SHADOW_CONTRACT_TRUE:
+            return True
+        return zdeep.shadow_contract_opt_in_active()
     except Exception:  # noqa: BLE001 - observer never fatal
         return False
 
@@ -250,6 +280,94 @@ def _deep_freeze(value):
     if isinstance(value, list):
         return tuple(_deep_freeze(v) for v in value)
     return value
+
+
+def _thaw_shadow_run_context(ctx):
+    """Plain-picklable copy of an admitted shadow context (worker handoff).
+
+    The live context is a deep ``MappingProxyType`` (immutable, NOT picklable).
+    The dispatch builds this plain dict copy of already-computed scalars so the
+    EXISTING worker initializer can transport it to a spawned worker; it is
+    never handed back into any decision.
+    """
+    if ctx is None:
+        return None
+
+    def _thaw(value):
+        if isinstance(value, Mapping):
+            return {str(k): _thaw(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_thaw(v) for v in value]
+        return value
+
+    try:
+        return _thaw(ctx)
+    except Exception:  # noqa: BLE001 - observer never fatal
+        return None
+
+
+def _build_deep_worker_spec(recorder=None):
+    """Small plain-picklable activation spec for pooled cell workers, or None.
+
+    Built by the AUTHORIZED parent dispatch ONLY when the run is observed (GUI
+    logging level DEBUG -> run opt-in). The expert-only env activation keeps
+    its existing parent/fork behaviour; it does not attach spawned workers.
+    The spec carries the attempt identity + the admitted run context +
+    the monotonic revision so a spawned worker can attach its own bounded
+    pid-scoped writer to the SAME attempt and emit REAL RUN facts instead of a
+    fabricated UNKNOWN. OFF returns ``None``: no key, no allocation, no writer.
+    """
+    try:
+        rec = recorder if recorder is not None else zdeep.current()
+        if rec is None or not getattr(rec, "shadow_contract_opt_in", False):
+            return None
+        return {
+            "output_dir": str(rec.root_dir.parent),
+            "attempt_id": str(rec.attempt_id),
+            "run_id": rec.run_id,
+            "run_id_reason": getattr(rec, "_run_id_reason", None),
+            "pass_label": getattr(rec, "_pass_label", None),
+            "shadow_contract_opt_in": True,
+            "shadow_revision": int(_current_shadow_revision()),
+            "shadow_context": _thaw_shadow_run_context(_shadow_run_context()),
+        }
+    except Exception:  # noqa: BLE001 - observer never fatal
+        return None
+
+
+def _install_worker_deep_telemetry(spec):
+    """Child-side initializer hook: attach to the parent's run attempt, or reuse.
+
+    Runs inside every pooled worker (spawn AND fork) and once in the parent.
+    A parent/fork/thread context already holds the run recorder for this
+    attempt, so it is REUSED untouched (no second writer, no registry reset, no
+    duplicate run_start). A spawned worker (no inherited registry) attaches its
+    own bounded pid-scoped recorder to the same attempt and installs the parent's
+    admitted context/revision. Anything malformed leaves the process OFF.
+    """
+    global _SHADOW_RUN_CONTEXT, _SHADOW_REVISION_COUNTER
+    if not isinstance(spec, Mapping):
+        return
+    try:
+        attempt_id = str(spec.get("attempt_id") or "")
+        if not attempt_id:
+            return
+        # Lock-free reuse check: a parent/fork/thread context already holds this
+        # run's recorder (a forked child must not touch an inherited lock here).
+        if zdeep.active_attempt_id() == attempt_id:
+            return
+        recorder = zdeep.attach_run_activation(spec)
+        if recorder is None or str(getattr(recorder, "attempt_id", "")) != attempt_id:
+            return
+        ctx = spec.get("shadow_context")
+        if isinstance(ctx, Mapping):
+            _SHADOW_RUN_CONTEXT = _deep_freeze(dict(ctx))
+        try:
+            _SHADOW_REVISION_COUNTER = int(spec.get("shadow_revision") or 0)
+        except Exception:  # noqa: BLE001
+            _SHADOW_REVISION_COUNTER = 0
+    except Exception:  # noqa: BLE001 - observer never fatal
+        pass
 
 
 def _set_shadow_run_context(ctx):
@@ -6782,7 +6900,7 @@ def _live_progress(fields) -> None:
         pass
 
 
-def _init_stack_worker(descs, canvas, science_config, global_gauge, global_frame_ids, global_reference_frame_id, tile_size=STREAM_TILE_SIZE, cache_workers=1, r40_worker_coords=None, phase_profiling=False, live_telemetry=None):
+def _init_stack_worker(descs, canvas, science_config, global_gauge, global_frame_ids, global_reference_frame_id, tile_size=STREAM_TILE_SIZE, cache_workers=1, r40_worker_coords=None, phase_profiling=False, live_telemetry=None, deep_telemetry_spec=None):
     """Child/parent initializer: publish the read-only per-cell stack inputs.
 
     ``r40_worker_coords`` (ZM-ZEGRID-R40-B2-C) is the OPTIONAL parent-computed
@@ -6794,6 +6912,13 @@ def _init_stack_worker(descs, canvas, science_config, global_gauge, global_frame
     ``live_telemetry`` (ZM-CELL-LIVE-OBS, optional) is the SMALL run/generation
     identity + live directory described on ``_STACK_LIVE_TELEMETRY``. It defaults
     to ``None``: every existing caller keeps a byte-identical transport.
+
+    ``deep_telemetry_spec`` (ZM-GUI-DEBUG-V2-WIRING, optional) is the SMALL
+    plain-picklable activation spec of the CURRENT observed run (attempt id +
+    root + admitted shadow context/revision). ``None`` (OFF, or the legacy
+    positional transport) adds no key and allocates nothing. A spawned worker
+    attaches its own bounded pid-scoped writer to the SAME attempt; a parent /
+    forked / threaded context reuses the recorder it already holds.
     """
     global _STACK_DESCS, _STACK_CANVAS, _STACK_CONFIG, _STACK_GAUGE
     global _STACK_GLOBAL_FRAME_IDS, _STACK_GLOBAL_REF, _STACK_TILE_SIZE
@@ -6813,6 +6938,9 @@ def _init_stack_worker(descs, canvas, science_config, global_gauge, global_frame
     # A NEW dispatch generation always starts with fresh per-cell writers: the
     # previous generation's coalescing state must never leak into this one.
     _STACK_LIVE_WRITERS.clear()
+    # ZM-GUI-DEBUG-V2-WIRING: attach a spawned worker to the observed run's
+    # attempt (no-op for OFF and for contexts that already hold the recorder).
+    _install_worker_deep_telemetry(deep_telemetry_spec)
 
 
 def _resolve_cell_normalization(mode, global_gauge, global_frame_ids, provider, science_config):
@@ -8418,7 +8546,7 @@ def _consume_stack_cell(prepared, *, tile_size=None):
                     planned_sink=_cell_sink_type_name(storage_profile, mode=mode),
                     mode=str(mode),
                     bound=bound,
-                    revision=prepared.get("_shadow_revision"),
+                    revision=prepared.get("_shadow_revision", _current_shadow_revision()),
                     fresh_raw_available_bytes=prepared.get(
                         "_tile_prefetch_raw_available_bytes"
                     ),
@@ -21524,6 +21652,12 @@ def _run_single(
                 attempt_id=_deep_attempt_id,
                 pass_label=pass_label,
                 run_id_reason="pending_durable_run",
+                # Run-scoped passive-observation opt-in: the GUI logging level
+                # DEBUG (transported as ``deep_telemetry``) activates the
+                # V1/V2 shadow gates for THIS run only. The expert deep env
+                # switch keeps enabling the recorder without silently turning
+                # the shadow observer on (its own env opt-in stays explicit).
+                shadow_contract_opt_in=bool(deep_telemetry),
             )
             zdeep.register(_deep)
             _deep.emit(
@@ -25339,12 +25473,21 @@ def _run_single(
             live_telemetry=live_telemetry,
         )
         _initializer = _init_stack_worker
+        # ZM-GUI-DEBUG-V2-WIRING: the run-scoped deep-telemetry activation spec
+        # for pooled workers. Built ONLY while the run is observed; OFF is
+        # ``None`` so the initializer transport stays byte-identical.
+        _deep_spec = _build_deep_worker_spec()
+        _initializer_kwargs: dict = {}
         if live_telemetry:
             # Spawn-safe: a partial of a MODULE-LEVEL function carrying only
             # plain str/int values is picklable, and the initializer signature
             # (and therefore the historical initargs tuple) is unchanged.
+            _initializer_kwargs["live_telemetry"] = dict(live_telemetry)
+        if _deep_spec is not None:
+            _initializer_kwargs["deep_telemetry_spec"] = _deep_spec
+        if _initializer_kwargs:
             _initializer = functools.partial(
-                _init_stack_worker, live_telemetry=dict(live_telemetry)
+                _init_stack_worker, **_initializer_kwargs
             )
         # ZM-ZEGRID-PER-CELL-SCHEDULER: admit each CELL against the remaining
         # budget instead of sizing the pool by the WORST cell. The dispatcher

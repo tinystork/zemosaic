@@ -35,6 +35,7 @@ import math
 import os
 import threading
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,9 @@ from typing import Any
 __all__ = (
     "ENV_VAR",
     "deep_telemetry_enabled",
+    "shadow_contract_opt_in_active",
+    "active_attempt_id",
+    "attach_run_activation",
     "counter_labeling",
     "DeepTelemetryRecorder",
     "sample_process_tree",
@@ -422,6 +426,18 @@ class DeepTelemetryRecorder:
         run_id_reason: str | None = None,
         canvas_id: str | None = None,
         pass_label: str | None = None,
+        # Run-scoped passive-observation opt-in (GUI logging level DEBUG). The
+        # recorder is the ONE per-run object every execution context already
+        # sees, so it carries that intent instead of a process-global flag or
+        # an env mutation. Observation only: it is never a decision input.
+        shadow_contract_opt_in: bool = False,
+        # ``True`` for a recorder created INSIDE a spawned cell worker that was
+        # handed this attempt by the parent dispatch: it writes pid-suffixed
+        # files even though it is the owner of its own process, so it can never
+        # append to (or overwrite) the parent's ``events.jsonl``/``summary.json``.
+        # Child event rows are flushed eagerly; a child summary is only emitted
+        # if the child explicitly closes its recorder.
+        pid_scoped: bool = False,
         # ``None`` resolves the positive-integer expert env override, else the
         # default. An EXPLICIT int is used verbatim (deterministic small tests),
         # never overridden by the env.
@@ -431,6 +447,8 @@ class DeepTelemetryRecorder:
         self._root = Path(root_dir) / _FOLDER_NAME
         self._attempt_id = str(attempt_id)
         self._attempt_dir = self._root / f"attempt-{self._attempt_id}"
+        self.shadow_contract_opt_in = bool(shadow_contract_opt_in)
+        self._pid_scoped = bool(pid_scoped)
         self._canvas_id = None if canvas_id is None else str(canvas_id)
         self._run_id = None if run_id is None else str(run_id)
         self._run_id_reason = None if self._run_id is not None else (
@@ -520,9 +538,10 @@ class DeepTelemetryRecorder:
 
     # -- file paths (fork-aware) ------------------------------------------
     def _paths(self) -> tuple[Path, Path]:
-        if os.getpid() == self._owner_pid:
+        if not self._pid_scoped and os.getpid() == self._owner_pid:
             return self._attempt_dir / _EVENTS_FILE, self._attempt_dir / _SUMMARY_FILE
-        # Forked child: never touch the parent's file/summary.
+        # Forked child (or an explicitly pid-scoped spawn attachment): never
+        # touch the parent's file/summary.
         return (
             self._attempt_dir / f"events-{os.getpid()}.jsonl",
             self._attempt_dir / f"summary-{os.getpid()}.json",
@@ -945,6 +964,84 @@ def register(recorder: DeepTelemetryRecorder) -> None:
 def current() -> DeepTelemetryRecorder | None:
     with _registry_lock:
         return _active
+
+
+def shadow_contract_opt_in_active() -> bool:
+    """Whether the LIVE run carries the run-scoped passive-observation opt-in.
+
+    Lock-free read of the single per-run recorder reference (assigned once,
+    after construction, under ``_registry_lock``), so it is safe in hot gates
+    and in forked children that inherited the parent's registry. ``False`` when
+    no run recorder exists — the off path, or a spawned child BEFORE the product
+    initializer hands it the run's activation spec. Never a stale activation.
+    """
+    recorder = _active
+    return bool(getattr(recorder, "shadow_contract_opt_in", False))
+
+
+def active_attempt_id() -> str | None:
+    """Lock-free attempt id of the live run recorder (``None`` when there is none).
+
+    Used by a freshly started pooled worker to decide whether it ALREADY holds
+    this run's recorder (parent / forked child / thread). Lock-free on purpose:
+    a forked child must not touch an inherited registry lock at startup.
+    """
+    recorder = _active
+    if recorder is None:
+        return None
+    return str(getattr(recorder, "attempt_id", "")) or None
+
+
+def attach_run_activation(spec: Any) -> DeepTelemetryRecorder | None:
+    """Attach THIS process to an already-open run attempt (spawn-safe handoff).
+
+    ``spec`` is the small plain-picklable diagnostic dict the authorized parent
+    dispatch transported through the EXISTING worker initializer: ``output_dir``
+    (the run output directory), ``attempt_id``, optional
+    ``run_id``/``run_id_reason``/``pass_label`` and the run-scoped
+    ``shadow_contract_opt_in`` flag. No recorder object, lock, array, science
+    fact or environment value travels here.
+
+    Reuse rules (safe for parent / fork / thread / spawn):
+
+    * a live recorder for the SAME attempt (parent process, forked child that
+      inherited the registry, or a pooled thread) is returned untouched — no
+      second writer, no registry reset, no duplicate run_start;
+    * otherwise one bounded recorder is created for the SAME attempt identity
+      with ``pid_scoped=True`` (its own ``events-<pid>.jsonl``), so it can never
+      append to the parent's files;
+    * a different attempt id never reuses the previous recorder.
+
+    A spawned cell worker reaches this through the product worker initializer
+    (``_init_stack_worker`` -> ``_install_worker_deep_telemetry``), the only
+    caller that supplies a spec in a process without an inherited registry.
+
+    Returns ``None`` on any problem (observer never fatal).
+    """
+    try:
+        if not isinstance(spec, Mapping):
+            return None
+        attempt_id = str(spec.get("attempt_id") or "")
+        root_dir = spec.get("output_dir")
+        if not attempt_id or not root_dir:
+            return None
+        with _registry_lock:
+            existing = _active
+            if existing is not None and str(getattr(existing, "attempt_id", "")) == attempt_id:
+                return existing
+        recorder = DeepTelemetryRecorder(
+            root_dir,
+            attempt_id=attempt_id,
+            run_id=spec.get("run_id"),
+            run_id_reason=spec.get("run_id_reason"),
+            pass_label=spec.get("pass_label"),
+            shadow_contract_opt_in=bool(spec.get("shadow_contract_opt_in")),
+            pid_scoped=True,
+        )
+        register(recorder)
+        return recorder
+    except Exception:  # noqa: BLE001 - observer never fatal
+        return None
 
 
 def close_all(reason: str = TOKEN_RUN_EXIT) -> None:
