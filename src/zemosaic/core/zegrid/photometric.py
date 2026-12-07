@@ -95,8 +95,20 @@ import numpy as np
 from astropy.wcs import WCS
 
 from zemosaic.core.canonical_stacking import (
+    REASON_DEGENERATE_OLS,
+    REASON_FWHM_INSUFFICIENT_SOURCES,
+    REASON_FWHM_MEASUREMENT_FAILED,
     REASON_INSUFFICIENT_COMMON,
+    REASON_INSUFFICIENT_QUALITY_SAMPLES,
+    REASON_NOISE_SIGMA_FAILED,
+    REASON_NONFINITE_FIT,
+    REASON_NONFINITE_NORMALIZED_OUTPUT,
+    REASON_RAW_WEIGHT_FAILED,
+    REASON_SKY_MEAN_FAILED,
+    REASON_SLOPE_OUT_OF_RANGE,
+    REASON_ZERO_VALID_SUPPORT,
     STAGE_NORMALIZATION,
+    STAGE_WEIGHTING,
     CanonicalInputBatch,
     CanonicalStackFailure,
     FrameExclusion,
@@ -123,6 +135,7 @@ __all__ = [
     "gauge_reference_peak_bytes",
     "resolve_cell_gauge_mode",
     "select_auto_gauge_mode",
+    "gauge_exclusion_policy_info",
     "CellGaugeResult",
     "CellReferencePin",
     "CELL_GAUGE_MODES",
@@ -148,10 +161,10 @@ __all__ = [
 # frames (reference = the Cell's greatest-valid-support frame, ties to the lowest
 # sorted FrameId), reusing the FROZEN estimator verbatim.
 #
-# ZM-CELL-PHOTOMETRY-R34F — ``auto`` (the PRODUCTION DEFAULT): resolve to
-# ``"global"`` when the global gauge serves EVERY non-empty Cell (the R11 path,
-# byte-identical, no offsets/feather), else switch the WHOLE run to ``"per_cell"``
-# (R34b gauges + R34c additive offsets + R34d feather). The user does nothing.
+# ZM-CELL-PHOTOMETRY-R34F / ZM-GAUGE-AUTO-COVERAGE-P1 — ``auto`` (the PRODUCTION
+# DEFAULT): a RUN-LEVEL scientific decision over the GLOBAL gauge exclusion
+# policy, independent of the execution partition. It never uses cell/patch
+# membership. See :func:`select_auto_gauge_mode`.
 CELL_GAUGE_MODE_GLOBAL = "global"
 CELL_GAUGE_MODE_PER_CELL = "per_cell"
 CELL_GAUGE_MODE_AUTO = "auto"
@@ -187,71 +200,332 @@ def resolve_cell_gauge_mode(mode) -> str:
     return token
 
 
+# ZM-GAUGE-AUTO-COVERAGE-P1 — the ``auto`` decision is a RUN-LEVEL scientific
+# policy over the GLOBAL gauge's exclusion metadata. It deliberately does NOT
+# look at the execution partition (cells/patch membership/halo/RAM facts).
+AUTO_GAUGE_POLICY = "run_level_exclusion_policy_v1"
+AUTO_GAUGE_INNOCUITY_CERTIFICATE_P1 = "not_available_p1"
+
+EXCLUSION_CATEGORY_POTENTIALLY_USABLE = "potentially_usable"
+EXCLUSION_CATEGORY_KNOWN_INVALID = "known_invalid_data"
+EXCLUSION_CATEGORY_QUALITY_FAILURE = "quality_failure"
+EXCLUSION_CATEGORY_UNKNOWN = "unknown_metadata"
+EXCLUSION_CATEGORY_INCONSISTENT = "inconsistent_metadata"
+
+AUTO_GAUGE_REASON_NO_EXCLUSIONS = "no_exclusions"
+AUTO_GAUGE_REASON_KNOWN_NON_USABLE = (
+    "only_known_invalid_or_quality_exclusions"
+)
+AUTO_GAUGE_REASON_INSUFFICIENT_COMMON = (
+    "insufficient_common_coverage_not_certified"
+)
+AUTO_GAUGE_REASON_REFERENCE_DEPENDENT_NORMALIZATION = (
+    "reference_dependent_normalization_not_certified"
+)
+AUTO_GAUGE_REASON_METADATA_UNTRUSTWORTHY = (
+    "exclusion_metadata_not_trustworthy"
+)
+
+#: Normalization-stage reasons that can be REFERENCE-DEPENDENT. A linear-fit /
+#: sky-mean failure (or a non-finite normalized output) only proves the frame
+#: could not be normalized AGAINST THIS GLOBAL REFERENCE over THIS common domain.
+#: The same frame can be valid under another reference (a local per-cell anchor).
+#: P1 therefore keeps these frames in U_admissible: no global verdict is granted
+#: without an innocuity certificate.
+_NORMALIZATION_POTENTIALLY_USABLE_REASONS = frozenset({
+    REASON_INSUFFICIENT_COMMON,
+    REASON_DEGENERATE_OLS,
+    REASON_NONFINITE_FIT,
+    REASON_SLOPE_OUT_OF_RANGE,
+    REASON_SKY_MEAN_FAILED,
+    REASON_NONFINITE_NORMALIZED_OUTPUT,
+})
+
+#: The ONLY normalisation reason that proves intrinsic emptiness: the frame has
+#: zero valid support in the canonical input, so it cannot contribute anywhere.
+_NORMALIZATION_KNOWN_INVALID_REASONS = frozenset({
+    REASON_ZERO_VALID_SUPPORT,
+})
+
+#: Stage-specific quality failures. These are valid only at WEIGHTING: the frame
+#: survived normalisation and its own measured quality metric rejected it. They
+#: are NOT admissible coverage and are never resurrected.
+_WEIGHTING_QUALITY_REASONS = frozenset({
+    REASON_INSUFFICIENT_QUALITY_SAMPLES,
+    REASON_NOISE_SIGMA_FAILED,
+    REASON_FWHM_INSUFFICIENT_SOURCES,
+    REASON_FWHM_MEASUREMENT_FAILED,
+    REASON_RAW_WEIGHT_FAILED,
+})
+
+#: Every canonical token, grouped by the ONLY stage where it is legal. A known
+#: token at the other stage is INCONSISTENT metadata, never a quality verdict.
+_CANONICAL_REASONS_BY_STAGE = {
+    STAGE_NORMALIZATION: (
+        _NORMALIZATION_POTENTIALLY_USABLE_REASONS
+        | _NORMALIZATION_KNOWN_INVALID_REASONS
+    ),
+    STAGE_WEIGHTING: _WEIGHTING_QUALITY_REASONS,
+}
+
+
+def _classify_exclusion_reason(stage, reason) -> str:
+    """Classify ONE ``(stage, reason)`` pair (metadata only, no pixel input).
+
+    * normalization ``insufficient_common`` and every reference-dependent
+      normalizer failure are ``potentially_usable``: they do not prove the
+      frame is unusable, only that the GLOBAL reference/common domain failed.
+    * normalization ``zero_valid_support`` is the only clear canonical empty.
+    * weighting quality failures are ``quality_failure`` (stage-specific).
+    * a canonical token at the WRONG stage, or an unknown reason/stage, is
+      ``inconsistent``/``unknown`` and therefore conservative.
+    """
+    if not isinstance(stage, str) or not stage:
+        return EXCLUSION_CATEGORY_UNKNOWN
+    if not isinstance(reason, str) or not reason:
+        return EXCLUSION_CATEGORY_UNKNOWN
+    if stage == STAGE_NORMALIZATION:
+        if reason in _NORMALIZATION_KNOWN_INVALID_REASONS:
+            return EXCLUSION_CATEGORY_KNOWN_INVALID
+        if reason in _NORMALIZATION_POTENTIALLY_USABLE_REASONS:
+            return EXCLUSION_CATEGORY_POTENTIALLY_USABLE
+        if reason in _CANONICAL_REASONS_BY_STAGE[STAGE_WEIGHTING]:
+            return EXCLUSION_CATEGORY_INCONSISTENT
+        return EXCLUSION_CATEGORY_UNKNOWN
+    if stage == STAGE_WEIGHTING:
+        if reason in _WEIGHTING_QUALITY_REASONS:
+            return EXCLUSION_CATEGORY_QUALITY_FAILURE
+        if reason in _CANONICAL_REASONS_BY_STAGE[STAGE_NORMALIZATION]:
+            return EXCLUSION_CATEGORY_INCONSISTENT
+        return EXCLUSION_CATEGORY_UNKNOWN
+    return EXCLUSION_CATEGORY_UNKNOWN
+
+
+def _classify_gauge_exclusions(global_gauge, global_frame_ids) -> dict:
+    """Return the bounded exclusion classification for a GLOBAL gauge.
+
+    Pure metadata inspection: no coefficient, weight, pixel or mask maths, and
+    no dependency on the execution partition.
+
+    Record semantics: ``classification[inconsistent]`` counts exclusion RECORDS
+    classified as inconsistent plus ``structural_violation_count`` (invalid
+    index, duplicate record, shape/reference/active-flag contradiction). A
+    structural violation is never counted twice as a record.
+    """
+    classification = {
+        EXCLUSION_CATEGORY_POTENTIALLY_USABLE: 0,
+        EXCLUSION_CATEGORY_KNOWN_INVALID: 0,
+        EXCLUSION_CATEGORY_QUALITY_FAILURE: 0,
+        EXCLUSION_CATEGORY_UNKNOWN: 0,
+        EXCLUSION_CATEGORY_INCONSISTENT: 0,
+    }
+    stage_counts: dict = {}
+    reason_counts: dict = {}
+    structural_violations = 0
+    potentially_usable_insufficient_common = 0
+
+    exclusions = tuple(getattr(global_gauge, "exclusions", ()) or ())
+    n = len(global_frame_ids)
+    coeff = getattr(global_gauge, "coefficients", None)
+    if coeff is not None:
+        try:
+            if int(np.shape(coeff)[0]) != n:
+                structural_violations += 1
+        except Exception:
+            structural_violations += 1
+    norm_active = np.asarray(
+        getattr(global_gauge, "norm_active", np.zeros(0, dtype=bool)), dtype=bool
+    )
+    weight_active = np.asarray(
+        getattr(global_gauge, "weight_active", np.zeros(0, dtype=bool)), dtype=bool
+    )
+    if norm_active.shape != (n,) or weight_active.shape != (n,):
+        structural_violations += 1
+        norm_active = np.zeros(0, dtype=bool)
+        weight_active = np.zeros(0, dtype=bool)
+
+    ref = getattr(global_gauge, "reference_index", None)
+    if not isinstance(ref, (int, np.integer)) or isinstance(ref, bool):
+        structural_violations += 1
+    elif not (0 <= int(ref) < n):
+        structural_violations += 1
+    elif norm_active.size and not bool(norm_active[int(ref)]):
+        structural_violations += 1
+    elif weight_active.size and not bool(weight_active[int(ref)]):
+        structural_violations += 1
+
+    seen = set()
+    has_norm_exclusion = np.zeros(n, dtype=bool)
+    has_weight_exclusion = np.zeros(n, dtype=bool)
+    for exclusion in exclusions:
+        idx = getattr(exclusion, "index", None)
+        stage = getattr(exclusion, "stage", None)
+        reason = getattr(exclusion, "reason", None)
+        if not isinstance(idx, (int, np.integer)) or isinstance(idx, bool):
+            structural_violations += 1
+            continue
+        idx = int(idx)
+        if not (0 <= idx < n):
+            structural_violations += 1
+            continue
+        key = (idx, stage if isinstance(stage, str) else repr(stage))
+        if key in seen:
+            # Duplicate exclusion for the same frame+stage: contradictory or
+            # incomplete metadata (even when the reason happens to be equal).
+            structural_violations += 1
+            continue
+        seen.add(key)
+        if stage == STAGE_NORMALIZATION:
+            has_norm_exclusion[idx] = True
+        elif stage == STAGE_WEIGHTING:
+            has_weight_exclusion[idx] = True
+        category = _classify_exclusion_reason(stage, reason)
+        classification[category] += 1
+        if (
+            category == EXCLUSION_CATEGORY_POTENTIALLY_USABLE
+            and stage == STAGE_NORMALIZATION
+            and reason == REASON_INSUFFICIENT_COMMON
+        ):
+            potentially_usable_insufficient_common += 1
+        stage_key = stage if isinstance(stage, str) else repr(stage)
+        reason_key = reason if isinstance(reason, str) else repr(reason)
+        stage_counts[stage_key] = stage_counts.get(stage_key, 0) + 1
+        reason_counts[reason_key] = reason_counts.get(reason_key, 0) + 1
+
+    if norm_active.size == n:
+        for i in range(n):
+            norm_excluded = bool(has_norm_exclusion[i])
+            weight_excluded = bool(has_weight_exclusion[i])
+            if bool(norm_active[i]):
+                if norm_excluded:
+                    structural_violations += 1
+                if not bool(weight_active[i]) and not weight_excluded:
+                    structural_violations += 1
+            elif not norm_excluded:
+                structural_violations += 1
+            if weight_excluded and not bool(norm_active[i]):
+                structural_violations += 1
+            if bool(weight_active[i]) and weight_excluded:
+                structural_violations += 1
+            if bool(weight_active[i]) and not bool(norm_active[i]):
+                structural_violations += 1
+
+    # Structural violations are the ONLY addition to the record-level
+    # inconsistent count; no record is counted twice.
+    classification[EXCLUSION_CATEGORY_INCONSISTENT] += structural_violations
+
+    return {
+        "classification": classification,
+        "stage_counts": dict(sorted(stage_counts.items())),
+        "reason_counts": dict(sorted(reason_counts.items())),
+        "exclusion_count": len(exclusions),
+        "frames_evaluated": n,
+        "structural_violation_count": int(structural_violations),
+        # Private to the policy info: only IC records that actually landed in
+        # the potentially_usable category (a wrong-stage IC token must not count).
+        "potentially_usable_insufficient_common": int(
+            potentially_usable_insufficient_common
+        ),
+    }
+
+
+def gauge_exclusion_policy_info(global_gauge, global_frame_ids) -> dict:
+    """Return the run-level exclusion policy info WITHOUT returning a verdict.
+
+    Used by the AUTO selector and by the explicit-mode diagnostic seam. It never
+    reads the execution partition and never claims a coverage certificate.
+    """
+    classified = _classify_gauge_exclusions(global_gauge, global_frame_ids)
+    classification = classified["classification"]
+    reasons = []
+    potentially_usable = int(classification[EXCLUSION_CATEGORY_POTENTIALLY_USABLE])
+    insufficient_common = int(
+        classified["potentially_usable_insufficient_common"]
+    )
+    other_reference_dependent = max(potentially_usable - insufficient_common, 0)
+    if other_reference_dependent:
+        # A pure reference-dependent normalizer failure (degenerate_ols,
+        # nonfinite_fit, slope_out_of_range, sky_mean_failed,
+        # nonfinite_normalized_output) must NOT be labelled as an
+        # insufficient_common decision. A mixed set keeps both reasons but its
+        # primary basis is the generic reference-dependent token.
+        reasons.append(AUTO_GAUGE_REASON_REFERENCE_DEPENDENT_NORMALIZATION)
+        if insufficient_common:
+            reasons.append(AUTO_GAUGE_REASON_INSUFFICIENT_COMMON)
+    elif insufficient_common:
+        reasons.append(AUTO_GAUGE_REASON_INSUFFICIENT_COMMON)
+    if (
+        classification[EXCLUSION_CATEGORY_UNKNOWN]
+        or classification[EXCLUSION_CATEGORY_INCONSISTENT]
+    ):
+        reasons.append(AUTO_GAUGE_REASON_METADATA_UNTRUSTWORTHY)
+    if reasons:
+        effective = CELL_GAUGE_MODE_PER_CELL
+    else:
+        effective = CELL_GAUGE_MODE_GLOBAL
+        reasons.append(
+            AUTO_GAUGE_REASON_NO_EXCLUSIONS
+            if classified["exclusion_count"] == 0
+            else AUTO_GAUGE_REASON_KNOWN_NON_USABLE
+        )
+    return {
+        "policy": AUTO_GAUGE_POLICY,
+        "policy_verdict": effective,
+        "decision_basis": reasons[0],
+        "reasons": reasons,
+        "exclusion_count": int(classified["exclusion_count"]),
+        "classification": dict(classification),
+        "stage_counts": dict(classified["stage_counts"]),
+        "reason_counts": dict(classified["reason_counts"]),
+        "frames_evaluated": int(classified["frames_evaluated"]),
+        "structural_violation_count": int(
+            classified["structural_violation_count"]
+        ),
+        "innocuity_certificate": AUTO_GAUGE_INNOCUITY_CERTIFICATE_P1,
+        "cell_membership_used": False,
+    }
+
+
 def select_auto_gauge_mode(
     global_gauge: "FixedNormalization",
     global_frame_ids,
-    cell_membership,
+    cell_membership=None,
 ):
-    """Resolve the effective gauge mode for ``"auto"`` (ZM-CELL-PHOTOMETRY-R34F).
+    """Resolve the RUN-LEVEL gauge mode for ``"auto"`` (P1 decision).
 
-    ``"auto"`` is a RUN-LEVEL decision made AFTER the global gauge exists: if the
-    global gauge serves EVERY non-empty Cell it returns ``"global"`` (the R11
-    production path, byte-identical, no offsets/feather); otherwise it returns
-    ``"per_cell"`` (R34b gauges + R34c offsets + R34d feather) so the WHOLE run
-    uses ONE coherent mode (never a mix of references).
+    The verdict is a scientific decision about the GLOBAL gauge ONLY: it is
+    derived from the global exclusion metadata and is completely independent of
+    the execution partition (cells, patch membership, halo, workers or RAM).
+    ``cell_membership`` is retained ONLY for signature compatibility and is
+    never read.
 
-    The predicate mirrors :func:`canonical_streaming.subset_fixed_normalization`
-    EXACTLY — the only raise it can produce for a populated Cell. For a Cell whose
-    frame list is a non-empty subset of ``global_frame_ids``, the subset raises
-    iff the global reference is NOT among the Cell's frames AND no Cell frame is
-    ``weight_active`` (the ``cell gauge has no active frame`` condition). This
-    helper returns the SAME verdict, so ``auto`` never falsely picks ``global``
-    (no crash) and never falsely picks ``per_cell`` when ``global`` would work.
+    Policy (``run_level_exclusion_policy_v1``):
 
-    ``cell_membership`` is an iterable of ``(cell_id, cell_frame_ids)`` pairs (the
-    layout membership). A cell with an EMPTY frame list is a geometrically-empty
-    (zero-contributor) Cell: the executor short-circuits it to ``status="empty"``
-    and NEVER calls the subset, so it is NOT a trigger by itself.
+    * no exclusions -> ``"global"``;
+    * only known invalid-data or stage-specific quality-failure exclusions ->
+      ``"global"`` (those frames are not admissible coverage; they are never
+      resurrected and no coverage is claimed for them);
+    * any ``insufficient_common`` OR reference-dependent normalizer failure
+      (``degenerate_ols``, ``nonfinite_fit``, ``slope_out_of_range``,
+      ``sky_mean_failed``, ``nonfinite_normalized_output``) -> ``"per_cell"``.
+      Such a frame can be valid under a local reference; P1 provides NO
+      innocuity certificate, so global is not accepted;
+    * any unknown / unsupported / missing / wrong-stage / contradictory exclusion
+      metadata -> ``"per_cell"`` (explicit conservative, never silent global).
 
-    Returns ``(effective_mode, info)``. ``info`` is ``None`` for a clean
-    ``"global"`` verdict, else a DETERMINISTIC trigger record
-    ``{"trigger_count", "first_cell", "reason", "cells"}`` (cells in the input
-    order).
+    ``decision_basis`` keeps ``insufficient_common_coverage_not_certified`` only
+    when every potentially-usable exclusion is actually ``insufficient_common``;
+    a pure reference-dependent normalizer failure uses the generic
+    ``reference_dependent_normalization_not_certified`` token, and a mixed set
+    uses that generic token as primary while listing both reasons. Verdict and
+    counts do not change.
+
+    Returns ``(effective_mode, info)``; ``info`` is
+    :func:`gauge_exclusion_policy_info` plus no coverage guarantee.
     """
-    gidx = {fid: i for i, fid in enumerate(global_frame_ids)}
-    ref = int(global_gauge.reference_index)
-    weight_active = np.asarray(global_gauge.weight_active, dtype=bool)
-    failing = []
-    for cell_id, cell_frame_ids in cell_membership:
-        ids = list(cell_frame_ids)
-        if not ids:
-            # Zero-contributor Cell: the executor returns status="empty" without
-            # ever calling subset_fixed_normalization -> never a trigger here.
-            continue
-        try:
-            idx = [gidx[fid] for fid in ids]
-        except KeyError as exc:
-            # subset_fixed_normalization would ALSO raise (frame not in the global
-            # gauge order) -> conservative trigger (never a false "global").
-            failing.append(
-                (cell_id, f"frame {exc.args[0]!r} not in the global gauge frame order")
-            )
-            continue
-        if ref in set(idx):
-            # The Cell contains the global reference -> the subset never raises
-            # (the identity-coefficient path), regardless of weight_active.
-            continue
-        if not bool(weight_active[idx].any()):
-            failing.append((cell_id, "no globally weight-active frame"))
-    if failing:
-        info = {
-            "trigger_count": len(failing),
-            "first_cell": failing[0][0],
-            "reason": failing[0][1],
-            "cells": [cid for cid, _reason in failing],
-        }
-        return CELL_GAUGE_MODE_PER_CELL, info
-    return CELL_GAUGE_MODE_GLOBAL, None
+    del cell_membership  # signature compatibility only: the partition is NOT an input
+    info = gauge_exclusion_policy_info(global_gauge, global_frame_ids)
+    return info["policy_verdict"], info
 
 
 @dataclass(frozen=True)

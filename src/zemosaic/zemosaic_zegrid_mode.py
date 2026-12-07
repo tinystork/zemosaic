@@ -24348,6 +24348,92 @@ def _run_single(
             callback=progress_callback,
         )
 
+    # ZM-GAUGE-AUTO-COVERAGE-P1: "auto" is a RUN-LEVEL SCIENTIFIC decision made
+    # ONCE here, after the global gauge exists. It is derived ONLY from the
+    # global gauge exclusion policy (never from cells/patch membership/halo/RAM)
+    # and is then FROZEN into ``science_config`` so every downstream consumer
+    # (workers, assembly, manifest) receives the same unaltered verdict.
+    requested_cell_gauge_mode = getattr(science_config, "cell_gauge_mode", None)
+    exclusion_policy_info = zphot.gauge_exclusion_policy_info(
+        global_gauge, global_frame_ids
+    )
+    gauge_diagnostics["exclusion_policy"] = dict(exclusion_policy_info)
+    auto_gauge_info = None
+    if requested_cell_gauge_mode == zphot.CELL_GAUGE_MODE_AUTO:
+        _auto_effective, _auto_decision = zphot.select_auto_gauge_mode(
+            global_gauge, global_frame_ids
+        )
+        science_config = replace(science_config, cell_gauge_mode=_auto_effective)
+        auto_gauge_info = {
+            "requested": zphot.CELL_GAUGE_MODE_AUTO,
+            "resolved": _auto_effective,
+            "policy": _auto_decision["policy"],
+            "decision_basis": _auto_decision["decision_basis"],
+            "reasons": list(_auto_decision["reasons"]),
+            "exclusion_count": int(_auto_decision["exclusion_count"]),
+            "classification": dict(_auto_decision["classification"]),
+            "stage_counts": dict(_auto_decision["stage_counts"]),
+            "reason_counts": dict(_auto_decision["reason_counts"]),
+            "frames_evaluated": int(_auto_decision["frames_evaluated"]),
+            "innocuity_certificate": _auto_decision["innocuity_certificate"],
+            "cell_membership_used": False,
+        }
+        _auto_msg = (
+            "ZeGrid: cell_gauge_mode=auto -> "
+            f"{_auto_effective} (policy={_auto_decision['policy']}; "
+            f"basis={_auto_decision['decision_basis']}; "
+            f"exclusions={_auto_decision['exclusion_count']}; "
+            "classification="
+            f"{json.dumps(_auto_decision['classification'], sort_keys=True)}; "
+            "coverage_certificate=not_available_p1) — the run-level verdict is "
+            "frozen and propagated unaltered"
+        )
+        _emit(
+            _auto_msg,
+            lvl=(
+                "WARN"
+                if _auto_effective == zphot.CELL_GAUGE_MODE_PER_CELL
+                else "INFO"
+            ),
+            callback=progress_callback,
+        )
+        _log_line(_auto_msg)
+    elif requested_cell_gauge_mode == zphot.CELL_GAUGE_MODE_GLOBAL:
+        _risk_counts = exclusion_policy_info["classification"]
+        _risk_total = int(
+            _risk_counts.get(zphot.EXCLUSION_CATEGORY_POTENTIALLY_USABLE, 0)
+            + _risk_counts.get(zphot.EXCLUSION_CATEGORY_UNKNOWN, 0)
+            + _risk_counts.get(zphot.EXCLUSION_CATEGORY_INCONSISTENT, 0)
+        )
+        if _risk_total:
+            _global_msg = (
+                "ZeGrid: cell_gauge_mode=global (explicit) — CONDITIONAL COVERAGE "
+                f"RISK: {_risk_total} exclusion(s) are potentially usable or have "
+                "unknown/inconsistent metadata (classification="
+                f"{json.dumps(_risk_counts, sort_keys=True)}; "
+                f"exclusions={exclusion_policy_info['exclusion_count']}). The "
+                "forced global mode is preserved, but it may omit admissible "
+                "support; NO coverage certificate is claimed."
+            )
+            _emit(_global_msg, lvl="WARN", callback=progress_callback)
+            _log_line(_global_msg)
+        else:
+            _global_msg = (
+                "ZeGrid: cell_gauge_mode=global (explicit) — forced global mode "
+                "preserved; no potentially-usable/unknown exclusions observed. "
+                "NO coverage certificate is claimed."
+            )
+            _emit(_global_msg, callback=progress_callback)
+            _log_line(_global_msg)
+    elif requested_cell_gauge_mode == zphot.CELL_GAUGE_MODE_PER_CELL:
+        _percell_msg = (
+            "ZeGrid: cell_gauge_mode=per_cell (explicit) — normal per-cell mode; "
+            "every Cell keeps its own reference/exclusions and inter-cell "
+            "offsets/feathering. NO coverage guarantee is claimed."
+        )
+        _emit(_percell_msg, callback=progress_callback)
+        _log_line(_percell_msg)
+
     # ------------------------------------------------------------------
     # ZM-ZEGRID-R41-B — ADMISSION PHASE. A FRESH raw observation is taken for
     # EVERY admission attempt at the 90 % ceiling, immediately before the cell
@@ -24355,8 +24441,6 @@ def _run_single(
     # exact 90 % B_plan (never 0.9 * B_plan, never a stale raw), bounded to
     # never coarsen the layout, grow the CPU/GPU tile or grow the concurrency.
     # ------------------------------------------------------------------
-    requested_cell_gauge_mode = getattr(science_config, "cell_gauge_mode", None)
-
     def _admit(initial_bundle, *, fix_rank=None, backend_gpu=None,
                pinned_override=None):
         """Run ONE bounded admission cycle; return ``(outcome, final_bundle)``.
@@ -24528,63 +24612,6 @@ def _run_single(
         )
     except Exception:
         pass
-
-    # ZM-CELL-PHOTOMETRY-R34F: "auto" resolves HERE — after the global gauge exists
-    # (it already does, for progress/ETA) and the layout membership is known. It
-    # picks "global" iff the global gauge serves EVERY non-empty Cell; otherwise it
-    # switches the WHOLE run to "per_cell" (R34b gauges + R34c offsets + R34d
-    # feather) — ONE coherent mode, never a mix of references. The DECIDED mode is
-    # written back into ``science_config`` so every downstream consumer (cell
-    # workers, assembly, manifest) sees the resolved effective mode, never "auto".
-    auto_gauge_info = None
-    if getattr(science_config, "cell_gauge_mode", None) == zphot.CELL_GAUGE_MODE_AUTO:
-        _auto_membership = [
-            (cell.cell_id, list(mem.patch_ids))
-            for (_row, _col, cell, _patch, mem) in cell_ctxs
-            if mem.patch_ids
-        ]
-        _auto_effective, _auto_trigger = zphot.select_auto_gauge_mode(
-            global_gauge, global_frame_ids, _auto_membership
-        )
-        science_config = replace(science_config, cell_gauge_mode=_auto_effective)
-        if _auto_trigger is None:
-            auto_gauge_info = {
-                "requested": zphot.CELL_GAUGE_MODE_AUTO,
-                "resolved": _auto_effective,
-                "fallback_fired": False,
-                "cells_checked": len(_auto_membership),
-                "trigger_count": 0,
-                "first_cell": None,
-                "reason": None,
-                "cells": [],
-            }
-            _auto_msg = (
-                "ZeGrid: cell_gauge_mode=auto -> global (all "
-                f"{len(_auto_membership)} non-empty cell(s) have a globally-active frame)"
-            )
-        else:
-            auto_gauge_info = {
-                "requested": zphot.CELL_GAUGE_MODE_AUTO,
-                "resolved": _auto_effective,
-                "fallback_fired": True,
-                "cells_checked": len(_auto_membership),
-                "trigger_count": int(_auto_trigger["trigger_count"]),
-                "first_cell": _auto_trigger["first_cell"],
-                "reason": _auto_trigger["reason"],
-                "cells": list(_auto_trigger["cells"]),
-            }
-            _auto_msg = (
-                "ZeGrid: cell_gauge_mode=auto -> per_cell (global would fail for "
-                f"{_auto_trigger['trigger_count']} cell(s); first="
-                f"{_auto_trigger['first_cell']!r} reason={_auto_trigger['reason']!r}) "
-                "— switching the WHOLE run to per_cell + offsets + feather"
-            )
-        _emit(
-            _auto_msg,
-            lvl=("WARN" if _auto_trigger is not None else "INFO"),
-            callback=progress_callback,
-        )
-        _log_line(_auto_msg)
 
     # ZM-ZEGRID-R37-D: the capture seam only exists on the per_cell path (the only
     # point where complete pre-offset/pre-feather CellPatches coexist). Fail LOUDLY
@@ -35687,6 +35714,20 @@ def _write_outputs(
         else str(getattr(science_config, "cell_gauge_mode", "global"))
     )
 
+    # ZM-GAUGE-AUTO-COVERAGE-P1 rework-1: forced modes expose the SAME exclusion
+    # policy facts as auto, without faking an auto selection. The policy verdict
+    # is ``policy_verdict`` (never the execution mode); ``execution_mode`` names
+    # the mode that actually ran.
+    _forced_exclusion_policy = None
+    if (
+        auto_gauge_info is None
+        and (gauge_diagnostics or {}).get("exclusion_policy")
+    ):
+        _forced_exclusion_policy = dict(gauge_diagnostics["exclusion_policy"])
+        _forced_exclusion_policy["execution_mode"] = str(
+            getattr(science_config, "cell_gauge_mode", "global")
+        )
+
     manifest = {
         "schema": "zemosaic-zegrid-r7-manifest-v1",
         "engine": "zegrid",
@@ -35736,6 +35777,15 @@ def _write_outputs(
             # not requested. This is the audit trail of the self-healing default.
             "auto_selection": (
                 auto_gauge_info if auto_gauge_info is not None else {"enabled": False}
+            ),
+            # ZM-GAUGE-AUTO-COVERAGE-P1 rework-1: EXPLICIT modes keep
+            # auto_selection disabled (never fake auto provenance) but expose the
+            # same conditional exclusion-risk facts. A forced global may omit
+            # potentially-usable support; no coverage certificate is claimed.
+            **(
+                {"exclusion_policy": _forced_exclusion_policy}
+                if _forced_exclusion_policy is not None
+                else {}
             ),
             "global_reference_frame_id": global_reference_frame_id,
             # ZM-ZEGRID-GAUGE-IMPORT: additive, present ONLY when the gauge was
@@ -36537,21 +36587,25 @@ def run_zegrid_mode(
         raise
     if resolved_cell_gauge_mode == zphot.CELL_GAUGE_MODE_PER_CELL:
         _emit(
-            "ZeGrid: cell_gauge_mode=per_cell (OPT-IN) — every Cell self-anchors on "
-            "its own greatest-support frame via the frozen estimator; inter-cell "
-            "coherence/feathering are part of this mode (R34c/R34d).",
-            lvl="WARN", callback=progress_callback,
+            "ZeGrid: cell_gauge_mode=per_cell (explicit) — normal per-cell mode: "
+            "every Cell self-anchors on its own greatest-support frame via the "
+            "frozen estimator; inter-cell offsets/feathering apply (R34c/R34d). "
+            "NO coverage guarantee is claimed.",
+            callback=progress_callback,
         )
     elif resolved_cell_gauge_mode == zphot.CELL_GAUGE_MODE_AUTO:
         _emit(
-            "ZeGrid: cell_gauge_mode=auto — the run uses the global gauge when it "
-            "serves EVERY non-empty Cell, else falls back to per_cell+offsets+feather "
-            "(resolved AFTER the global gauge is computed).",
+            "ZeGrid: cell_gauge_mode=auto — the run-level scientific verdict is "
+            "derived ONLY from the GLOBAL gauge exclusion policy (never from "
+            "cells/patch membership/halo/RAM) AFTER the global gauge, then frozen "
+            "for the whole run.",
             callback=progress_callback,
         )
     else:
         _emit(
-            "ZeGrid: cell_gauge_mode=global (explicit) — R11 global gauge path.",
+            "ZeGrid: cell_gauge_mode=global (explicit) — R11 global gauge path; "
+            "the forced mode is preserved. Its conditional exclusion risk is "
+            "reported after the global gauge. NO coverage certificate is claimed.",
             callback=progress_callback,
         )
 
