@@ -750,7 +750,13 @@ def normalize_canonical_images(
     active = counts > 0
     exclusions = []
 
-    ref64 = batch.images[ref_idx].astype(np.float64)
+    # PHOTO-1A: the full float64 reference copy is only needed by linear_fit.
+    # sky_mean gathers the float32 reference per channel and converts the gathered
+    # 1-D samples to float64 inside `_sigma_clipped_mean`; float32 -> float64 is
+    # exact, so the canonical sigma statistics see identical values/order.
+    ref64 = None
+    if norm != _METHOD_SKY_MEAN:
+        ref64 = batch.images[ref_idx].astype(np.float64)
 
     for i in range(n):
         if counts[i] <= 0:
@@ -802,7 +808,7 @@ def normalize_canonical_images(
                 per_channel.append((a, b))
             else:  # sky_mean
                 offset, reason = _sky_mean_channel(
-                    ref64[:, :, ch], src64[:, :, ch], common
+                    batch.images[ref_idx][:, :, ch], src64[:, :, ch], common
                 )
                 if reason is not None:
                     failed_reason = reason
