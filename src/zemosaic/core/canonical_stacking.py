@@ -754,9 +754,20 @@ def normalize_canonical_images(
     # sky_mean gathers the float32 reference per channel and converts the gathered
     # 1-D samples to float64 inside `_sigma_clipped_mean`; float32 -> float64 is
     # exact, so the canonical sigma statistics see identical values/order.
+    # PHOTO-1CD: `none` never reads reference values, so it builds no float64
+    # reference copy either.
     ref64 = None
-    if norm != _METHOD_SKY_MEAN:
+    if norm == _METHOD_LINEAR_FIT:
         ref64 = batch.images[ref_idx].astype(np.float64)
+
+    # PHOTO-1CD: bound the float64 working set to one reused HxW channel plane,
+    # instead of whole-HWC float64 source and whole-HWC float64 transform
+    # temporaries. The per-channel float32 result is written into the owned output
+    # frame (D), so no HWC float32 scratch is retained. The per-channel arithmetic
+    # order is unchanged: exact float32 -> float64 source conversion, multiply then
+    # add in float64, then the single float32 cast (same values, same order).
+    if norm != _METHOD_NONE:
+        work64 = np.empty((h, w), dtype=np.float64)
 
     for i in range(n):
         if counts[i] <= 0:
@@ -794,13 +805,16 @@ def normalize_canonical_images(
             coefficients[i, :, :] = np.nan
             continue
 
-        src64 = batch.images[i].astype(np.float64)
         per_channel = []
         failed_reason = None
         for ch in range(c):
+            # Exact float32 -> float64 conversion of one source channel plane;
+            # values and C-order gather order are identical to the previous
+            # whole-HWC conversion.
+            np.copyto(work64, batch.images[i][:, :, ch])
             if norm == _METHOD_LINEAR_FIT:
                 a, b, reason, _ = _fit_linear_channel(
-                    ref64[:, :, ch], src64[:, :, ch], common, min_common
+                    ref64[:, :, ch], work64, common, min_common
                 )
                 if reason is not None:
                     failed_reason = reason
@@ -808,7 +822,7 @@ def normalize_canonical_images(
                 per_channel.append((a, b))
             else:  # sky_mean
                 offset, reason = _sky_mean_channel(
-                    batch.images[ref_idx][:, :, ch], src64[:, :, ch], common
+                    batch.images[ref_idx][:, :, ch], work64, common
                 )
                 if reason is not None:
                     failed_reason = reason
@@ -828,26 +842,32 @@ def normalize_canonical_images(
         # Apply the accepted affine/additive transform to ALL source-valid pixels
         # per channel (not only the overlap-fit pixels), computed in float64 and
         # cast to float32 under controlled warning handling. No clipping/saturation.
-        transformed = np.empty((h, w, c), dtype=np.float64)
+        # The multiply and the add remain two distinct float64 operations (no FMA,
+        # no reassociation, no float32 shortcut when a == 1).
+        # PHOTO-1CD (D): `images[i]` is an owned, private float32 copy created
+        # above; it is never the caller's buffer and no other channel plane is read
+        # from it, so the per-channel float32 result can overwrite it in place.
+        # This removes the HWC float32 scratch and the separate masked copy pass.
+        frame = images[i]
         for ch in range(c):
             a, b = per_channel[ch]
             coefficients[i, ch, :] = (a, b)
-            transformed[:, :, ch] = a * src64[:, :, ch] + b
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            transformed32 = transformed.astype(np.float32)
+            # Re-gather the original source channel plane (work64 currently holds
+            # the last fitted channel); conversion is exact and order-preserving.
+            np.copyto(work64, batch.images[i][:, :, ch])
+            plane64 = a * work64 + b
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                frame[:, :, ch] = plane64.astype(np.float32)
 
         # Re-enforce the finite/all-channel invariant: a float32 overflow
         # (finite float64 -> Inf float32) invalidates the pixel for ALL channels
         # (channel-invariant), so NaN/Inf is never left marked valid.
         prior_valid = valid[i]
-        finite_all_channels = np.all(np.isfinite(transformed32), axis=-1)
+        finite_all_channels = np.all(np.isfinite(frame), axis=-1)
         post_valid = prior_valid & finite_all_channels
 
-        frame = images[i]
-        frame[:] = np.nan
-        frame[post_valid] = transformed32[post_valid]
+        frame[~post_valid] = np.nan
         valid[i] = post_valid
 
         if not post_valid.any():
