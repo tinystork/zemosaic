@@ -10309,6 +10309,44 @@ def _r55_resolve_gpu_probe(use_gpu, zconfig):
     return True, str(source), probe, budget
 
 
+def _gpu_refusal_identity_diag(gpu_probe) -> str:
+    """Bounded selected-vs-probed identity diagnostic for the run-start WARN.
+
+    Records normalized UUID/PCI for BOTH sides plus the CUDA property's raw
+    type/length and the mask state. Never logs the raw UUID value itself (it is
+    device-derived binary and only its type/length is diagnostic). Malformed
+    nested structures degrade to ``na``/``unavailable`` rather than aborting
+    run start.
+    """
+    try:
+        probe = gpu_probe if isinstance(gpu_probe, dict) else {}
+        selection = probe.get("device_selection")
+        selection = selection if isinstance(selection, dict) else {}
+        target = selection.get("target")
+        target = target if isinstance(target, dict) else {}
+        mask = selection.get("mask")
+        mask = mask if isinstance(mask, dict) else {}
+        raw_type = probe.get("uuid_raw_type")
+        raw_len = probe.get("uuid_raw_len")
+        raw_txt = (
+            "na" if (raw_type is None and raw_len is None)
+            else f"{raw_type or 'na'}/{raw_len if raw_len is not None else 'na'}"
+        )
+        count = probe.get("device_count")
+        return (
+            f"selected_uuid={target.get('uuid') or 'na'} "
+            f"selected_pci={target.get('pci_bus_id') or 'na'} "
+            f"probed_uuid={probe.get('uuid') or 'na'} "
+            f"probed_pci={probe.get('pci_bus_id') or 'na'} "
+            f"uuid_raw={raw_txt} "
+            f"device_count={'na' if count is None else count} "
+            f"mask={'applied' if mask.get('applied') else 'none'}"
+            f":{mask.get('action') or 'na'}"
+        )
+    except Exception:  # noqa: BLE001 - a diagnostic must never fail the run
+        return "unavailable"
+
+
 # ---------------------------------------------------------------------------
 # ZM-ZEGRID-R41-B — ONE executable bundle built under the PLAN budget (90 %)
 # ---------------------------------------------------------------------------
@@ -36707,7 +36745,8 @@ def run_zegrid_mode(
         _emit(
             "ZeGrid: GPU requested (use_gpu=True) but NOT usable — "
             f"{gpu_fallback_reason}; degrading to exact CPU (bit-identical output, "
-            "slower). No silent CPU fallback: this is recorded in the manifest/log.",
+            "slower). No silent CPU fallback: this is recorded in the manifest/log. "
+            f"identity[{_gpu_refusal_identity_diag(gpu_probe)}]",
             lvl="WARN",
             callback=progress_callback,
         )

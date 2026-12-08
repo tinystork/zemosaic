@@ -56,6 +56,7 @@ __all__ = [
     "CPU_SELECTOR_LABEL",
     "normalize_pci_bus_id",
     "normalize_uuid",
+    "cuda_prop_uuid",
     "simplify_device_name",
     "names_agree",
     "is_cpu_selector",
@@ -170,6 +171,63 @@ def normalize_uuid(value) -> str | None:
     if not m:
         return None
     return "GPU-" + "-".join(part.lower() for part in m.groups())
+
+
+def _is_printable_ascii_bytes(raw: bytes) -> bool:
+    """True when ``raw`` is a textual (printable-ASCII) representation.
+
+    Used ONLY by :func:`cuda_prop_uuid` to stop the fixed-16-byte CUDA ABI rule
+    from truncating a *textual* UUID representation that ``normalize_uuid``
+    could not accept: such a value is AMBIGUOUS (textual vs packed binary) and
+    must be refused rather than guessed.
+    """
+    try:
+        text = raw.decode("ascii")
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return all(32 <= ord(ch) < 127 or ch in "\t\r\n" for ch in text)
+
+
+def cuda_prop_uuid(props) -> tuple[str | None, dict]:
+    """Normalized ``GPU-`` UUID from ``cudaDeviceProp.uuid`` + bounded metadata.
+
+    STRICTLY for the value returned by
+    ``cupy.cuda.runtime.getDeviceProperties(idx)['uuid']`` (equivalently
+    ``cudaDeviceProp.uuid``), which the CUDA ABI defines as a fixed 16-byte
+    ``char[16]`` field. This is NOT a general :func:`normalize_uuid`
+    replacement and must not be used for arbitrary UUID sources.
+
+    Resolution order (fail-closed):
+
+    1. the existing :func:`normalize_uuid` contract FIRST, so every textual form
+       already supported (``str``, dashed/undashed, and the 16/32/36-byte ASCII
+       ``bytes`` encodings) keeps its current meaning — a 32-byte ASCII UUID is
+       never reinterpreted as raw bytes;
+    2. only for a NON-textual ``bytes``/``bytearray`` LONGER than 16 bytes
+       (observed: CuPy 14.1.1 on Windows returns 19 bytes), treat the value as
+       the fixed 16-byte ABI field and normalize exactly ``raw[:16]``;
+    3. everything else (``None``, unsupported types, values shorter than 16
+       bytes, and printable-ASCII byte strings that did not normalize) returns
+       ``None`` — never a partial or guessed identity.
+
+    Returns ``(uuid_or_None, meta)``. ``meta`` carries ONLY the raw value's type
+    name and length for diagnostics; the raw value is never logged here.
+    """
+    raw = props.get("uuid") if isinstance(props, dict) else None
+    meta = {
+        "uuid_raw_type": type(raw).__name__ if raw is not None else None,
+        "uuid_raw_len": len(raw) if hasattr(raw, "__len__") else None,
+    }
+    if raw is None:
+        return None, meta
+    normalized = normalize_uuid(raw)
+    if normalized is not None:
+        return normalized, meta
+    if isinstance(raw, (bytes, bytearray)):
+        blob = bytes(raw)
+        if len(blob) > 16 and not _is_printable_ascii_bytes(blob):
+            return normalize_uuid(blob[:16]), meta
+    return None, meta
 
 
 def simplify_device_name(name) -> str:

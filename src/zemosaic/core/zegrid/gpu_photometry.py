@@ -163,10 +163,15 @@ def _process_peak_bytes() -> tuple[int | None, str]:
     return None, "unavailable"
 
 
-def _uuid_from_props(props: dict) -> str | None:
-    from zemosaic.core.zegrid.gpu_device_selection import normalize_uuid  # noqa: PLC0415
+def _uuid_from_props(props: dict) -> tuple[str | None, dict]:
+    """Same CUDA-property UUID extraction the M1 probe uses (one helper).
 
-    return normalize_uuid(props.get("uuid"))
+    Returns ``(uuid, meta)``; ``meta`` is bounded (raw type/length only). See
+    :func:`zemosaic.core.zegrid.gpu_device_selection.cuda_prop_uuid`.
+    """
+    from zemosaic.core.zegrid.gpu_device_selection import cuda_prop_uuid  # noqa: PLC0415
+
+    return cuda_prop_uuid(props)
 
 
 def _pci_from_runtime(runtime: Any, idx: int, props: dict) -> str | None:
@@ -478,10 +483,13 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
         name = props.get("name")
         if isinstance(name, bytes):
             name = name.decode("utf-8", errors="replace")
+        _owner_uuid, _owner_uuid_meta = _uuid_from_props(props)
         identity = {
             "device": str(name) if name else None,
             "pci_bus_id": _pci_from_runtime(runtime, 0, props),
-            "uuid": _uuid_from_props(props),
+            "uuid": _owner_uuid,
+            # bounded diagnostics only (type/length, never the raw value)
+            **(_owner_uuid_meta or {}),
             "current_device": int(runtime.getDevice()),
             "device_count": int(runtime.getDeviceCount()),
             "vram_free_bytes": int(runtime.memGetInfo()[0]),
@@ -907,8 +915,23 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
         ready_payload = {"ok": False,
                          "reason": f"owner_ready_timeout:{type(exc).__name__}"}
     if not ready_payload or not ready_payload.get("ok"):
+        # F1: the owner ALWAYS reports its identity, including on a refusal.
+        # Preserve the bounded identity/pid on the refused handle so the gauge
+        # WARN can explain `owner_identity_mismatch` instead of printing
+        # device=None. Nothing else about the refusal/cleanup changes; an
+        # absent/non-dict identity yields the historical empty default.
+        _failed_identity = None
+        if isinstance(ready_payload, dict):
+            _failed_identity = ready_payload.get("identity")
+        failed_identity = (
+            dict(_failed_identity) if isinstance(_failed_identity, dict) else {}
+        )
         reason = (ready_payload or {}).get("reason") or "owner_ready_timeout"
-        handle = _refuse(str(reason), preflight=pre)
+        handle = _refuse(
+            str(reason), preflight=pre,
+            owner_identity=failed_identity,
+            owner_pid=failed_identity.get("pid"),
+        )
         handle._proc = created["proc"]
         handle._queues = list(created["queues"])
         handle._segments = list(created["segments"])

@@ -125,7 +125,7 @@ def probe_gpu_backend(device_index: int | None = None) -> dict:
     ``current_device_query_ok`` (queried via ``runtime.getDevice()``). All
     pre-existing keys keep their meaning.
     """
-    from .gpu_device_selection import normalize_pci_bus_id, normalize_uuid
+    from .gpu_device_selection import cuda_prop_uuid, normalize_pci_bus_id
 
     out = {
         "available": False,
@@ -139,6 +139,9 @@ def probe_gpu_backend(device_index: int | None = None) -> dict:
         "device_count": None,
         "pci_bus_id": None,
         "uuid": None,
+        # additive bounded identity diagnostics (never the raw value)
+        "uuid_raw_type": None,
+        "uuid_raw_len": None,
         "compute_capability": None,
         # additive MEASURED execution identity: the runtime's current device
         # before/after the probe. ``Device(idx)`` restores the previous current
@@ -196,7 +199,10 @@ def probe_gpu_backend(device_index: int | None = None) -> dict:
             name = name.decode("utf-8", errors="replace")
         out["device"] = str(name) if name else None
         out["pci_bus_id"] = normalize_pci_bus_id(pci_raw)
-        out["uuid"] = normalize_uuid(props.get("uuid"))
+        # The CUDA ABI field is a fixed 16-byte char[16]; the shared helper owns
+        # that rule so the probe and the photometry owner cannot drift apart.
+        out["uuid"], _uuid_meta = cuda_prop_uuid(props)
+        out.update(_uuid_meta)
         major = props.get("major")
         minor = props.get("minor")
         if major is not None and minor is not None:

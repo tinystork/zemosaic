@@ -2108,6 +2108,42 @@ def _validate_runtime_pairs_plan(
     return None, int(workers), reservations, int(top_sum)
 
 
+def _pairs_gpu_refusal_diag(pairs_adaptive, pairs_plan, pairs_budget_bytes) -> str:
+    """Both fallback reasons for the requested-but-disabled GPU pairs WARN.
+
+    ``pairs_adaptive.fallback_reason`` is the RUNTIME decision; the PLAN-time
+    reason lives on ``pairs_plan`` and is frequently different (or absent).
+    Neither was recoverable from the terminated Windows run, so both are
+    emitted together. Bounded to the decision scalars: no raw identity, no
+    memory dump.
+    """
+    def _field(value) -> str:
+        """Format one bounded field; a malformed value degrades, never raises."""
+        if value is None:
+            return "na"
+        try:
+            return str(int(value))
+        except (TypeError, ValueError, OverflowError):
+            try:
+                return str(value)
+            except Exception:  # noqa: BLE001 - an exotic __str__ must not win
+                return "invalid"
+
+    try:
+        runtime = pairs_adaptive if isinstance(pairs_adaptive, dict) else {}
+        plan = pairs_plan if isinstance(pairs_plan, dict) else {}
+        rt_reason = runtime.get("fallback_reason") or "na"
+        plan_reason = plan.get("fallback_reason") or "na"
+        return (
+            f"runtime_fallback={rt_reason} "
+            f"plan_fallback={plan_reason} "
+            f"cap={_field(runtime.get('effective_cap'))} "
+            f"budget={_field(pairs_budget_bytes)}"
+        )
+    except Exception:  # noqa: BLE001 - never suppress the whole gauge WARN
+        return "runtime_fallback=na plan_fallback=na cap=na budget=na"
+
+
 def compute_global_gauge(
     frames: Sequence[zg.FrameDescriptor],
     canvas: zg.GlobalCanvas,
@@ -2680,6 +2716,15 @@ def compute_global_gauge(
                 _requested = bool(_gpu_diag.get("requested"))
                 _enabled = bool(_gpu_diag.get("enabled"))
                 _lvl = "WARN" if (_requested and not _enabled) else "INFO"
+                # A refusal must be diagnosable from the log ALONE (the
+                # terminated Windows run kept neither INFO lines nor a final
+                # manifest): record the RUNTIME and PLAN-time reasons, cap and
+                # budget on the same line.
+                _refusal_txt = ""
+                if _requested and not _enabled:
+                    _refusal_txt = " " + _pairs_gpu_refusal_diag(
+                        _pairs_adaptive, pairs_plan, pairs_budget_bytes
+                    )
                 emit(
                     "[ZEGRID] gauge pairs GPU photometry "
                     f"requested={_requested} attempted={bool(_gpu_diag.get('attempted'))} "
@@ -2689,7 +2734,8 @@ def compute_global_gauge(
                     f"slots={_gpu_diag.get('slots')} "
                     f"shared={_gpu_diag.get('shared_bytes')} B "
                     f"owner_pid={_gpu_diag.get('owner_pid')} "
-                    f"device={(_gpu_diag.get('owner_identity') or {}).get('device')} "
+                    f"device={(_gpu_diag.get('owner_identity') or {}).get('device')}"
+                    f"{_refusal_txt} "
                     "(experimental, parity unqualified)",
                     _lvl,
                 )
