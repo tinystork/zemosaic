@@ -27,6 +27,17 @@ own PCI/UUID and its current device before serving anything.
 
 Parity of the interpolation is experimental/empirical; nothing here claims a
 qualified GPU photometry or a speed-up.
+
+Profiling (ZM-PHOTO-GPU-PROFILING-P3, always on, no flag to enable):
+    the owner writes a FIXED 16-word float64 aggregate of its own per-request
+    timings into a dedicated 144-byte shared segment (covered by the existing
+    owner protocol-object margin: no admission term changes), and the client
+    records host-side per-call stage durations. These are
+    DIAGNOSTICS ONLY: no value, route, admission decision or fallback changes
+    when they are missing. Mixed clocks are labelled explicitly —
+    ``host_perf_counter`` for host wall, ``cuda_event`` for device time. Nothing
+    here synchronizes a stream for measurement: the existing blocking D2H already
+    orders the events used below.
 """
 
 from __future__ import annotations
@@ -66,6 +77,10 @@ READY_TIMEOUT_S = 60.0
 
 #: Extra host bytes for the owner's protocol objects (queues/events/loop state)
 #: on top of the MEASURED baseline of an equivalent preflight process.
+#: The profiling counter segment (``OWNER_STATS_BYTES`` = 144 B, a fixed
+#: protocol object, not per slot) is COVERED by this margin: it is a real
+#: allocation, but 144 B of a 16 MiB protocol-object allowance, so it adds no
+#: admission term and cannot change K, ``shared_bytes`` or a reservation.
 OWNER_BASELINE_MARGIN_BYTES = 16 * 1024 * 1024
 #: Fixed device headroom for kernels/allocator/pool above the modelled live set.
 DEVICE_FIXED_OVERHEAD_BYTES = 64 * 1024 * 1024
@@ -78,6 +93,47 @@ PARITY_LABEL = "unqualified_empirical_f32"
 SCOPE_LABEL = "pairs_interpolation_only"
 CLIENT_PARCEL_PARITY = PARITY_LABEL
 CLIENT_PARCEL_SCOPE = SCOPE_LABEL
+
+#: Owner profiling counters: one FIXED float64 array (18 words = 144 B),
+#: created once, written by the owner, read by the parent after the owner exits.
+#: Deliberately a bare counter array (no pickles, no new queue, no feeder thread)
+#: so it cannot grow with the number of requests.
+OWNER_STATS_WORDS = 18
+OWNER_STATS_BYTES = 8 * OWNER_STATS_WORDS
+#: Fixed-size counter flush period (requests). Keeps the numbers usable when the
+#: owner is terminated before its final write; one 144 B store per period.
+OWNER_STATS_FLUSH_EVERY = 8
+
+#: word index -> (name, kind). ``sum``/``max`` pairs are accumulated per request;
+#: ``attach_s`` is a single startup duration.
+_OWNER_STATS_LAYOUT = (
+    ("requests_done", "count"),
+    ("requests_failed", "count"),
+    ("timed_requests", "count"),
+    ("h2d_src_sum_s", "sum"),
+    ("h2d_src_max_s", "max"),
+    ("h2d_coords_sum_s", "sum"),
+    ("h2d_coords_max_s", "max"),
+    ("kernel_ms_sum", "sum"),
+    ("kernel_ms_max", "max"),
+    ("d2h_sync_sum_s", "sum"),
+    ("d2h_sync_max_s", "max"),
+    ("d2h_dev_ms_sum", "sum"),
+    ("d2h_dev_ms_max", "max"),
+    ("req_host_sum_s", "sum"),
+    ("req_host_max_s", "max"),
+    ("attach_s", "single"),
+    #: explicit ATTACH SENTINEL (1.0 once the owner mapped its segments and wrote
+    #: this header): distinguishes "child died before attach" from "attached and
+    #: served zero", and does not rely on attach_s being non-zero (a genuinely
+    #: instantaneous attach can measure 0.0).
+    ("attached", "flag"),
+    #: CUDA-event reads that failed (e.g. cudaErrorNotReady). ``timed_requests``
+    #: stays the count of SUCCESSFUL device reads, so a failed read can never
+    #: look like a served-nothing request.
+    ("device_time_errors", "count"),
+)
+assert len(_OWNER_STATS_LAYOUT) == OWNER_STATS_WORDS
 
 # shared-meta columns (int32)
 _M_STATE, _M_GEN, _M_SH, _M_SW, _M_A, _M_ERR = 0, 1, 2, 3, 4, 5
@@ -121,6 +177,134 @@ def bounded_reason(exc: BaseException) -> str:
     if reason.startswith("submit_failed"):
         return "submit_failed"
     return "other"
+
+
+def _owner_stats_words() -> dict:
+    """A zeroed owner-stats dict in layout order."""
+    return {name: 0.0 for name, _kind in _OWNER_STATS_LAYOUT}
+
+
+def _write_owner_stats(view, stats: dict) -> None:
+    """Copy ``stats`` into the shared float64 view (best-effort, never raises)."""
+    for idx, (name, _kind) in enumerate(_OWNER_STATS_LAYOUT):
+        try:
+            view[idx] = float(stats.get(name, 0.0) or 0.0)
+        except Exception:  # noqa: BLE001 - diagnostics never break the owner
+            return
+
+
+def _event_delta_ms(cp, start, end) -> float | None:
+    """Milliseconds between two RECORDED CUDA events; ``None`` if unreadable.
+
+    Version-stable on purpose: CuPy 14's ``cupy.cuda.Event`` exposes only
+    ``record``/``done``/``synchronize`` (no ``elapsed_time``), while older
+    versions had ``elapsed_time``/``time_since``. The documented
+    ``cudaEventElapsedTime`` (``runtime.eventElapsedTime`` on the events'
+    handles) is therefore the primary path; the method forms are a fallback.
+
+    Never raises: a device-time read must never affect serving. It also performs
+    NO synchronization — the caller only reads these after the blocking D2H has
+    already ordered the stream.
+    """
+    try:
+        runtime = getattr(getattr(cp, "cuda", None), "runtime", None)
+        fn = getattr(runtime, "eventElapsedTime", None)
+        if callable(fn):
+            return float(fn(start.ptr, end.ptr))
+    except Exception:  # noqa: BLE001 - fall through to the object API
+        pass
+    for name in ("elapsed_time", "time_since"):
+        fn = getattr(start, name, None)
+        if callable(fn):
+            try:
+                return float(fn(end))
+            except Exception:  # noqa: BLE001
+                return None
+    return None
+
+
+def read_owner_stats(view) -> dict:
+    """Read the shared counters into a labelled, JSON-safe diagnostics dict.
+
+    ``available`` is False (with no counter keys at all) whenever the segment is
+    absent or unreadable, so a missing timer can never be mistaken for a real
+    zero; ``device_time_available`` separates "events unavailable" from "0 ms".
+    """
+    unavailable = {
+        "available": False,
+        "reason": "owner_stats_unavailable",
+        "clock_host": "host_perf_counter",
+        "clock_device": "cuda_event",
+        "units": {"kernel_ms": "ms", "d2h_dev_ms": "ms", "others": "s"},
+    }
+    if view is None:
+        return unavailable
+    values = {}
+    try:
+        for idx, (name, _kind) in enumerate(_OWNER_STATS_LAYOUT):
+            values[name] = float(view[idx])
+    except Exception:  # noqa: BLE001
+        return unavailable
+    timed = int(values.get("timed_requests", 0.0))
+    done = int(values.get("requests_done", 0.0))
+    attached = bool(float(values.get("attached", 0.0)) >= 0.5)
+    dev_errors = int(values.get("device_time_errors", 0.0))
+    if not attached and done == 0:
+        state = "not_attached"
+    elif done == 0:
+        state = "attached_no_requests"
+    else:
+        state = "served"
+    out = {
+        "available": True,
+        "source": "owner_shared_counters",
+        "clock_host": "host_perf_counter",
+        "clock_device": "cuda_event",
+        "units": {"kernel_ms": "ms", "d2h_dev_ms": "ms", "others": "s"},
+        # semantics: what each number actually measures (see module docstring)
+        "semantics": {
+            "h2d_src_s": "host wall around cp.asarray(source); includes enqueue",
+            "h2d_coords_s": "host wall around cp.asarray(coords); includes enqueue",
+            "kernel_ms": "CUDA event delta (cudaEventElapsedTime) bracketing ONLY "
+                         "the map_coordinates call",
+            "d2h_sync_s": "host wall around cp.asnumpy(...) ONLY (the mark is taken "
+                          "immediately before it); it blocks, so it may still include "
+                          "any remaining kernel drain, which is why kernel_ms comes "
+                          "from CUDA events and not from this duration",
+            "d2h_dev_ms": "CUDA event delta from kernel end to after the copy returns "
+                          "(approximate device time of the copy, includes host lag)",
+            "req_host_s": "host wall for the whole owner-side request handling",
+            "attach_s": "owner startup: shared-segment attach (may be a true 0.0)",
+            "attached": "explicit sentinel: the owner mapped its segments",
+            "device_time_errors": "event reads that raised; those requests keep "
+                                  "their host timings but contribute no device time",
+        },
+        "requests_done": done,
+        "requests_failed": int(values.get("requests_failed", 0.0)),
+        #: SUCCESSFUL device-event reads (never "served requests")
+        "timed_requests": timed,
+        #: explicit attach sentinel + a one-word state for a reader
+        "owner_attached": attached,
+        "state": state,
+        #: failed event reads: device time unavailable for these, host sums KEPT
+        "device_time_errors": dev_errors,
+        "device_time_error": ("event_read_failed" if dev_errors > 0 else None),
+        "h2d_src_s": {"sum": values.get("h2d_src_sum_s"),
+                      "max": values.get("h2d_src_max_s")},
+        "h2d_coords_s": {"sum": values.get("h2d_coords_sum_s"),
+                         "max": values.get("h2d_coords_max_s")},
+        "kernel_ms": {"sum": values.get("kernel_ms_sum"),
+                      "max": values.get("kernel_ms_max")},
+        "d2h_sync_s": {"sum": values.get("d2h_sync_sum_s"),
+                       "max": values.get("d2h_sync_max_s")},
+        "d2h_dev_ms": {"sum": values.get("d2h_dev_ms_sum"),
+                       "max": values.get("d2h_dev_ms_max")},
+        "req_host_s": {"sum": values.get("req_host_sum_s"),
+                       "max": values.get("req_host_max_s")},
+        "attach_s": values.get("attach_s"),
+        "device_time_available": bool(timed > 0),
+    }
+    return out
 
 
 class GpuPhotometryUnavailable(RuntimeError):
@@ -233,9 +417,12 @@ def _preflight_main(q) -> None:  # pragma: no cover - runs in a child
         # the measured peak already contains the cupyx module load, the allocator
         # pool and the first-call workspace (the residual margin is then small and
         # explicitly empirical, not a guess covering module load).
+        # Host-only phase marks: they never change what is imported or run.
+        _t0 = time.perf_counter()
         import cupy as cp  # noqa: PLC0415
         from cupyx.scipy.ndimage import map_coordinates as _gmap  # noqa: PLC0415
 
+        _t_import = time.perf_counter()
         _a = np.arange(32 * 32, dtype=np.float64).reshape(32, 32)
         _c = np.array([[0.0, 1.5, 3.2], [0.0, 2.5, 4.7]], dtype=np.float64)
         _gmap(cp.asarray(_a), cp.asarray(_c), order=1, mode="constant",
@@ -244,14 +431,25 @@ def _preflight_main(q) -> None:  # pragma: no cover - runs in a child
 
         from zemosaic.core.zegrid import gpu as zgpu  # noqa: PLC0415
 
+        _t_warm = time.perf_counter()
         probe = zgpu.probe_gpu_backend(0)
         peak, counter = _process_peak_bytes()
+        _t_probe = time.perf_counter()
         q.put({
             "ok": bool(probe.get("available")),
             "reason": probe.get("reason"),
             "baseline_peak_bytes": peak,
             "baseline_counter": counter,
             "device": probe,
+            # STARTUP SPLIT (host wall, this short-lived child): cupy import vs
+            # the first tiny f64 map (context + pool + workspace) vs the probe.
+            "phases": {
+                "import_s": _t_import - _t0,
+                "warmup_map_s": _t_warm - _t_import,
+                "probe_s": _t_probe - _t_warm,
+                "total_s": _t_probe - _t0,
+                "clock": "host_perf_counter",
+            },
         })
     except Exception as exc:  # noqa: BLE001
         try:
@@ -339,6 +537,11 @@ class _Client:
         self.free_q = payload["free_q"]
         self.req_q = payload["req_q"]
         self.stop = payload["stop"]
+        # Bounded per-call profiling samples for the CURRENT reproject call.
+        # ``map_channel`` appends, ``pop_call_stats`` drains; the cap makes an
+        # un-drained caller impossible to grow without bound.
+        self._call_stats: list = []
+        self.calls_served = 0
 
     def _attach(self, name: str, size: int):
         seg = _shm.SharedMemory(name=name)
@@ -367,6 +570,25 @@ class _Client:
         except Exception:  # noqa: BLE001
             pass
 
+    # -- profiling ------------------------------------------------------
+    _MAX_CALL_STATS = 8
+
+    def _record_call(self, stats: dict) -> None:
+        """Keep the last few per-channel host durations (never raises)."""
+        try:
+            self.calls_served += 1
+            self._call_stats.append(stats)
+            if len(self._call_stats) > self._MAX_CALL_STATS:
+                del self._call_stats[: len(self._call_stats) - self._MAX_CALL_STATS]
+        except Exception:  # noqa: BLE001
+            pass
+
+    def pop_call_stats(self) -> list:
+        """Return and clear the per-channel host durations of the last call."""
+        stats = self._call_stats
+        self._call_stats = []
+        return stats
+
     def close(self) -> None:
         for seg in self._shm:
             try:
@@ -378,6 +600,9 @@ class _Client:
     # -- the interpolation ----------------------------------------------
     def map_channel(self, src, coords, order=3, mode="constant", cval=0.0,
                     prefilter=True):
+        # Host-wall marks only. Every mark is a pure observation of the stage
+        # that already exists; the interpolation path itself is unchanged.
+        _t_call0 = time.perf_counter()
         if self.circuit_open():
             raise GpuPhotometryUnavailable("circuit_open")
         src_arr = np.ascontiguousarray(src, dtype=np.float64)
@@ -388,6 +613,7 @@ class _Client:
         n_out = int(coords_arr.shape[1])
         if n_src > self.max_src or n_out > self.max_area:
             raise GpuPhotometryUnavailable("request_too_large")
+        _t_prep = time.perf_counter()
         try:
             slot = self.free_q.get(timeout=SLOT_TIMEOUT_S)
         except _queue.Empty:
@@ -396,6 +622,7 @@ class _Client:
         if not isinstance(slot, int) or slot < 0 or slot >= self.slots:
             self._open_circuit()
             raise GpuPhotometryUnavailable("slot_invalid")
+        _t_slot = time.perf_counter()
 
         gen = int(self.meta[slot, _M_GEN]) + 1
         try:
@@ -414,16 +641,21 @@ class _Client:
             self._quarantine(slot, "submit")
             raise GpuPhotometryUnavailable(
                 f"submit_failed:{type(exc).__name__}") from None
+        _t_stage = time.perf_counter()
 
         if not self.ev_done[slot].wait(DONE_TIMEOUT_S):
             self._quarantine(slot, "timeout")
             raise GpuPhotometryUnavailable("owner_timeout")
+        _t_wait = time.perf_counter()
         if int(self.meta[slot, _M_GEN]) != gen:
             self._quarantine(slot, "generation")
             raise GpuPhotometryUnavailable("generation_mismatch")
         if int(self.meta[slot, _M_STATE]) != _ST_DONE:
             self._quarantine(slot, "owner_error")
             raise GpuPhotometryUnavailable("owner_error")
+        # The generation/status validation above is its own (tiny) stage so
+        # ``copy_s`` below means the result copy and nothing else.
+        _t_validated = time.perf_counter()
 
         values = self.out[slot, :n_out].copy()
         self.ev_done[slot].clear()
@@ -432,6 +664,22 @@ class _Client:
             self.free_q.put(slot)
         except Exception:  # noqa: BLE001 - losing a slot must not be silent
             self._open_circuit()
+        _t_end = time.perf_counter()
+        self._record_call({
+            # host wall, worker process; the WAIT overlaps ALL owner-side work
+            # (H2D + kernel + D2H), so it is not kernel time.
+            "prep_s": _t_prep - _t_call0,
+            "slot_wait_s": _t_slot - _t_prep,
+            "stage_s": _t_stage - _t_slot,
+            "wait_s": _t_wait - _t_stage,
+            "validate_s": _t_validated - _t_wait,
+            "copy_s": _t_end - _t_validated,
+            "total_s": _t_end - _t_call0,
+            "src_px": n_src,
+            "out_px": n_out,
+            "slot": int(slot),
+            "clock": "host_perf_counter",
+        })
         return values
 
 
@@ -455,29 +703,57 @@ def get_client() -> _Client | None:
     return _CLIENT
 
 
-def reproject_via_client(chw, cropped_wcs, patch_wcs, patch_shape_hw):
+def reproject_via_client(chw, cropped_wcs, patch_wcs, patch_shape_hw,
+                         timings: dict | None = None):
     """Reproject with the product's own fast path, interpolation on the GPU.
 
     Raises :class:`GpuPhotometryUnavailable` for any GPU-side problem so the
     caller can run the historical CPU path on the SAME decoded array.
+
+    ``timings`` (optional out-parameter) receives the product fast-path
+    sub-phases PLUS ``client_channels``: the per-channel host durations of the
+    shared-slot protocol (prep / slot wait / stage / wait / copy). Nothing about
+    the request or its values changes when it is passed.
     """
     client = _CLIENT
     if client is None:
         raise GpuPhotometryUnavailable("no_client")
     if not zxe.fast_path_eligible(cropped_wcs, patch_wcs):
         raise GpuPhotometryUnavailable("geometry_not_eligible")
-    return zxe.reproject_cropped_fast(
-        chw, cropped_wcs, patch_wcs, patch_shape_hw, map_fn=client.map_channel
+    _drain = getattr(client, "pop_call_stats", None)
+    if timings is not None and _drain is not None:
+        try:
+            _drain()  # drop stale samples from a previously aborted call
+        except Exception:  # noqa: BLE001
+            pass
+    out = zxe.reproject_cropped_fast(
+        chw, cropped_wcs, patch_wcs, patch_shape_hw, map_fn=client.map_channel,
+        timings=timings,
     )
+    if timings is not None and _drain is not None:
+        try:
+            timings["client_channels"] = list(_drain())
+        except Exception:  # noqa: BLE001 - a lost sample is never fatal
+            timings["client_channels"] = []
+        timings["client_source"] = "worker_shared_slots"
+    return out
 
 
 # ---------------------------------------------------------------- owner
 def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cover
     """Module-level, spawn-safe owner loop (one GPU, one process)."""
+    # Profiling state is created BEFORE the try so the outer ``finally`` can
+    # publish the aggregate even if the loop/import dies (a terminated run keeps
+    # whatever the parent could read). Diagnostics only: never a control path.
+    stats = _owner_stats_words()
+    stats_view = None
+    _segments_closed = False
     try:
+        _t_start = time.perf_counter()
         import cupy as cp  # noqa: PLC0415
         from cupyx.scipy.ndimage import map_coordinates as gmap  # noqa: PLC0415
 
+        _t_import = time.perf_counter()
         runtime = cp.cuda.runtime
         props = runtime.getDeviceProperties(0)
         name = props.get("name")
@@ -507,7 +783,17 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
             ok, reason = False, "owner_identity_mismatch"
         elif identity["current_device"] != 0:
             ok, reason = False, "owner_current_device_not_zero"
-        conn.put({"ok": ok, "reason": reason, "identity": identity})
+        _t_props = time.perf_counter()
+        # STARTUP SPLIT (host wall, owner child): cupy import vs device
+        # properties/identity. Segment attach is timed below and published in
+        # the counters (the ready message must keep its historical ordering).
+        conn.put({"ok": ok, "reason": reason, "identity": identity,
+                  "startup": {
+                      "import_s": _t_import - _t_start,
+                      "props_s": _t_props - _t_import,
+                      "ready_s": _t_props - _t_start,
+                      "clock": "host_perf_counter",
+                  }})
         if not ok:
             conn.close()
             return
@@ -519,11 +805,15 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
             segs.append(seg)
             return seg
 
+        _t_attach0 = time.perf_counter()
         meta_seg = _attach(payload["meta_name"], payload["slots"] * _META_LEN * _META_BYTES)
         src_seg = _attach(payload["src_name"], payload["slots"] * payload["max_src_px"] * 8)
         coords_seg = _attach(payload["coords_name"], payload["slots"] * 2 * payload["max_area_px"] * 8)
         out_seg = _attach(payload["out_name"], payload["slots"] * payload["max_area_px"] * 8)
         ctl_seg = _attach(payload["ctl_name"], _CTL_LEN * _META_BYTES)
+        _stats_seg = None
+        if payload.get("stats_name"):
+            _stats_seg = _attach(payload["stats_name"], OWNER_STATS_BYTES)
 
         meta = np.ndarray((payload["slots"], _META_LEN), dtype=np.int32, buffer=meta_seg.buf)
         src_buf = np.ndarray((payload["slots"], payload["max_src_px"]), dtype=np.float64,
@@ -533,6 +823,30 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
         out_buf = np.ndarray((payload["slots"], payload["max_area_px"]), dtype=np.float64,
                              buffer=out_seg.buf)
         ctl = np.ndarray((_CTL_LEN,), dtype=np.int32, buffer=ctl_seg.buf)
+        if _stats_seg is not None:
+            stats_view = np.ndarray((OWNER_STATS_WORDS,), dtype=np.float64,
+                                    buffer=_stats_seg.buf)
+            stats["attach_s"] = time.perf_counter() - _t_attach0
+            # ATTACH SENTINEL: written with the header, so a parent that reads
+            # zeros knows the child never got here (not "served nothing").
+            stats["attached"] = 1.0
+            _write_owner_stats(stats_view, stats)
+
+        # CUDA events for device-side attribution: created ONLY when counters are
+        # actually being collected (nothing would read them otherwise). Recording
+        # them per request adds NO synchronization because the existing blocking
+        # ``cp.asnumpy`` already orders them.
+        ev0 = ev1 = ev2 = None
+        if stats_view is not None:
+            try:
+                ev0, ev1, ev2 = cp.cuda.Event(), cp.cuda.Event(), cp.cuda.Event()
+            except Exception:  # noqa: BLE001 - no events == device time unavailable
+                ev0 = ev1 = ev2 = None
+
+        # Flush cadence: a fixed-size write every OWNER_STATS_FLUSH_EVERY served
+        # requests, so an owner that is terminated (never reaching its final
+        # write) still leaves usable counters. Bounded work, no allocation.
+        _pending_flush = 0
 
         ev_req = list(payload["ev_req"])
         ev_done = list(payload["ev_done"])
@@ -558,27 +872,107 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
                 sh = int(meta[slot, _M_SH])
                 sw = int(meta[slot, _M_SW])
                 a = int(meta[slot, _M_A])
+                _t_req0 = time.perf_counter()
                 d_src = cp.asarray(src_buf[slot, : sh * sw].reshape(sh, sw))
+                _t_h2d_src = time.perf_counter()
                 d_coords = cp.asarray(coords_buf[slot, :, :a])
+                _t_h2d_coords = time.perf_counter()
+                if ev0 is not None:
+                    ev0.record()
                 values = gmap(d_src, d_coords, order=1, mode="constant", cval=np.nan)
+                if ev1 is not None:
+                    ev1.record()
+                # Mark the D2H boundary IMMEDIATELY before the blocking copy:
+                # ``d2h_sync_s`` must be the host wall around ``cp.asnumpy`` only.
+                # Using a mark taken BEFORE gmap (as an earlier revision did)
+                # would fold kernel launch/compute into a metric labelled D2H.
+                _t_pre_d2h = time.perf_counter()
                 out_buf[slot, :a] = cp.asnumpy(values)
+                _t_d2h = time.perf_counter()
+                if ev2 is not None:
+                    ev2.record()
                 if int(meta[slot, _M_GEN]) != gen:  # overwritten while working
                     ctl[_C_OWNER_ERRORS] += 1
                     continue
                 meta[slot, _M_STATE] = _ST_DONE
+                # ---- diagnostics accumulation (wrapped: can never serve) ----
+                if stats_view is not None:
+                    # HOST counters FIRST: a device-event problem below must never
+                    # erase a request that was actually served.
+                    try:
+                        stats["requests_done"] += 1.0
+                        # h2d: transfer marks; d2h: the copy mark only (never
+                        # the gmap interval); req_host: the whole handling,
+                        # which therefore TILES as h2d_src+h2d_coords+kernel+d2h.
+                        _hs = _t_h2d_src - _t_req0
+                        _hc = _t_h2d_coords - _t_h2d_src
+                        _ds = _t_d2h - _t_pre_d2h
+                        _rt = _t_d2h - _t_req0
+                        stats["h2d_src_sum_s"] += _hs
+                        stats["h2d_src_max_s"] = max(stats["h2d_src_max_s"], _hs)
+                        stats["h2d_coords_sum_s"] += _hc
+                        stats["h2d_coords_max_s"] = max(stats["h2d_coords_max_s"], _hc)
+                        stats["d2h_sync_sum_s"] += _ds
+                        stats["d2h_sync_max_s"] = max(stats["d2h_sync_max_s"], _ds)
+                        stats["req_host_sum_s"] += _rt
+                        stats["req_host_max_s"] = max(stats["req_host_max_s"], _rt)
+                        _pending_flush += 1
+                        if _pending_flush >= OWNER_STATS_FLUSH_EVERY:
+                            _pending_flush = 0
+                            _write_owner_stats(stats_view, stats)
+                    except Exception:  # noqa: BLE001 - timers never serve
+                        pass
+                    # DEVICE attribution, isolated per read: ``elapsed_time`` can
+                    # raise (e.g. cudaErrorNotReady) and must only cost the device
+                    # numbers of THIS request, never its host counters.
+                    _kernel_ms = None
+                    _d2h_dev_ms = None
+                    if ev0 is not None and ev1 is not None:
+                        _kernel_ms = _event_delta_ms(cp, ev0, ev1)
+                        if _kernel_ms is not None and ev2 is not None:
+                            _d2h_dev_ms = _event_delta_ms(cp, ev1, ev2)
+                    try:
+                        if _kernel_ms is not None:
+                            stats["timed_requests"] += 1.0
+                            stats["kernel_ms_sum"] += _kernel_ms
+                            stats["kernel_ms_max"] = max(stats["kernel_ms_max"],
+                                                         _kernel_ms)
+                            if _d2h_dev_ms is not None:
+                                stats["d2h_dev_ms_sum"] += _d2h_dev_ms
+                                stats["d2h_dev_ms_max"] = max(
+                                    stats["d2h_dev_ms_max"], _d2h_dev_ms
+                                )
+                        elif ev0 is not None and ev1 is not None:
+                            # events existed but the read failed: record it
+                            stats["device_time_errors"] += 1.0
+                    except Exception:  # noqa: BLE001
+                        pass
             except Exception:  # noqa: BLE001 - a bad request must not kill the owner
                 ctl[_C_OWNER_ERRORS] += 1
                 meta[slot, _M_STATE] = _ST_ERR
+                try:
+                    stats["requests_failed"] += 1.0
+                except Exception:  # noqa: BLE001
+                    pass
             finally:
                 try:
                     ev_done[slot].set()
                 except Exception:  # noqa: BLE001
                     pass
+        # Publish BEFORE closing: a numpy view over a closed SharedMemory is a
+        # use-after-free, so no counter write may ever follow close().
+        if stats_view is not None:
+            try:
+                _write_owner_stats(stats_view, stats)
+            except Exception:  # noqa: BLE001
+                pass
+            stats_view = None
         for seg in segs:
             try:
                 seg.close()
             except Exception:  # noqa: BLE001
                 pass
+        _segments_closed = True
     except Exception as exc:  # noqa: BLE001
         try:
             conn.put({"ok": False,
@@ -586,6 +980,13 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
         except Exception:  # noqa: BLE001
             pass
     finally:
+        # Publish the LAST aggregate (also on a crash/early return): the parent
+        # reads this segment after joining, before unlinking it.
+        try:
+            if stats_view is not None and not _segments_closed:
+                _write_owner_stats(stats_view, stats)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             conn.close()
         except Exception:  # noqa: BLE001
@@ -647,16 +1048,30 @@ class GpuOwnerHandle:
     owner_identity: dict = field(default_factory=dict)
     preflight: dict = field(default_factory=dict)
     timings: dict = field(default_factory=dict)
+    #: Owner-child startup split reported in the ready message (host wall).
+    owner_startup: dict = field(default_factory=dict)
     _ctx: Any = None
     _proc: Any = None
     _queues: list = field(default_factory=list)
     _segments: list = field(default_factory=list)
     _payload: dict | None = None
     _client: _Client | None = None
+    _stats_view: Any = None
+    _owner_profile: dict | None = None
     closed: bool = False
 
     def client_payload(self) -> dict | None:
         return self._payload if self.enabled else None
+
+    def owner_profile(self) -> dict:
+        """Owner-side counter aggregate (available=False when unreadable).
+
+        Read from the fixed shared counter segment; stable before and after
+        :meth:`close` (the segment is snapshotted before it is unlinked).
+        """
+        if self._owner_profile is not None:
+            return dict(self._owner_profile)
+        return read_owner_stats(self._stats_view)
 
     def diagnostics(self) -> dict:
         return {
@@ -680,9 +1095,24 @@ class GpuOwnerHandle:
             "workers": int(self.workers),
             "preflight": {
                 k: v for k, v in (self.preflight or {}).items()
-                if k in ("ok", "reason", "baseline_peak_bytes", "baseline_counter")
+                if k in ("ok", "reason", "baseline_peak_bytes", "baseline_counter",
+                         "phases")
             },
             "timings": dict(self.timings),
+            "owner_startup": dict(self.owner_startup or {}),
+            "profiling": {
+                "available": bool(self._stats_view is not None),
+                "source": "owner_shared_counters",
+                "clock_host": "host_perf_counter",
+                "clock_device": "cuda_event",
+                "segment_bytes": int(OWNER_STATS_BYTES),
+                "overhead": (
+                    "one fixed 144 B shared counter array for the whole run; "
+                    "3 CUDA event records + 2 elapsed_time per request and ZERO "
+                    "added synchronizations (the existing blocking D2H orders "
+                    "them); no per-request log line"
+                ),
+            },
         }
 
     def close(self) -> None:
@@ -714,6 +1144,14 @@ class GpuOwnerHandle:
                     proc.join(1.0)
                 except Exception:  # noqa: BLE001
                     pass
+        # Snapshot the owner counters BEFORE the segment is closed/unlinked. A
+        # missing region degrades to available=False, never to a fake zero.
+        try:
+            if self._stats_view is not None:
+                self._owner_profile = read_owner_stats(self._stats_view)
+                self._stats_view = None
+        except Exception:  # noqa: BLE001
+            self._owner_profile = None
         try:
             init_client(None)
         except Exception:  # noqa: BLE001
@@ -748,6 +1186,7 @@ def plan_slots(*, baseline_bytes, slot_bytes, staging_bytes, owner_temp_bytes,
     resident for the WHOLE pool (e.g. the mmapped reference planes): it is
     charged ONCE, and only when the caller can prove the coexistence, so the
     default keeps every existing caller byte-identical.
+
     Returns ``(K, shared_bytes)``; ``(0, 0)`` means "does not fit".
     """
     for k in range(int(workers), 0, -1):
@@ -783,14 +1222,47 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
     t_start = time.perf_counter()
     req = plan_requirements(task_shapes)
     _coexisting = max(0, int(coexisting_bytes or 0))
+    # Phase marks (host wall). END timestamps of the sequential decide phases, so
+    # a refusal at ANY point publishes the same shape of timing block.
+    marks: dict[str, float] = {}
+    _t_alloc = _t_spawn = _t_ready = None
+
+    def _phase_timings() -> dict:
+        """Decide-phase durations: plan / preflight / admission / alloc / spawn /
+        ready. Only measured phases appear; ``decide_s`` is always the total."""
+        out: dict[str, object] = {"decide_s": time.perf_counter() - t_start,
+                                  "clock": "host_perf_counter"}
+        prev = t_start
+        for key in ("plan_s", "preflight_s", "admission_s", "alloc_s",
+                    "spawn_s", "ready_s"):
+            t = marks.get(key)
+            if t is not None:
+                out[key] = t - prev
+                prev = t
+        out["phases_measured"] = sorted(k for k in marks if k != "plan_s")
+        # Startup as the caller experiences it: preflight child + alloc/spawn/
+        # ready. None unless every piece was actually measured.
+        if all(k in marks for k in ("plan_s", "preflight_s", "admission_s",
+                                    "ready_s")):
+            out["startup_s"] = (
+                (marks["preflight_s"] - marks["plan_s"])
+                + (marks["ready_s"] - marks["admission_s"])
+            )
+        else:
+            out["startup_s"] = None
+        return out
 
     def _refuse(reason: str, **extra) -> GpuOwnerHandle:
+        # A refusal AFTER the preflight still ends the admission phase: close the
+        # mark so the published split stays truthful (no invented duration).
+        if "preflight_s" in marks and "admission_s" not in marks:
+            marks["admission_s"] = time.perf_counter()
         handle = GpuOwnerHandle(enabled=False, reason=reason,
                                 workers=int(workers or 1), slots=0,
                                 slot_bytes=int(req["slot_bytes"]),
                                 staging_bytes=int(req["staging_bytes"]),
                                 coexisting_bytes=int(_coexisting),
-                                timings={"decide_s": time.perf_counter() - t_start})
+                                timings=_phase_timings())
         for k, v in extra.items():
             setattr(handle, k, v)
         return handle
@@ -807,6 +1279,7 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
         # Without the per-pair reservations the concurrent worker peak cannot be
         # priced: refuse rather than under-count the budget.
         return _refuse("pairs_reservations_unknown")
+    marks["plan_s"] = time.perf_counter()
 
     try:
         ctx = _get_context()
@@ -821,6 +1294,7 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
         pass
 
     pre = preflight_owner(ctx)
+    marks["preflight_s"] = time.perf_counter()
     if not pre.get("ok"):
         return _refuse(str(pre.get("reason") or "preflight_failed"), preflight=pre)
     device = pre.get("device") or {}
@@ -877,6 +1351,7 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
                        candidate_shared_bytes=int(candidate_k1),
                        device_bound_bytes=int(device_bound), vram_free_bytes=vram_free)
 
+    marks["admission_s"] = time.perf_counter()
     # ---- allocate the parent-owned slots (single cleanup funnel) ----
     slots = int(chosen)
     token = f"{__import__('os').getpid()}_{int(time.time() * 1000) % 1000000}_{slots}"
@@ -890,11 +1365,17 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
             ("coords", slots * 2 * req["max_area_px"] * 8),
             ("out", slots * req["max_area_px"] * 8),
             ("ctl", _CTL_LEN * _META_BYTES),
+            ("stats", int(OWNER_STATS_BYTES)),
         ):
             seg = _shm.SharedMemory(name=f"{_SHM_PREFIX}_{suffix}_{token}",
                                     create=True, size=size)
             created["segments"].append(seg)
-        meta_seg, src_seg, coords_seg, out_seg, ctl_seg = created["segments"]
+        (meta_seg, src_seg, coords_seg, out_seg, ctl_seg,
+         stats_seg) = created["segments"]
+        # live view of the (parent-side) profiling counters; the owner child maps
+        # the same segment. Fixed size: it can never grow with the request count.
+        _stats_view = np.ndarray((OWNER_STATS_WORDS,), dtype=np.float64,
+                                 buffer=stats_seg.buf)
 
         ev_req = [ctx.Event() for _ in range(slots)]
         ev_done = [ctx.Event() for _ in range(slots)]
@@ -917,6 +1398,7 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
             "coords_name": coords_seg.name,
             "out_name": out_seg.name,
             "ctl_name": ctl_seg.name,
+            "stats_name": stats_seg.name,
             "ev_req": ev_req,
             "ev_done": ev_done,
             "free_q": free_q,
@@ -927,7 +1409,9 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
         proc = ctx.Process(target=_owner_main, args=(payload, expected, ready),
                            daemon=False)
         created["proc"] = proc
+        marks["alloc_s"] = time.perf_counter()
         proc.start()
+        marks["spawn_s"] = time.perf_counter()
     except Exception as exc:  # noqa: BLE001 - one funnel, no orphan
         reason = (
             f"owner_spawn_failed:{type(exc).__name__}"
@@ -943,6 +1427,7 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
     except Exception as exc:  # noqa: BLE001
         ready_payload = {"ok": False,
                          "reason": f"owner_ready_timeout:{type(exc).__name__}"}
+    marks["ready_s"] = time.perf_counter()
     if not ready_payload or not ready_payload.get("ok"):
         # F1: the owner ALWAYS reports its identity, including on a refusal.
         # Preserve the bounded identity/pid on the refused handle so the gauge
@@ -956,14 +1441,21 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
             dict(_failed_identity) if isinstance(_failed_identity, dict) else {}
         )
         reason = (ready_payload or {}).get("reason") or "owner_ready_timeout"
+        _failed_startup = None
+        if isinstance(ready_payload, dict):
+            _failed_startup = ready_payload.get("startup")
         handle = _refuse(
             str(reason), preflight=pre,
             owner_identity=failed_identity,
             owner_pid=failed_identity.get("pid"),
+            owner_startup=(
+                dict(_failed_startup) if isinstance(_failed_startup, dict) else {}
+            ),
         )
         handle._proc = created["proc"]
         handle._queues = list(created["queues"])
         handle._segments = list(created["segments"])
+        handle._stats_view = _stats_view
         handle.close()
         return handle
     identity = dict(ready_payload.get("identity") or {})
@@ -989,11 +1481,16 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
         owner_pid=identity.get("pid"),
         owner_identity=identity,
         preflight=pre,
-        timings={"decide_s": time.perf_counter() - t_start},
+        timings=_phase_timings(),
+        owner_startup=(
+            dict(ready_payload.get("startup") or {})
+            if isinstance(ready_payload.get("startup"), dict) else {}
+        ),
         _ctx=ctx,
         _proc=proc,
         _queues=list(created["queues"]),
         _segments=list(created["segments"]),
         _payload=payload,
+        _stats_view=_stats_view,
     )
     return handle

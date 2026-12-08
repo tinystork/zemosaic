@@ -626,6 +626,10 @@ _FOOTPRINT_MARGIN_PX = 8
 # them back, and under threads they are shared. They are read-only and never
 # pickled (they can be large).
 _GAUGE_R_FULL = None
+#: P3 diagnostics gate (default OFF): True only for a run that REQUESTED the GPU
+#: pairs owner. Set by the pairs initializer, so a pure-CPU run reads no extra
+#: clock and its per-pair receipts keep their EXACT historical shape.
+_GAUGE_PAIR_PROFILE = False
 _GAUGE_R_SUP = None
 
 # Filenames for the memmapped reference planes written to the gauge cache dir.
@@ -726,6 +730,245 @@ def _dist_stats(values) -> dict:
         "mean": round(float(np.mean(arr)), 6),
         "max": round(float(np.max(arr)), 6),
     }
+
+
+def _dist_summary(values) -> dict:
+    """Bounded duration summary: count/sum/min/median/p95/max (None-safe).
+
+    Used by the GPU profiling block only (the historical ``_dist_stats`` shape is
+    left untouched). ``n == 0`` means "no sample", never a real zero.
+    """
+    arr = np.asarray([v for v in values if v is not None], dtype=np.float64)
+    if arr.size == 0:
+        return {"n": 0, "sum": None, "min": None, "median": None, "p95": None,
+                "max": None}
+    return {
+        "n": int(arr.size),
+        "sum": round(float(arr.sum()), 6),
+        "min": round(float(arr.min()), 6),
+        "median": round(float(np.median(arr)), 6),
+        "p95": round(float(np.percentile(arr, 95)), 6),
+        "max": round(float(arr.max()), 6),
+    }
+
+
+#: Host sub-phases reported by ``execution.reproject_cropped_fast``.
+_PROFILE_PRODUCT_KEYS = ("src_f64_s", "wcs_coords_s", "map_s", "post_s", "total_s")
+#: Worker-side shared-slot protocol stages reported by the GPU client.
+_PROFILE_CLIENT_KEYS = ("prep_s", "slot_wait_s", "stage_s", "wait_s",
+                        "validate_s", "copy_s", "total_s")
+
+
+def _profile_pair_detail(receipt: dict, key: str) -> dict | None:
+    """One pair receipt's detail block (``gpu_attempt`` / ``cpu_route``)."""
+    detail = receipt.get("reproject_detail")
+    if not isinstance(detail, dict):
+        return None
+    block = detail.get(key)
+    return block if isinstance(block, dict) and block else None
+
+
+def _aggregate_gpu_profiling(pair_results, owner_profile,
+                             phase_wall_s, phase_units) -> dict:
+    """Aggregate the per-pair profiling detail into ONE bounded block.
+
+    Semantics (all labelled in the payload):
+      * every duration below is HOST wall from ``time.perf_counter`` in the
+        reporting process, EXCEPT ``owner.kernel_ms``/``owner.d2h_dev_ms`` which
+        are CUDA event deltas (device time) and are reported in MILLISECONDS;
+      * sums are WORKER-SUMMED across concurrent workers, so they can exceed the
+        phase wall — a ratio > 1 is concurrency, never a single-core cost;
+      * a missing timer yields ``None``/``n = 0`` and never a fabricated 0.
+    """
+    n_gpu = n_cpu = n_cpu_fallback = 0
+    product = {k: [] for k in _PROFILE_PRODUCT_KEYS}
+    product_cpu = {k: [] for k in _PROFILE_PRODUCT_KEYS}
+    client = {k: [] for k in _PROFILE_CLIENT_KEYS}
+    client_channels: list = []
+    impls: dict[str, int] = {}
+    pair_totals_gpu: list = []
+    pair_totals_cpu: list = []
+
+    for r in pair_results:
+        route = str(r.get("gpu_route") or "cpu")
+        if route == "gpu":
+            n_gpu += 1
+            block = _profile_pair_detail(r, "gpu_attempt")
+            if block:
+                for k in _PROFILE_PRODUCT_KEYS:
+                    if block.get(k) is not None:
+                        product[k].append(float(block[k]))
+                pair_totals_gpu.append(block.get("total_s"))
+                impls[str(block.get("map_impl") or "unknown")] = (
+                    impls.get(str(block.get("map_impl") or "unknown"), 0) + 1
+                )
+                for ch in block.get("client_channels") or []:
+                    if not isinstance(ch, dict):
+                        continue
+                    client_channels.append(ch)
+                    for k in _PROFILE_CLIENT_KEYS:
+                        if ch.get(k) is not None:
+                            client[k].append(float(ch[k]))
+        else:
+            n_cpu += 1
+            if route.startswith("cpu_fallback"):
+                n_cpu_fallback += 1
+            block = _profile_pair_detail(r, "cpu_route")
+            if block:
+                for k in _PROFILE_PRODUCT_KEYS:
+                    if block.get(k) is not None:
+                        product_cpu[k].append(float(block[k]))
+                pair_totals_cpu.append(block.get("total_s"))
+                impls[str(block.get("map_impl") or "unknown")] = (
+                    impls.get(str(block.get("map_impl") or "unknown"), 0) + 1
+                )
+
+    owner = owner_profile if isinstance(owner_profile, dict) else {
+        "available": False, "reason": "no_owner"}
+    owner_kernel_s = None
+    if owner.get("available") and (owner.get("kernel_ms") or {}).get("sum") is not None:
+        owner_kernel_s = round(float(owner["kernel_ms"]["sum"]) / 1000.0, 6)
+    client_wait_sum = sum(client["wait_s"]) if client["wait_s"] else None
+
+    reproject_total_sum = float(
+        sum(product["total_s"]) + sum(product_cpu["total_s"])
+    ) if (product["total_s"] or product_cpu["total_s"]) else None
+    wall = float(phase_wall_s) if phase_wall_s else None
+    ratio = None
+    if reproject_total_sum is not None and wall and wall > 0:
+        ratio = round(reproject_total_sum / wall, 6)
+
+    available = bool(
+        reproject_total_sum is not None
+        or client_channels
+        or owner.get("available")
+    )
+    notes = [
+        "durations are host_perf_counter wall in the reporting process; "
+        "owner.kernel_ms / owner.d2h_dev_ms are cuda_event device deltas (ms)",
+        "sums are worker-summed over concurrent pairs: a value above the phase "
+        "wall means overlap, not a per-core cost",
+        "client.wait_s covers H2D + launch + kernel + D2H + IPC; it is NOT "
+        "kernel time, and owner kernel attribution comes from CUDA events only",
+        "no per-channel synchronize was added for measurement",
+    ]
+    if not available:
+        notes.append("unavailable: no timer reported by this run")
+
+    return {
+        "schema": "zegrid-gauge-gpu-photometry-profiling-p3",
+        "available": available,
+        "experimental": True,
+        "clocks": {"host": "host_perf_counter", "device": "cuda_event"},
+        "units": {"durations": "seconds", "owner_kernel": "milliseconds"},
+        "pairs": {
+            "total": int(len(pair_results)),
+            "gpu": int(n_gpu),
+            "cpu": int(n_cpu),
+            "cpu_fallback": int(n_cpu_fallback),
+            "gpu_with_detail": int(_dist_summary(product["total_s"])["n"]),
+            "cpu_with_detail": int(_dist_summary(product_cpu["total_s"])["n"]),
+            "map_impl": dict(sorted(impls.items())),
+        },
+        "phase": {
+            "pairs_wall_s": wall,
+            "units": phase_units,
+            "worker_summed_reproject_s": (
+                round(reproject_total_sum, 6)
+                if reproject_total_sum is not None else None
+            ),
+            "over_wall_ratio": ratio,
+        },
+        "gpu_product": {k: _dist_summary(product[k]) for k in _PROFILE_PRODUCT_KEYS},
+        "cpu_product": {k: _dist_summary(product_cpu[k]) for k in _PROFILE_PRODUCT_KEYS},
+        "gpu_client": {k: _dist_summary(client[k]) for k in _PROFILE_CLIENT_KEYS},
+        "gpu_client_channels": int(len(client_channels)),
+        "attribution": {
+            "client_wait_sum_s": (
+                round(float(client_wait_sum), 6) if client_wait_sum else None
+            ),
+            "owner_kernel_device_sum_s": owner_kernel_s,
+            "client_wait_minus_kernel_s": (
+                round(float(client_wait_sum) - owner_kernel_s, 6)
+                if (client_wait_sum and owner_kernel_s is not None) else None
+            ),
+            "residual_note": (
+                "client_wait - kernel_device leaves H2D staging, D2H copy, IPC, "
+                "event handshake and scheduling; approximate, not a pure kernel "
+                "measurement"
+            ),
+        },
+        "owner": owner,
+        "notes": notes,
+    }
+
+
+def _fmt_s(value) -> str:
+    """Compact seconds-or-na formatter (never raises, never prints None)."""
+    try:
+        if value is None:
+            return "na"
+        return f"{float(value):.3f}"
+    except Exception:  # noqa: BLE001
+        return "na"
+
+
+def _render_gpu_profile_line(prof) -> str | None:
+    """ONE concise durable profiling line (log, not per-pair).
+
+    Emitted at WARN while the experimental owner is admitted so a terminated run
+    that keeps only warnings still carries the timings. ``None`` when there is
+    nothing measured (e.g. GPU not requested).
+    """
+    if not isinstance(prof, dict) or not prof.get("available"):
+        return None
+    pairs = prof.get("pairs") or {}
+    phase = prof.get("phase") or {}
+    gp = prof.get("gpu_product") or {}
+    cp_ = prof.get("cpu_product") or {}
+    gc = prof.get("gpu_client") or {}
+    at = prof.get("attribution") or {}
+    ow = prof.get("owner") or {}
+    startup = ow.get("attach_s")
+
+    def _med(block, key):
+        return (block.get(key) or {}).get("median")
+
+    def _sum(block, key):
+        return (block.get(key) or {}).get("sum")
+
+    return (
+        "[ZEGRID][PROFILE] gpu_photo_pairs "
+        f"total={pairs.get('total')} gpu={pairs.get('gpu')} "
+        f"cpu={pairs.get('cpu')} cpu_fallback={pairs.get('cpu_fallback')} "
+        f"wall_s={_fmt_s(phase.get('pairs_wall_s'))} "
+        f"sum_reproject_s={_fmt_s(phase.get('worker_summed_reproject_s'))} "
+        f"over_wall={_fmt_s(phase.get('over_wall_ratio'))} "
+        f"| gpu_med(src_f64={_fmt_s(_med(gp, 'src_f64_s'))} "
+        f"wcs={_fmt_s(_med(gp, 'wcs_coords_s'))} "
+        f"map={_fmt_s(_med(gp, 'map_s'))} "
+        f"post={_fmt_s(_med(gp, 'post_s'))} "
+        f"total={_fmt_s(_med(gp, 'total_s'))}) "
+        f"| cpu_med(wcs={_fmt_s(_med(cp_, 'wcs_coords_s'))} "
+        f"map={_fmt_s(_med(cp_, 'map_s'))} "
+        f"total={_fmt_s(_med(cp_, 'total_s'))}) "
+        f"| client_sum(prep={_fmt_s(_sum(gc, 'prep_s'))} "
+        f"slot={_fmt_s(_sum(gc, 'slot_wait_s'))} "
+        f"stage={_fmt_s(_sum(gc, 'stage_s'))} "
+        f"wait={_fmt_s(_sum(gc, 'wait_s'))} "
+        f"val={_fmt_s(_sum(gc, 'validate_s'))} "
+        f"copy={_fmt_s(_sum(gc, 'copy_s'))}) "
+        f"| owner(timed={ow.get('timed_requests')} "
+        f"h2d_src_s={_fmt_s((ow.get('h2d_src_s') or {}).get('sum'))} "
+        f"h2d_coords_s={_fmt_s((ow.get('h2d_coords_s') or {}).get('sum'))} "
+        f"kernel_dev_ms={_fmt_s((ow.get('kernel_ms') or {}).get('sum'))} "
+        f"d2h_sync_s={_fmt_s((ow.get('d2h_sync_s') or {}).get('sum'))} "
+        f"d2h_dev_ms={_fmt_s((ow.get('d2h_dev_ms') or {}).get('sum'))} "
+        f"attach_s={_fmt_s(startup)}"
+        f"{'' if ow.get('available') else ' unavailable=' + str(ow.get('reason') or 'no_owner')}) "
+        f"| residual_s={_fmt_s(at.get('client_wait_minus_kernel_s'))} "
+        "(host wall vs cuda_event, worker-summed, experimental)"
+    )
 
 
 def _bbox_area(bbox) -> int:
@@ -1657,7 +1900,8 @@ def _init_gauge_reference(ref_dir: str) -> None:
     _GAUGE_R_SUP = np.load(os.path.join(ref_dir, _GAUGE_REF_SUP_NAME), mmap_mode="r")
 
 
-def _init_gauge_pair_worker(ref_dir: str, gpu_payload=None) -> None:
+def _init_gauge_pair_worker(ref_dir: str, gpu_payload=None,
+                            profile_detail: bool = False) -> None:
     """Pairs initializer: the reference planes PLUS the optional GPU client.
 
     ZM-PHOTO-2B (M2): exactly the same initializer as before when
@@ -1665,7 +1909,15 @@ def _init_gauge_pair_worker(ref_dir: str, gpu_payload=None) -> None:
     payload, the worker (and the parent, which pmap also initializes for the
     serial/thread path) attaches to the parent-created slots. Workers never
     import CuPy.
+
+    ``profile_detail`` (P3, default ``False``) enables the per-pair sub-phase
+    detail. It is ``True`` only when the run REQUESTED the GPU owner (admitted or
+    refused), so a GPU-OFF run pays nothing and publishes no
+    ``reproject_detail`` key at all — its receipts stay byte-identical to the
+    pre-P3 ones.
     """
+    global _GAUGE_PAIR_PROFILE
+    _GAUGE_PAIR_PROFILE = bool(profile_detail)
     _init_gauge_reference(ref_dir)
     if gpu_payload is None:
         return
@@ -1894,13 +2146,23 @@ def _pair_worker(task):
     _zgphot = None
     rgb = None
     geom = None
+    # ZM-PHOTO-GPU-PROFILING-P3: OPTIONAL out-parameters for the two
+    # reprojection implementations, enabled ONLY when this run requested the GPU
+    # owner. They record host durations only; the route, the values and the
+    # science receipts are untouched, and a missing detail is just absent. On a
+    # GPU-OFF run ``_want_detail`` is False => ``timings=None`` => the product
+    # fast path reads no clock and no ``reproject_detail`` key is published.
+    _want_detail = bool(_GAUGE_PAIR_PROFILE)
+    _prof_gpu: dict | None = {} if _want_detail else None
+    _prof_cpu: dict | None = {} if _want_detail else None
     try:
         # Imported ONLY when the gauge actually started an owner for this run:
         # an OFF/CPU gauge never imports this module at all.
         _zgphot = sys.modules.get("zemosaic.core.zegrid.gpu_photometry")
         if _zgphot is not None and _zgphot.get_client() is not None:
             rgb, geom = _zgphot.reproject_via_client(
-                chw, f.wcs(), WCS(bbox_wcs_header), tuple(bbox_shape)
+                chw, f.wcs(), WCS(bbox_wcs_header), tuple(bbox_shape),
+                timings=_prof_gpu,
             )
             _gpu_route = "gpu"
     except Exception as _gpu_exc:  # noqa: BLE001 - classified below
@@ -1914,7 +2176,8 @@ def _pair_worker(task):
         geom = None
     if rgb is None:
         rgb, geom = zxe.reproject_cropped(
-            chw, f.wcs(), WCS(bbox_wcs_header), tuple(bbox_shape)
+            chw, f.wcs(), WCS(bbox_wcs_header), tuple(bbox_shape),
+            timings=_prof_cpu,
         )
     t2 = time.perf_counter()
     y0, y1, x0, x1 = bbox
@@ -1998,6 +2261,19 @@ def _pair_worker(task):
         # additive (M2): which interpolation actually produced this receipt
         "gpu_route": _gpu_route,
         "gpu_reason": _gpu_reason,
+        # additive (P3, diagnostics only, GPU-requested runs only): bounded host
+        # sub-phase durations of the route that actually ran, plus the failed GPU
+        # attempt when present. Absent entirely on a GPU-OFF run.
+        **(
+            {
+                "reproject_detail": {
+                    "gpu_attempt": _prof_gpu or None,
+                    "cpu_route": _prof_cpu or None,
+                }
+            }
+            if _want_detail
+            else {}
+        ),
     }
 
 
@@ -2364,6 +2640,8 @@ def compute_global_gauge(
     the transported costs are also re-derived from the CURRENT model/frames and
     compared exactly.
     """
+    #: P3 module-level sticky flag, re-armed per run (see the pairs dispatch).
+    global _GAUGE_PAIR_PROFILE
     ordered = sorted(frames, key=lambda f: f.frame_id)
     frame_ids = [f.frame_id.logical_path for f in ordered]
     n = len(ordered)
@@ -2534,6 +2812,11 @@ def compute_global_gauge(
     # pass only; ``None`` on the default CPU path.
     _gpu_handle = None
     _gpu_diag = None
+    #: P3: True only when this run REQUESTED the GPU pairs owner (admitted or
+    #: refused). The product passes a gpu_photometry dict to EVERY run, so this
+    #: flag — not the dict's presence — is what keeps a GPU-OFF run's diagnostics,
+    #: per-pair receipts and logs byte-identical to the pre-P3 ones.
+    _gpu_requested = bool((gpu_photometry or {}).get("requested"))
     try:
         pair_tasks = []
         pair_ids = []
@@ -2786,6 +3069,10 @@ def compute_global_gauge(
             except Exception:
                 pass
         # --- ZM-PHOTO-2B (M2): admission + owner spawn BEFORE any allocation ---
+        # P3: the detail flag is STICKY module state (a pooled worker keeps it),
+        # so it is re-armed per run here: OFF unless this run requested the owner.
+        # The initializer below turns it on for a GPU-requested run.
+        _GAUGE_PAIR_PROFILE = False
         _pair_init = _init_gauge_reference
         _pair_initargs = (ref_dir,)
         _pair_mp_ctx = None
@@ -2953,7 +3240,7 @@ def compute_global_gauge(
                 }
         if _gpu_handle is not None and _gpu_handle.enabled:
             _pair_init = _init_gauge_pair_worker
-            _pair_initargs = (ref_dir, _gpu_handle.client_payload())
+            _pair_initargs = (ref_dir, _gpu_handle.client_payload(), True)
             _pair_mp_ctx = _gpu_handle._ctx
             _pair_shared = int(_gpu_handle.shared_bytes)
             _gpu_workers = int(_gpu_handle.workers)
@@ -2971,6 +3258,13 @@ def compute_global_gauge(
                 _gpu_diag["concurrency_reduced"] = bool(
                     _planned_cap and _gpu_workers < _planned_cap
                 )
+        if _gpu_requested and (_gpu_handle is None or not _gpu_handle.enabled):
+            # GPU requested but NOT admitted (refusal/plan unavailable): the CPU
+            # route is untouched, but its sub-phase detail is collected so the
+            # profiling block can still explain the refused run. This is the
+            # historical CPU initializer, only with the P3 profile flag on.
+            _pair_init = _init_gauge_pair_worker
+            _pair_initargs = (ref_dir, None, True)
         if (
             _conservative_historical_cap is not None
             and (_gpu_handle is None or not _gpu_handle.enabled)
@@ -3173,6 +3467,43 @@ def compute_global_gauge(
             _gpu_diag["effective_reason"] = "all_pairs_cpu"
         else:
             _gpu_diag["effective"] = bool(_gpu_diag.get("enabled"))
+        # ZM-PHOTO-GPU-PROFILING-P3: bounded aggregate of the per-pair timings
+        # (worker-summed host wall) plus the owner's own counter aggregate, and
+        # ONE durable line so a terminated run keeps the numbers. Diagnostics
+        # only: routes/admission/science were already decided above.
+        #
+        # GATED ON ``requested``: the product hands ``gpu_photometry`` to EVERY
+        # run (``requested: False`` when the GPU owner is off). A GPU-OFF run
+        # must keep its historical manifest and logs, so it gets no profiling
+        # block and no [ZEGRID][PROFILE] line. A GPU-requested run is profiled
+        # whether the owner was admitted or refused.
+        if _gpu_requested:
+            _owner_prof = None
+            if _gpu_handle is not None:
+                try:
+                    _owner_prof = _gpu_handle.owner_profile()
+                except Exception:  # noqa: BLE001 - profiling is never fatal
+                    _owner_prof = None
+            _gpu_diag["profiling"] = _aggregate_gpu_profiling(
+                pair_results,
+                _owner_prof,
+                pairs_meta.get("seconds"),
+                int(n - 1),
+            )
+        if _gpu_requested and emit is not None:
+            try:
+                _prof_block = _gpu_diag["profiling"]
+                _pline = _render_gpu_profile_line(_prof_block)
+                if _pline:
+                    # Level policy: WARN ONLY when the admitted owner really
+                    # served pairs, because that run's timings are the ones that
+                    # must survive a terminated process (WARN is the durable
+                    # sink). A healthy CPU/refused run stays INFO so WARN keeps
+                    # meaning "look at this".
+                    _served = int((_prof_block.get("pairs") or {}).get("gpu") or 0)
+                    emit(_pline, "WARN" if _served > 0 else "INFO")
+            except Exception:  # noqa: BLE001 - never break the CPU path
+                pass
 
     norm_exclusions.sort(key=lambda e: e.index)
     weight_exclusions.sort(key=lambda e: e.index)

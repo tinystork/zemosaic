@@ -402,6 +402,7 @@ def reproject_cropped_fast(
     patch_shape_hw: tuple[int, int],
     window=None,
     map_fn=None,
+    timings: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fast bilinear reprojection (bit-exact to ``reproject_interp`` on plain TAN).
 
@@ -415,7 +416,28 @@ def reproject_cropped_fast(
     mode="constant", cval=NaN). The rest of the function — coords, reset, channel-0
     geom, float32 cast, invalid masking — stays the product's own code, so the
     adapter can only replace the interpolation itself.
+
+    ``timings`` (ZM-PHOTO-GPU-PROFILING-P3, default ``None``) is an OPTIONAL
+    out-parameter filled IN PLACE with HOST ``time.perf_counter`` durations of
+    this call's sub-phases::
+
+        src_f64_s     ascontiguousarray(CHW -> float64) + window validation
+        wcs_coords_s  geometric_coords (pixel_to_pixel + clip + reset mask)
+        map_s         the per-channel interpolation CALLS only (summed)
+        post_s        reset-NaN / reshape / channel-0 footprint / float32 cast /
+                      final invalid mask (summed)
+        total_s       the whole call
+        channels      number of interpolated channels
+        map_impl      "scipy" | "gpu_client" | "custom_map_fn"
+        clock         "host_perf_counter"
+
+    For a GPU ``map_fn`` ``map_s`` is NOT kernel time: it contains worker
+    staging, IPC submit, the wait and the result copy. ``timings=None`` reads no
+    clock at all, so the default path is work-identical. No value below is
+    altered by the instrumentation: every timer is a pure observation.
     """
+    _prof = timings is not None
+    _t_call0 = time.perf_counter() if _prof else 0.0
     c = cropped_chw.shape[0]
     y0, y1, x0, x1 = _window_rect(patch_shape_hw, window)
     h, w = y1 - y0, x1 - x0
@@ -423,24 +445,55 @@ def reproject_cropped_fast(
     # interpolates into a float64 output array, and the float32->float64 upcast
     # is lossless, so feeding float64 to ``map_coordinates`` reproduces it.
     src = np.ascontiguousarray(cropped_chw, dtype=np.float64)  # (C, H_in, W_in)
+    _t_src = time.perf_counter() if _prof else 0.0
     coords, reset = geometric_coords(
         cropped_wcs, patch_wcs, patch_shape_hw, src.shape[1:], window
     )
+    _t_coords = time.perf_counter() if _prof else 0.0
 
     out = np.empty((h, w, c), dtype=np.float32)
     geom: np.ndarray | None = None
     _map = _scipy_map_coordinates if map_fn is None else map_fn
+    _map_s = 0.0
+    _post_s = 0.0
     for ch in range(c):
+        _tm = time.perf_counter() if _prof else 0.0
         values = _map(
             src[ch], coords, order=1, mode="constant", cval=np.nan
         )
+        if _prof:
+            _tm1 = time.perf_counter()
+            _map_s += _tm1 - _tm
         values[reset] = np.nan
         values = values.reshape(h, w)
         if ch == 0:
             footprint = (~np.isnan(values)).astype(float)
             geom = footprint > 0.0
         out[..., ch] = np.asarray(values, dtype=np.float32)
+        if _prof:
+            _post_s += time.perf_counter() - _tm1
     out[~geom] = _INVALID
+    if _prof:
+        _t_end = time.perf_counter()
+        timings.update({
+            "src_f64_s": _t_src - _t_call0,
+            "wcs_coords_s": _t_coords - _t_src,
+            "map_s": _map_s,
+            # per-channel post work + the final invalid mask
+            "post_s": (_t_end - _t_coords) - _map_s,
+            "total_s": _t_end - _t_call0,
+            "channels": int(c),
+            # "gpu_client" only for the shared-slot adapter (a BOUND method
+            # whose owner exposes pop_call_stats); anything else is a custom
+            # drop-in, never mislabelled as the product GPU path.
+            "map_impl": (
+                "scipy" if map_fn is None
+                else "gpu_client"
+                if hasattr(getattr(map_fn, "__self__", None), "pop_call_stats")
+                else "custom_map_fn"
+            ),
+            "clock": "host_perf_counter",
+        })
     return out, geom
 
 
@@ -524,6 +577,7 @@ def reproject_cropped(
     *,
     window=None,
     emit=None,
+    timings: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Reproject a cropped ``(C,H,W)`` source to the exact patch shape.
 
@@ -543,6 +597,12 @@ def reproject_cropped(
     sub-window ``(y0, y1, x0, x1)``; ``None`` keeps the historical full patch.
     The window is a subset of the same output grid, so the returned pixels are
     bit-identical to slicing the full-patch result.
+
+    ``timings`` (ZM-PHOTO-GPU-PROFILING-P3, default ``None``) is forwarded to
+    :func:`reproject_cropped_fast`. On the ``reproject_interp`` fallback the dict
+    is left EMPTY on purpose (that path has no sub-phase marks), so a consumer
+    must treat missing keys as "unavailable", never as zero. Purely
+    observational: no value changes.
     """
     c = cropped_chw.shape[0]
     y0, y1, x0, x1 = _window_rect(patch_shape_hw, window)
@@ -554,7 +614,8 @@ def reproject_cropped(
         t0 = time.perf_counter()
         try:
             out, geom = reproject_cropped_fast(
-                cropped_chw, cropped_wcs, patch_wcs, patch_shape_hw, window
+                cropped_chw, cropped_wcs, patch_wcs, patch_shape_hw, window,
+                timings=timings,
             )
             _REPROJECT_STATS.record_fast(time.perf_counter() - t0)
             return out, geom

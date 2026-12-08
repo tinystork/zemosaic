@@ -9724,6 +9724,24 @@ def _render_gpu_photometry_line(gp) -> str | None:
     )
 
 
+def _render_gpu_profiling_line(gp) -> str | None:
+    """Render the ONE durable P3 profiling line for the run log (pure, safe).
+
+    Same single formatting source as the emitted WARN (photometric), so the log
+    file and the emitted line can never disagree. ``None`` when the run carries
+    no profiling block (e.g. GPU photometry was not requested).
+    """
+    if not isinstance(gp, dict):
+        return None
+    prof = gp.get("profiling")
+    if not isinstance(prof, dict):
+        return None
+    try:
+        return zphot._render_gpu_profile_line(prof)
+    except Exception:  # noqa: BLE001 - a log line is never worth a failure
+        return None
+
+
 def _write_run_log(
     output_dir,
     timings,
@@ -9844,6 +9862,11 @@ def _write_run_log(
         _gpu_line = _render_gpu_photometry_line(gd.get("gpu_photometry"))
         if _gpu_line:
             lines.append(_gpu_line)
+        # ZM-PHOTO-GPU-PROFILING-P3: the bounded profiling summary (host wall +
+        # cuda_event device deltas) so a completed run keeps its timings.
+        _gpu_prof_line = _render_gpu_profiling_line(gd.get("gpu_photometry"))
+        if _gpu_prof_line:
+            lines.append(_gpu_prof_line)
         # ZM-ZEGRID-R32a: bounded per-subsystem gauge instrumentation (additive;
         # never changes science). Rendered only when present.
         _ginstr = gd.get("instrumentation") or {}
