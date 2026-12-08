@@ -85,11 +85,12 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 
 import numpy as np
 from astropy.wcs import WCS
@@ -1615,6 +1616,25 @@ def _reproject_reference_tiled(decode_fn, f, canvas, ref_dir, tile_px: int | Non
     return ref_dir
 
 
+#: Bounded route labels published in the manifest. ``cpu_fallback:<reason>`` uses
+#: only these tokens (see gpu_photometry.BOUNDED_REASONS + unexpected:<Type>).
+_GPU_ROUTE_PREFIXES = ("gpu", "cpu", "cpu_fallback:")
+
+
+def _aggregate_gpu_routes(pair_results) -> dict:
+    """Count the ACTUAL per-pair interpolation routes (bounded cardinality)."""
+    routes: dict[str, int] = {}
+    for res in pair_results or ():
+        try:
+            raw = str(res.get("gpu_route") or "cpu")
+        except Exception:  # noqa: BLE001
+            raw = "cpu"
+        if raw not in ("gpu", "cpu") and not raw.startswith("cpu_fallback:"):
+            raw = "other"
+        routes[raw] = routes.get(raw, 0) + 1
+    return routes
+
+
 def _init_gauge_reference(ref_dir: str) -> None:
     """Child/parent initializer: memmap the reference planes into the globals.
 
@@ -1624,6 +1644,26 @@ def _init_gauge_reference(ref_dir: str) -> None:
     global _GAUGE_R_FULL, _GAUGE_R_SUP
     _GAUGE_R_FULL = np.load(os.path.join(ref_dir, _GAUGE_REF_FULL_NAME), mmap_mode="r")
     _GAUGE_R_SUP = np.load(os.path.join(ref_dir, _GAUGE_REF_SUP_NAME), mmap_mode="r")
+
+
+def _init_gauge_pair_worker(ref_dir: str, gpu_payload=None) -> None:
+    """Pairs initializer: the reference planes PLUS the optional GPU client.
+
+    ZM-PHOTO-2B (M2): exactly the same initializer as before when
+    ``gpu_payload`` is ``None`` (the CPU path keeps its global state). With a
+    payload, the worker (and the parent, which pmap also initializes for the
+    serial/thread path) attaches to the parent-created slots. Workers never
+    import CuPy.
+    """
+    _init_gauge_reference(ref_dir)
+    if gpu_payload is None:
+        return
+    try:
+        from . import gpu_photometry as _zgphot
+
+        _zgphot.init_client(gpu_payload)
+    except Exception:  # noqa: BLE001 - no client == honest CPU fallback
+        pass
 
 
 def _clear_gauge_reference() -> None:
@@ -1834,7 +1874,37 @@ def _pair_worker(task):
     t0 = time.perf_counter()
     chw = _decode_to_chw(decode_fn, f)
     t1 = time.perf_counter()
-    rgb, geom = zxe.reproject_cropped(chw, f.wcs(), WCS(bbox_wcs_header), tuple(bbox_shape))
+    # ZM-PHOTO-2B (M2, experimental): the GPU owner may perform ONLY the
+    # per-channel bilinear interpolation; everything else stays this CPU code.
+    # Any GPU-side refusal reprojects the SAME decoded CHW with the historical
+    # CPU path (decode once, never replay the task).
+    _gpu_route = "cpu"
+    _gpu_reason = None
+    _zgphot = None
+    rgb = None
+    geom = None
+    try:
+        # Imported ONLY when the gauge actually started an owner for this run:
+        # an OFF/CPU gauge never imports this module at all.
+        _zgphot = sys.modules.get("zemosaic.core.zegrid.gpu_photometry")
+        if _zgphot is not None and _zgphot.get_client() is not None:
+            rgb, geom = _zgphot.reproject_via_client(
+                chw, f.wcs(), WCS(bbox_wcs_header), tuple(bbox_shape)
+            )
+            _gpu_route = "gpu"
+    except Exception as _gpu_exc:  # noqa: BLE001 - classified below
+        # BOUNDED reason: the manifest must never carry raw exception text/paths.
+        if _zgphot is not None:
+            _gpu_reason = _zgphot.bounded_reason(_gpu_exc)
+        else:
+            _gpu_reason = "no_client"
+        _gpu_route = "cpu_fallback:" + _gpu_reason
+        rgb = None
+        geom = None
+    if rgb is None:
+        rgb, geom = zxe.reproject_cropped(
+            chw, f.wcs(), WCS(bbox_wcs_header), tuple(bbox_shape)
+        )
     t2 = time.perf_counter()
     y0, y1, x0, x1 = bbox
     r_crop = np.ascontiguousarray(_GAUGE_R_FULL[y0:y1, x0:x1])
@@ -1914,6 +1984,9 @@ def _pair_worker(task):
         "bytes_reprojected": int(area) * 3 * 4,
         "rss_kib": _rss_kib(),
         "reproject": zxe.get_reproject_path_stats().to_dict(),
+        # additive (M2): which interpolation actually produced this receipt
+        "gpu_route": _gpu_route,
+        "gpu_reason": _gpu_reason,
     }
 
 
@@ -2054,6 +2127,9 @@ def compute_global_gauge(
     dedup_reference: bool | None = None,
     bounded_pairs: bool | None = None,
     tiled_reference: bool | None = None,
+    # ZM-PHOTO-2B (M2, experimental): verified device authority from the product
+    # path. ``None`` (default) keeps the historical CPU pairs path byte-identical.
+    gpu_photometry: Mapping | None = None,
 ) -> tuple[FixedNormalization, tuple[str, ...]]:
     """Compute the global photometric gauge over the full canvas (bounded).
 
@@ -2257,6 +2333,10 @@ def compute_global_gauge(
     _rss_ref_end = _rss_kib()
     pairs_meta: dict = {}
     prefiltered_pairs: list = []
+    # ZM-PHOTO-2B (M2): the experimental GPU owner handle lives for the pairs
+    # pass only; ``None`` on the default CPU path.
+    _gpu_handle = None
+    _gpu_diag = None
     try:
         pair_tasks = []
         pair_ids = []
@@ -2502,6 +2582,120 @@ def compute_global_gauge(
                 )
             except Exception:
                 pass
+        # --- ZM-PHOTO-2B (M2): admission + owner spawn BEFORE any allocation ---
+        _pair_init = _init_gauge_reference
+        _pair_initargs = (ref_dir,)
+        _pair_mp_ctx = None
+        _pair_shared = 0
+        _gpu_workers = None
+        if gpu_photometry is not None and not gpu_photometry.get("requested"):
+            # GPU OFF: nothing was requested, so nothing may be attempted. Quiet
+            # (INFO), truthful reason, no plan inspection.
+            _gpu_diag = {
+                "requested": False,
+                "attempted": False,
+                "used": 0,
+                "enabled": False,
+                "reason": "gpu_not_requested",
+                "experimental": True,
+                "parity": "unqualified_empirical_f32",
+                "scope": "pairs_interpolation_only",
+            }
+        elif gpu_photometry is not None and pair_tasks and not (
+            _pairs_adaptive is not None and bool(_pairs_adaptive.get("enabled"))
+        ):
+            # The GPU path is only admitted inside the trusted adaptive envelope
+            # (it needs per-pair reservations). Record the refusal honestly.
+            _gpu_diag = {
+                "requested": True,
+                "attempted": False,
+                "used": 0,
+                "enabled": False,
+                "reason": (
+                    "pairs_plan_disabled"
+                    if _pairs_adaptive is not None
+                    else "pairs_plan_unavailable"
+                ),
+                "experimental": True,
+                "parity": "unqualified_empirical_f32",
+                "scope": "pairs_interpolation_only",
+            }
+        if (
+            gpu_photometry is not None
+            and pair_tasks
+            and _pairs_adaptive is not None
+            and bool(_pairs_adaptive.get("enabled"))
+        ):
+            try:
+                from . import gpu_photometry as _zgphot
+
+                _task_shapes = [
+                    (
+                        int(t[5][0]), int(t[5][1]),
+                        int(ordered[t[0]].shape_hw[0]), int(ordered[t[0]].shape_hw[1]),
+                        3,
+                    )
+                    for t in pair_tasks
+                ]
+                _gpu_handle = _zgphot.activate(
+                    requested=bool(gpu_photometry.get("requested")),
+                    eligible_device=bool(gpu_photometry.get("eligible_device")),
+                    expected_uuid=gpu_photometry.get("expected_uuid"),
+                    expected_pci=gpu_photometry.get("expected_pci"),
+                    task_shapes=_task_shapes,
+                    workers=int(_pairs_adaptive["effective_cap"]),
+                    budget_bytes=pairs_budget_bytes,
+                    reservations=_pair_reservations,
+                    emit=emit,
+                )
+                _gpu_diag = _gpu_handle.diagnostics()
+                _gpu_diag["requested"] = True
+                _gpu_diag["attempted"] = bool(_gpu_handle.enabled)
+            except Exception as _gpu_exc:  # noqa: BLE001 - never break the CPU path
+                _gpu_handle = None
+                _gpu_diag = {
+                    "enabled": False,
+                    "reason": f"activate_error:{type(_gpu_exc).__name__}",
+                    "experimental": True,
+                    "parity": "unqualified_empirical_f32",
+                    "scope": "pairs_interpolation_only",
+                }
+        if _gpu_handle is not None and _gpu_handle.enabled:
+            _pair_init = _init_gauge_pair_worker
+            _pair_initargs = (ref_dir, _gpu_handle.client_payload())
+            _pair_mp_ctx = _gpu_handle._ctx
+            _pair_shared = int(_gpu_handle.shared_bytes)
+            _gpu_workers = int(_gpu_handle.workers)
+            if _gpu_diag is not None:
+                _planned_cap = int(
+                    (_pairs_adaptive or {}).get("effective_cap") or 0
+                )
+                _gpu_diag["planned_cap"] = _planned_cap
+                _gpu_diag["admitted_workers"] = int(_gpu_workers)
+                _gpu_diag["concurrency_reduced"] = bool(
+                    _planned_cap and _gpu_workers < _planned_cap
+                )
+        if _gpu_diag is not None and emit is not None:
+            try:
+                _requested = bool(_gpu_diag.get("requested"))
+                _enabled = bool(_gpu_diag.get("enabled"))
+                _lvl = "WARN" if (_requested and not _enabled) else "INFO"
+                emit(
+                    "[ZEGRID] gauge pairs GPU photometry "
+                    f"requested={_requested} attempted={bool(_gpu_diag.get('attempted'))} "
+                    f"enabled={_enabled} reason={_gpu_diag.get('reason')} "
+                    f"planned_cap={_gpu_diag.get('planned_cap')} "
+                    f"admitted_workers={_gpu_diag.get('admitted_workers')} "
+                    f"slots={_gpu_diag.get('slots')} "
+                    f"shared={_gpu_diag.get('shared_bytes')} B "
+                    f"owner_pid={_gpu_diag.get('owner_pid')} "
+                    f"device={(_gpu_diag.get('owner_identity') or {}).get('device')} "
+                    "(experimental, parity unqualified)",
+                    _lvl,
+                )
+            except Exception:
+                pass
+
         if (
             _pairs_adaptive is not None
             and bool(_pairs_adaptive.get("enabled"))
@@ -2511,17 +2705,22 @@ def compute_global_gauge(
                 _pair_worker,
                 pair_tasks,
                 _pair_reservations,
-                shared_bytes=0,
+                shared_bytes=int(_pair_shared),
                 decision_budget_bytes=int(
                     _pairs_adaptive.get("budget_bytes") or 0
                 ),
-                workers=int(_pairs_adaptive["effective_cap"]),
+                workers=(
+                    int(_pairs_adaptive["effective_cap"])
+                    if _gpu_workers is None
+                    else max(1, min(int(_pairs_adaptive["effective_cap"]), _gpu_workers))
+                ),
                 cell_ids=[str(v) for v in pair_ids],
                 progress_callback=pair_progress,
-                initializer=_init_gauge_reference,
-                initargs=(ref_dir,),
+                initializer=_pair_init,
+                initargs=_pair_initargs,
                 emit=emit,
                 meta=pairs_meta,
+                mp_context=_pair_mp_ctx,
             )
             _dispatch_peaks = [
                 int(e.get("running_bytes") or 0)
@@ -2558,12 +2757,18 @@ def compute_global_gauge(
             pair_results = zpar.pmap(
                 _pair_worker, pair_tasks, int(_pairs_effective_workers),
                 progress_callback=pair_progress,
-                initializer=_init_gauge_reference, initargs=(ref_dir,),
+                initializer=_pair_init, initargs=_pair_initargs,
                 emit=emit, meta=pairs_meta,
+                mp_context=_pair_mp_ctx,
             )
         else:
             pair_results = []
     finally:
+        if _gpu_handle is not None:
+            try:
+                _gpu_handle.close()
+            except Exception:  # noqa: BLE001 - teardown is never fatal
+                pass
         _clear_gauge_reference()
         _cleanup_gauge_reference(ref_dir)
 
@@ -2602,6 +2807,22 @@ def compute_global_gauge(
                 detail=_prefilter_detail(upper, min_common_i),
             )
         )
+    # ZM-PHOTO-2B (M2): aggregate the ACTUAL per-pair route counters.
+    if _gpu_diag is not None:
+        _routes = _aggregate_gpu_routes(pair_results)
+        _gpu_diag["routes"] = _routes
+        _gpu_diag["used"] = int(_routes.get("gpu", 0))
+        _gpu_diag["fallback"] = int(
+            sum(v for k, v in _routes.items() if k.startswith("cpu_fallback"))
+        )
+        _gpu_diag["max_in_flight"] = int(pairs_meta.get("max_concurrent") or 0)
+        if _gpu_diag.get("enabled") and _gpu_diag["used"] == 0:
+            # admitted but never used == the owner never served a request
+            _gpu_diag["effective"] = False
+            _gpu_diag["effective_reason"] = "all_pairs_cpu"
+        else:
+            _gpu_diag["effective"] = bool(_gpu_diag.get("enabled"))
+
     norm_exclusions.sort(key=lambda e: e.index)
     weight_exclusions.sort(key=lambda e: e.index)
     _t_pairs_end = time.perf_counter()
@@ -2641,6 +2862,9 @@ def compute_global_gauge(
         # so a default OFF run keeps its historical diagnostics byte-identical.
         if counts_workers is not None:
             diagnostics["counts_workers"] = int(_counts_workers)
+        if _gpu_diag is not None:
+            diagnostics["gpu_photometry"] = dict(_gpu_diag)
+            diagnostics["gpu_photometry_routes"] = dict(_gpu_diag.get("routes") or {})
         if _pairs_adaptive is not None:
             # BOUNDED block: aggregates/limits only (no per-task event list).
             diagnostics["pairs_adaptive"] = dict(_pairs_adaptive)

@@ -378,18 +378,43 @@ def geometric_support_mask(
     return ~np.isnan(values.reshape(out_shape))
 
 
+def fast_path_eligible(cropped_wcs: WCS, patch_wcs: WCS) -> bool:
+    """True when the bit-exact fast path may be used for this WCS pair.
+
+    Same gate as :func:`reproject_cropped` (forced-fallback switch + plain
+    undistorted TAN on BOTH sides). ZM-PHOTO-2B (M2) reuses it so an experimental
+    GPU interpolation can never widen the supported geometry domain.
+    """
+    try:
+        return (
+            not _REPROJECT_FORCE_FALLBACK
+            and _plain_tan_wcs(cropped_wcs)
+            and _plain_tan_wcs(patch_wcs)
+        )
+    except Exception:  # noqa: BLE001 - a gate error must never enable the path
+        return False
+
+
 def reproject_cropped_fast(
     cropped_chw: np.ndarray,
     cropped_wcs: WCS,
     patch_wcs: WCS,
     patch_shape_hw: tuple[int, int],
     window=None,
+    map_fn=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fast bilinear reprojection (bit-exact to ``reproject_interp`` on plain TAN).
 
     Returns ``(h_w_c_rgb_float32, geometric_support_bool)`` with the EXACT same
     semantics as :func:`reproject_cropped`.  Raises on any unexpected error so
     the caller can fall back (this function never swallows an exception).
+
+    ``map_fn`` (ZM-PHOTO-2B M2, default ``None``) is an OPTIONAL drop-in for the
+    scipy ``map_coordinates`` call: an experimental GPU adapter must implement the
+    same signature/semantics (float64 input/coords/output, order=1,
+    mode="constant", cval=NaN). The rest of the function — coords, reset, channel-0
+    geom, float32 cast, invalid masking — stays the product's own code, so the
+    adapter can only replace the interpolation itself.
     """
     c = cropped_chw.shape[0]
     y0, y1, x0, x1 = _window_rect(patch_shape_hw, window)
@@ -404,8 +429,9 @@ def reproject_cropped_fast(
 
     out = np.empty((h, w, c), dtype=np.float32)
     geom: np.ndarray | None = None
+    _map = _scipy_map_coordinates if map_fn is None else map_fn
     for ch in range(c):
-        values = _scipy_map_coordinates(
+        values = _map(
             src[ch], coords, order=1, mode="constant", cval=np.nan
         )
         values[reset] = np.nan
@@ -521,11 +547,7 @@ def reproject_cropped(
     c = cropped_chw.shape[0]
     y0, y1, x0, x1 = _window_rect(patch_shape_hw, window)
     out_shape = (y1 - y0, x1 - x0)
-    eligible = (
-        not _REPROJECT_FORCE_FALLBACK
-        and _plain_tan_wcs(cropped_wcs)
-        and _plain_tan_wcs(patch_wcs)
-    )
+    eligible = fast_path_eligible(cropped_wcs, patch_wcs)
     fallback_reason: str | None = None
 
     if eligible:

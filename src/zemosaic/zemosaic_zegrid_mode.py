@@ -124,6 +124,7 @@ from .core.zegrid import file_provider as zfp
 from .core.zegrid import final_mosaic_finishing as zfin
 from .core.zegrid import geometry as zg
 from .core.zegrid import gpu as zgpu
+from .core.zegrid import gpu_device_selection as zgds
 from .core.zegrid import gpu_external as zgex
 from .core.zegrid import gpu_readiness as zgr
 from .core.zegrid import host_allocation_recovery as zhar
@@ -9597,6 +9598,18 @@ def _manifest_gpu_block(gpu_used, gpu_context=None) -> dict:
             "durable_historical_execution"
         ),
         "device": ctx.get("device"),
+        # ZM-PHOTO-2B-INT-DEVICE-1 (additive): the device the engine actually
+        # probed, with a verifiable PCI BDF / GPU UUID and the selection record
+        # (selector source, relative ordinal, applied mask, CPU reason).
+        "device_index": ctx.get("device_index"),
+        "device_count": ctx.get("device_count"),
+        "device_pci_bus_id": ctx.get("device_pci_bus_id"),
+        "device_uuid": ctx.get("device_uuid"),
+        "device_compute_capability": ctx.get("device_compute_capability"),
+        "device_identity_verified": ctx.get("device_identity_verified"),
+        "device_current_before": ctx.get("device_current_before"),
+        "device_current_after": ctx.get("device_current_after"),
+        "device_selection": ctx.get("device_selection"),
         "cupy_version": ctx.get("cupy_version"),
         "vram_total_bytes": ctx.get("vram_total_bytes"),
         "vram_free_bytes": ctx.get("vram_free_bytes"),
@@ -9671,6 +9684,42 @@ def _resolve_rss_aggregation_concurrency(
             return value
     # Unknown: fail CLOSED (concurrent => sum, a true upper bound).
     return 2
+
+
+def _render_gpu_photometry_line(gp) -> str | None:
+    """Render the ONE durable gpu_photometry line (pure, .get-safe).
+
+    Includes the admission/concurrency numbers so a Windows trial log explains a
+    reduced pairs cap (``K=1``) and an admitted-but-all-CPU route without needing
+    the manifest. ``None`` when there is no gpu block at all.
+    """
+    if not isinstance(gp, dict) or not gp:
+        return None
+    identity = gp.get("owner_identity") or {}
+    preflight = gp.get("preflight") or {}
+    return (
+        "  gpu_photometry(M2 experimental): "
+        f"requested={bool(gp.get('requested'))} "
+        f"attempted={bool(gp.get('attempted'))} "
+        f"enabled={bool(gp.get('enabled'))} "
+        f"effective={gp.get('effective')} "
+        f"effective_reason={gp.get('effective_reason')} "
+        f"used={gp.get('used')} fallback={gp.get('fallback')} "
+        f"reason={gp.get('reason')} "
+        f"planned_cap={gp.get('planned_cap')} "
+        f"admitted_workers={gp.get('admitted_workers')} "
+        f"max_in_flight={gp.get('max_in_flight')} "
+        f"concurrency_reduced={gp.get('concurrency_reduced')} "
+        f"slots={gp.get('slots')} "
+        f"owner_temp_bytes={gp.get('owner_temp_bytes')} "
+        f"shared_bytes={gp.get('shared_bytes')} "
+        f"preflight_peak_bytes={preflight.get('baseline_peak_bytes')} "
+        f"preflight_counter={preflight.get('baseline_counter')} "
+        f"owner_pid={gp.get('owner_pid')} "
+        f"device={identity.get('device')!r} "
+        f"pci={identity.get('pci_bus_id')} uuid={identity.get('uuid')} "
+        f"parity={gp.get('parity')} scope={gp.get('scope')}"
+    )
 
 
 def _write_run_log(
@@ -9788,6 +9837,11 @@ def _write_run_log(
                 f"seconds={ph.get('seconds')} seconds_per_unit={ph.get('seconds_per_unit')}"
                 + (f" fallback_reason={ph.get('fallback_reason')}" if ph.get('fallback_reason') else "")
             )
+        # ZM-PHOTO-2B (M2): the experimental GPU pairs interpolation, with its
+        # actual route counters and fallback reason (rendered only when present).
+        _gpu_line = _render_gpu_photometry_line(gd.get("gpu_photometry"))
+        if _gpu_line:
+            lines.append(_gpu_line)
         # ZM-ZEGRID-R32a: bounded per-subsystem gauge instrumentation (additive;
         # never changes science). Rendered only when present.
         _ginstr = gd.get("instrumentation") or {}
@@ -10031,6 +10085,135 @@ def _build_chosen_cell_contexts(footprints, canvas, nx, ny, layout_substep=None,
 # R55-E8 — GPU authority resolution (NO probe when the product says OFF)
 # ---------------------------------------------------------------------------
 
+def _cuda_runtime_initialized():
+    """True/False when known, ``None`` when it cannot be determined honestly.
+
+    ZM-PHOTO-2B-INT-DEVICE-1: ``CUDA_VISIBLE_DEVICES`` is read by CUDA when the
+    runtime/context is first initialized; a change after that is silently inert.
+    CuPy 14 exposes no init-state query (``cupy.cuda.runtime.is_initialized`` does
+    not exist), so:
+
+      * CuPy not imported -> ``False`` (it cannot have initialized it);
+      * query available   -> its answer;
+      * query unavailable -> ``None`` (unknown).
+
+    ``None`` is NOT an error: the caller applies the mask and then VERIFIES the
+    probed identity. If the runtime had already been initialized elsewhere, the
+    mask is inert and a wrong device is caught as an identity mismatch instead of
+    being silently accepted. Nothing here imports CuPy.
+    """
+    cp = sys.modules.get("cupy")
+    if cp is None:
+        return False
+    try:
+        is_init = getattr(cp.cuda.runtime, "is_initialized", None)
+    except Exception:  # noqa: BLE001
+        return None
+    if is_init is None:
+        return None
+    try:
+        return bool(is_init())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _resolve_gpu_device_selection(use_gpu, zconfig, *, requested=None, source=None):
+    """Resolve the GUI's canonical selector into a verifiable device plan.
+
+    ZM-PHOTO-2B-INT-DEVICE-1: the permission from ``zemosaic_gui_qt`` is a
+    ``(display_name, cuda_ordinal)`` pair persisted as ``gpu_selector`` /
+    ``gpu_id_phase5``. This resolves it BEFORE the first CUDA touch and applies an
+    order-free ``CUDA_VISIBLE_DEVICES=<GPU-UUID>`` mask when that is safe. It never
+    overrides an operator mask, never assumes a GUI ordinal equals a device index,
+    and never probes when the product says OFF.
+
+    Returns the plan dict (see :mod:`zemosaic.core.zegrid.gpu_device_selection`).
+    """
+    if requested is None or source is None:
+        _req, _src = resolve_gpu_preference(use_gpu, zconfig)
+        requested = _req if requested is None else requested
+        source = _src if source is None else source
+    selector = getattr(zconfig, "gpu_selector", None) if zconfig is not None else None
+    device_id = getattr(zconfig, "gpu_id_phase5", None) if zconfig is not None else None
+    runtime_pre_state = _cuda_runtime_initialized()
+    plan = zgds.plan_device_selection(
+        requested=bool(requested),
+        source=str(source),
+        selector=selector,
+        device_id=device_id,
+        smi=zgds.query_nvidia_smi(),
+        env=os.environ,
+        cuda_initialized=runtime_pre_state,
+    )
+    plan["runtime_pre_state"] = runtime_pre_state
+    if plan.get("mode") == "apply_mask":
+        zgds.apply_environment(plan, os.environ)
+        if not (plan.get("mask") or {}).get("applied"):
+            # R1/D1 + D4: the key appeared (or was blank) between planning and
+            # applying. Never claim a mask we did not set, never fail open.
+            plan["mode"] = "cpu"
+            plan["reason"] = "cvd_appeared_before_apply"
+    return plan
+
+
+def _rollback_device_mask(selection, reason: str) -> dict:
+    """Undo a mask this run applied, then mark the selection as CPU.
+
+    D4: a self-applied ``CUDA_VISIBLE_DEVICES`` must not survive a CPU outcome
+    (a later child would inherit a mask this run did not honour). The rollback is
+    recorded; the residual CUDA-context caveat is recorded too, because restoring
+    the environment cannot undo an already-initialized context.
+    """
+    if not isinstance(selection, dict):
+        return selection
+    mask = selection.get("mask") or {}
+    if mask.get("applied"):
+        action = zgds.rollback_environment(selection, os.environ)
+        selection["env_rollback"] = action
+        selection["cuda_context_residual"] = (
+            "a CUDA context may already be initialized on the selected device; "
+            "restoring the environment cannot undo it"
+        )
+    if selection.get("mode") not in (None, "cpu"):
+        selection["mode_before_cpu"] = selection.get("mode")
+    selection["mode"] = "cpu"
+    selection["reason"] = reason
+    return selection
+
+
+def _gpu_photometry_authority(gpu_context):
+    """Map the M1-verified device context into the M2 gauge argument.
+
+    The experimental GPU pairs interpolation needs a *verified* device: the probe
+    must be available AND attempted AND its identity must have been verified
+    against the selected device (UUID or PCI). Anything else is reported to the
+    gauge as a refusal (the CPU path then runs unchanged).
+
+    Never returns a probe-free dict: an absent gpu_context means "no authority".
+    """
+    if not isinstance(gpu_context, dict):
+        return None
+    uuid = gpu_context.get("device_uuid")
+    pci = gpu_context.get("device_pci_bus_id")
+    identity_verified = bool(gpu_context.get("device_identity_verified")) and bool(
+        uuid or pci
+    )
+    return {
+        "requested": bool(gpu_context.get("requested")),
+        "eligible_device": bool(
+            gpu_context.get("available")
+            and gpu_context.get("attempted")
+            and identity_verified
+        ),
+        "expected_uuid": uuid,
+        "expected_pci": pci,
+        "device": gpu_context.get("device"),
+        "selected_device_id": (gpu_context.get("device_selection") or {}).get(
+            "requested_device_id"
+        ),
+    }
+
+
 def _r55_resolve_gpu_probe(use_gpu, zconfig):
     """Resolve GPU preference and probe ONLY when the product requests GPU.
 
@@ -10038,12 +10221,15 @@ def _r55_resolve_gpu_probe(use_gpu, zconfig):
     query the CUDA runtime or read VRAM. The returned probe dict is explicitly
     ``reason=gpu_not_requested`` so downstream manifests never imply a device
     observation that was forbidden.
+
+    ZM-PHOTO-2B-INT-DEVICE-1: when GPU IS requested, the canonical GUI selector is
+    resolved and applied BEFORE the probe, and the probed identity (name, PCI BDF,
+    UUID, relative device index) must match the selected device. A mismatch or an
+    unverifiable selection degrades to CPU with a stable reason — never a silent
+    device 0.
     """
     requested, source = resolve_gpu_preference(use_gpu, zconfig)
-    if requested:
-        probe = zgpu.probe_gpu_backend()
-        budget = zgpu.vram_budget_bytes(probe)
-    else:
+    if not requested:
         probe = {
             "available": False,
             "device": None,
@@ -10051,9 +10237,76 @@ def _r55_resolve_gpu_probe(use_gpu, zconfig):
             "vram_total_bytes": None,
             "vram_free_bytes": None,
             "reason": "gpu_not_requested",
+            "device_index": None,
+            "device_count": None,
+            "pci_bus_id": None,
+            "uuid": None,
+            "compute_capability": None,
+            "device_selection": {
+                "requested": False,
+                "source": str(source),
+                "mode": "cpu",
+                "reason": "gpu_not_requested",
+                "selector": None,
+                "requested_device_id": None,
+            },
         }
-        budget = None
-    return bool(requested), str(source), probe, budget
+        return False, str(source), probe, None
+
+    selection = _resolve_gpu_device_selection(
+        use_gpu, zconfig, requested=True, source=source
+    )
+    if selection.get("mode") == "cpu":
+        probe = {
+            "available": False,
+            "device": None,
+            "cupy_version": None,
+            "vram_total_bytes": None,
+            "vram_free_bytes": None,
+            "reason": selection.get("reason") or "gpu_device_unresolved",
+            "device_index": None,
+            "device_count": None,
+            "pci_bus_id": None,
+            "uuid": None,
+            "compute_capability": None,
+            "device_selection": selection,
+        }
+        return True, str(source), probe, None
+
+    probe = zgpu.probe_gpu_backend(device_index=selection.get("relative_ordinal"))
+    if not probe.get("available"):
+        # Nothing usable was reached: never keep a mask this run cannot honour.
+        reason = probe.get("reason") or "probe_unavailable"
+        selection = _rollback_device_mask(selection, reason)
+        probe = dict(probe)
+        probe["device_selection"] = selection
+        probe["reason"] = reason
+        return True, str(source), probe, None
+    probe["device_selection"] = selection
+    mismatch = zgds.verify_probe_identity(selection, probe)
+    if mismatch is not None:
+        selection = _rollback_device_mask(selection, mismatch)
+        probe = dict(probe)
+        probe["available"] = False
+        probe["identity_verified"] = False
+        probe["reason"] = mismatch
+        probe["device_selection"] = selection
+        return True, str(source), probe, None
+    target = selection.get("target") or {}
+    probe["identity_verified"] = bool(
+        (target.get("uuid") or target.get("pci_bus_id"))
+        or selection.get("mode") == "probe_sole"
+    )
+    budget = zgpu.vram_budget_bytes(probe)
+    if budget is None:
+        # D4: refuse BEFORE claiming a device; roll the mask back on the way out.
+        selection = _rollback_device_mask(selection, "vram_budget_insufficient")
+        probe = dict(probe)
+        probe["available"] = False
+        probe["reason"] = "vram_budget_insufficient"
+        probe["device_selection"] = selection
+        return True, str(source), probe, None
+    return True, str(source), probe, budget
 
 
 # ---------------------------------------------------------------------------
@@ -24313,6 +24566,9 @@ def _run_single(
                         progress_callback=_gauge_progress,
                         emit=_emit_live,
                         diagnostics=gauge_diagnostics,
+                        # ZM-PHOTO-2B (M2, experimental): pass the VERIFIED device
+                        # authority of this run. ``None`` keeps the CPU path.
+                        gpu_photometry=_gpu_photometry_authority(gpu_context),
                     )
                 except Exception as _gauge_exc:
                     _quarantine_payload_failure(
@@ -36458,9 +36714,12 @@ def run_zegrid_mode(
     elif gpu_requested and gpu_effective:
         _emit(
             f"ZeGrid: GPU ENABLED — device={gpu_probe['device']} "
+            f"index={gpu_probe.get('device_index')} "
+            f"pci={gpu_probe.get('pci_bus_id')} uuid={gpu_probe.get('uuid')} "
             f"vram_total={gpu_probe['vram_total_bytes']} "
             f"vram_free={gpu_probe['vram_free_bytes']} budget={vram_budget} "
-            f"(source={gpu_source})",
+            f"(source={gpu_source}, "
+            f"device_source={(gpu_probe.get('device_selection') or {}).get('mode')})",
             callback=progress_callback,
         )
     else:
@@ -36484,6 +36743,21 @@ def run_zegrid_mode(
         "gpu_executed_cells": 0,
         "runtime_fallback": None,
         "device": gpu_probe["device"],
+        # ZM-PHOTO-2B-INT-DEVICE-1 (additive): verifiable device identity of the
+        # device that was SELECTED and probed, so a manifest can be checked
+        # against the GUI's name/PCI/UUID. Existing consumers keep their keys.
+        "device_index": gpu_probe.get("device_index"),
+        "device_count": gpu_probe.get("device_count"),
+        "device_pci_bus_id": gpu_probe.get("pci_bus_id"),
+        "device_uuid": gpu_probe.get("uuid"),
+        "device_compute_capability": gpu_probe.get("compute_capability"),
+        "device_identity_verified": gpu_probe.get("identity_verified"),
+        # Measured execution identity (runtime.getDevice() before/after the
+        # probe): the device the process is ACTUALLY on, which must be the
+        # verified device 0 for activation.
+        "device_current_before": gpu_probe.get("current_device_before"),
+        "device_current_after": gpu_probe.get("current_device_after"),
+        "device_selection": gpu_probe.get("device_selection"),
         "cupy_version": gpu_probe["cupy_version"],
         "vram_total_bytes": gpu_probe["vram_total_bytes"],
         "vram_free_bytes": gpu_probe["vram_free_bytes"],

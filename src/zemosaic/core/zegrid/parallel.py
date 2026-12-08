@@ -1402,6 +1402,7 @@ def pmap_reserved(
     consume=None,
     state_cb=None,
     on_fatal=None,
+    mp_context=None,
 ):
     """Per-CELL dispatch under a reservation budget (ZM-ZEGRID-PER-CELL-SCHEDULER).
 
@@ -1688,9 +1689,15 @@ def pmap_reserved(
         if kind == "thread":
             pool = Executor(max_workers=cap)
         else:
-            pool = Executor(
+            _pool_kwargs = dict(
                 max_workers=cap, initializer=initializer, initargs=tuple(initargs)
             )
+            if mp_context is not None:
+                # ZM-PHOTO-2B (M2): the GPU owner needs a spawn pool so the
+                # workers can interoperate with the spawn-created owner.
+                # ``None`` keeps today's executor exactly.
+                _pool_kwargs["mp_context"] = mp_context
+            pool = Executor(**_pool_kwargs)
     except Exception as exc:  # noqa: BLE001 - executor creation only
         if not serial_fallback:
             raise
@@ -2279,7 +2286,7 @@ def _heartbeat_interval(value) -> float:
     return interval
 
 
-def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, initargs=(), emit=None, meta=None, serial_fallback: bool = True, heartbeat=None, heartbeat_interval_s: float = 5.0, consume=None, state_cb=None, on_fatal=None, observe=None, observe_interval_s: float = 0.5):
+def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, initargs=(), emit=None, meta=None, serial_fallback: bool = True, heartbeat=None, heartbeat_interval_s: float = 5.0, consume=None, state_cb=None, on_fatal=None, observe=None, observe_interval_s: float = 0.5, mp_context=None):
     """Run ``worker`` over ``tasks`` in order; returns a list of results.
 
     ``worker`` must be a module-level (picklable-by-reference) pure function of
@@ -3029,11 +3036,14 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
         if kind == "thread":
             pool = Executor(max_workers=workers)
         else:
-            pool = Executor(
+            _pool_kwargs = dict(
                 max_workers=workers,
                 initializer=initializer,
                 initargs=tuple(initargs),
             )
+            if mp_context is not None:
+                _pool_kwargs["mp_context"] = mp_context
+            pool = Executor(**_pool_kwargs)
     except Exception as exc:  # noqa: BLE001 - executor creation failed
         if not serial_fallback:
             raise

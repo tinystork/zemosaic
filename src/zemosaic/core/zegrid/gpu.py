@@ -100,7 +100,7 @@ _GPU_ERROR_CLASS_NAMES = frozenset({
 })
 
 
-def probe_gpu_backend() -> dict:
+def probe_gpu_backend(device_index: int | None = None) -> dict:
     """Return a truthful, bounded GPU probe dict (never raises, never claims).
 
     ``available`` is True ONLY when ``canonical_gpu_available()`` (CuPy importable
@@ -108,7 +108,25 @@ def probe_gpu_backend() -> dict:
     On success it also reports ``device`` (name), ``vram_total_bytes`` and
     ``vram_free_bytes`` via ``cupy.cuda.runtime.memGetInfo``. On any failure it
     returns ``available=False`` with a stable ``reason``.
+
+    ZM-PHOTO-2B-INT-DEVICE-1 (additive): ``device_index`` selects the device that
+    is BOTH described and memory-queried — the properties and ``memGetInfo()`` run
+    under the SAME ``cupy.cuda.Device(idx)`` context, so a VRAM figure can never
+    come from a different device than the reported identity. ``None`` means
+    **device index 0 of this process** (the historical behaviour every existing
+    no-argument caller relies on); it is not "whatever device happens to be
+    current". ``Device(idx)`` restores the previous current device on exit, so a
+    non-zero ``device_index`` describes that device but does NOT pin execution to
+    it — the execution device must be pinned by the caller (and is only supported
+    at ordinal 0 today).
+    New keys: ``device_index``, ``device_count``, ``pci_bus_id`` (normalized BDF),
+    ``uuid`` (``GPU-...``), ``compute_capability``, and the MEASURED execution
+    identity ``current_device_before`` / ``current_device_after`` /
+    ``current_device_query_ok`` (queried via ``runtime.getDevice()``). All
+    pre-existing keys keep their meaning.
     """
+    from .gpu_device_selection import normalize_pci_bus_id, normalize_uuid
+
     out = {
         "available": False,
         "device": None,
@@ -116,6 +134,19 @@ def probe_gpu_backend() -> dict:
         "vram_total_bytes": None,
         "vram_free_bytes": None,
         "reason": None,
+        # additive identity (ZM-PHOTO-2B-INT-DEVICE-1)
+        "device_index": None,
+        "device_count": None,
+        "pci_bus_id": None,
+        "uuid": None,
+        "compute_capability": None,
+        # additive MEASURED execution identity: the runtime's current device
+        # before/after the probe. ``Device(idx)`` restores the previous current
+        # device on exit, so the probe can describe device 0 while the process
+        # still executes on device 1 — the caller must compare these.
+        "current_device_before": None,
+        "current_device_after": None,
+        "current_device_query_ok": False,
     }
     if not canonical_gpu_available():
         out["reason"] = "cupy_or_cuda_unavailable"
@@ -127,14 +158,49 @@ def probe_gpu_backend() -> dict:
         return out
     try:
         out["cupy_version"] = str(_cp.__version__)
-        free_bytes, total_bytes = _cp.cuda.runtime.memGetInfo()
+        runtime = _cp.cuda.runtime
+        count = int(runtime.getDeviceCount())
+        out["device_count"] = count
+        idx = 0 if device_index is None else int(device_index)
+        if idx < 0 or idx >= count:
+            out["reason"] = "device_index_out_of_range"
+            return out
+        # MEASURED execution identity, queried (never assumed).
+        query_ok = True
+        try:
+            before = int(runtime.getDevice())
+        except Exception:  # noqa: BLE001
+            before = None
+            query_ok = False
+        out["current_device_before"] = before
+        # Same device for properties, identity AND memory.
+        with _cp.cuda.Device(idx):
+            free_bytes, total_bytes = runtime.memGetInfo()
+            props = runtime.getDeviceProperties(idx)
+            try:
+                pci_raw = runtime.deviceGetPCIBusId(idx)
+            except Exception:  # noqa: BLE001 - fall back to the props field
+                pci_raw = props.get("pciBusID")
+        if query_ok:
+            try:
+                out["current_device_after"] = int(runtime.getDevice())
+            except Exception:  # noqa: BLE001
+                out["current_device_after"] = None
+                query_ok = False
+        out["current_device_query_ok"] = bool(query_ok)
         out["vram_total_bytes"] = int(total_bytes)
         out["vram_free_bytes"] = int(free_bytes)
-        props = _cp.cuda.runtime.getDeviceProperties(0)
+        out["device_index"] = idx
         name = props.get("name")
         if isinstance(name, bytes):
             name = name.decode("utf-8", errors="replace")
         out["device"] = str(name) if name else None
+        out["pci_bus_id"] = normalize_pci_bus_id(pci_raw)
+        out["uuid"] = normalize_uuid(props.get("uuid"))
+        major = props.get("major")
+        minor = props.get("minor")
+        if major is not None and minor is not None:
+            out["compute_capability"] = f"{int(major)}.{int(minor)}"
         out["available"] = True
     except Exception as exc:  # pragma: no cover - defensive
         out["available"] = False
