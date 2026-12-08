@@ -637,6 +637,10 @@ class GpuOwnerHandle:
     owner_temp_bytes: int = 0
     workers: int = 1
     owner_baseline_bytes: int = 0
+    coexisting_bytes: int = 0
+    #: On a budget refusal: the honest K=1 candidate cost that did NOT fit
+    #: (baseline + one slot/staging + D2H temp + coexisting). 0 when unknown.
+    candidate_shared_bytes: int = 0
     device_bound_bytes: int = 0
     vram_free_bytes: int | None = None
     owner_pid: int | None = None
@@ -669,6 +673,8 @@ class GpuOwnerHandle:
             "owner_temp_bytes": int(self.owner_temp_bytes),
             "shared_bytes": int(self.shared_bytes),
             "owner_baseline_bytes": int(self.owner_baseline_bytes),
+            "coexisting_bytes": int(self.coexisting_bytes),
+            "candidate_shared_bytes": int(self.candidate_shared_bytes),
             "device_bound_bytes": int(self.device_bound_bytes),
             "vram_free_bytes": self.vram_free_bytes,
             "workers": int(self.workers),
@@ -732,11 +738,16 @@ class GpuOwnerHandle:
 
 # ---------------------------------------------------------------- activation
 def plan_slots(*, baseline_bytes, slot_bytes, staging_bytes, owner_temp_bytes,
-               workers, budget_bytes, reservations) -> tuple[int, int]:
+               workers, budget_bytes, reservations,
+               coexisting_bytes=0) -> tuple[int, int]:
     """PURE admission: largest slot count ``K`` that fits the trusted budget.
 
     Cost = owner baseline (measured true peak + margin) + K·(slot + worker
     staging) + ONE owner-private D2H temporary, plus the top-K pair reservations.
+    ``coexisting_bytes`` (default 0) is a caller-proven region that stays
+    resident for the WHOLE pool (e.g. the mmapped reference planes): it is
+    charged ONCE, and only when the caller can prove the coexistence, so the
+    default keeps every existing caller byte-identical.
     Returns ``(K, shared_bytes)``; ``(0, 0)`` means "does not fit".
     """
     for k in range(int(workers), 0, -1):
@@ -744,6 +755,7 @@ def plan_slots(*, baseline_bytes, slot_bytes, staging_bytes, owner_temp_bytes,
             int(baseline_bytes)
             + k * (int(slot_bytes) + int(staging_bytes))
             + int(owner_temp_bytes)
+            + max(0, int(coexisting_bytes))
         )
         if candidate + _topk_sum(reservations, k) <= int(budget_bytes):
             return k, candidate
@@ -758,20 +770,26 @@ def _topk_sum(values, k: int) -> int:
 
 
 def activate(*, requested, eligible_device, expected_uuid, expected_pci,
-             task_shapes, workers, budget_bytes, reservations, emit=None) -> GpuOwnerHandle:
+             task_shapes, workers, budget_bytes, reservations, emit=None,
+             coexisting_bytes=0) -> GpuOwnerHandle:
     """Decide, admit, spawn and hand back the owner handle (or a refusal).
 
     A refusal is a normal result (``enabled=False`` + ``reason``); the caller then
     runs the historical CPU pairs path unchanged.
+
+    ``coexisting_bytes`` (default 0) is passed through to :func:`plan_slots`: a
+    caller that can prove a region stays resident during the pool must charge it.
     """
     t_start = time.perf_counter()
     req = plan_requirements(task_shapes)
+    _coexisting = max(0, int(coexisting_bytes or 0))
 
     def _refuse(reason: str, **extra) -> GpuOwnerHandle:
         handle = GpuOwnerHandle(enabled=False, reason=reason,
                                 workers=int(workers or 1), slots=0,
                                 slot_bytes=int(req["slot_bytes"]),
                                 staging_bytes=int(req["staging_bytes"]),
+                                coexisting_bytes=int(_coexisting),
                                 timings={"decide_s": time.perf_counter() - t_start})
         for k, v in extra.items():
             setattr(handle, k, v)
@@ -842,10 +860,21 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
         workers=workers,
         budget_bytes=int(budget_bytes),
         reservations=reservations,
+        coexisting_bytes=int(_coexisting),
     )
     if chosen <= 0:
+        # F4: publish the honest K=1 cost that did not fit so the WARN answers
+        # "how far over budget were we" without changing shared_bytes
+        # semantics (a refused handle still has shared_bytes = 0).
+        candidate_k1 = (
+            int(baseline)
+            + (int(req["slot_bytes"]) + int(req["staging_bytes"]))
+            + int(owner_temp)
+            + int(_coexisting)
+        )
         return _refuse("pairs_budget_insufficient", preflight=pre,
                        owner_baseline_bytes=baseline,
+                       candidate_shared_bytes=int(candidate_k1),
                        device_bound_bytes=int(device_bound), vram_free_bytes=vram_free)
 
     # ---- allocate the parent-owned slots (single cleanup funnel) ----
@@ -954,6 +983,7 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
         owner_temp_bytes=int(req["owner_temp_bytes"]),
         workers=int(slots),
         owner_baseline_bytes=int(baseline),
+        coexisting_bytes=int(_coexisting),
         device_bound_bytes=int(device_bound),
         vram_free_bytes=int(vram_free) if vram_free is not None else None,
         owner_pid=identity.get("pid"),

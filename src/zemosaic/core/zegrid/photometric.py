@@ -938,6 +938,17 @@ _GAUGE_PAIRS_PEAK_NAMES = (
 
 _GAUGE_PAIRS_PLAN_SCHEMA = "zemosaic-zegrid-gauge-pairs-adaptive-plan-v1"
 
+#: Reference planes stay RESIDENT (read-only mmap) for the whole pairs
+#: pool: ``r_full.npy`` is float32 HxWx3 and ``r_sup.npy`` is bool HxW.
+#: Charged ONCE (page cache shared by parent + workers) whenever a GPU
+#: owner admission has to prove the pairs-phase budget.
+_GAUGE_REFERENCE_RESIDENT_BYTES_PER_PX = 3 * 4 + 1
+
+#: The ONLY disabled-plan reason that may decouple GPU owner admission from
+#: the adaptive pairs gain predicate: the plan itself proved every per-frame
+#: cost and the conservative count, it just refused a WIDER CPU pool.
+_GAUGE_GPU_CONSERVATIVE_PLAN_REASON = "no_gain_vs_conservative"
+
 
 def _gauge_model_baseline(model) -> int:
     components = (model or {}).get("components") or {}
@@ -2108,6 +2119,156 @@ def _validate_runtime_pairs_plan(
     return None, int(workers), reservations, int(top_sum)
 
 
+def _resolve_gpu_conservative_admission(
+    plan,
+    *,
+    runtime_identity,
+    identity_match,
+    trusted_budget_bytes,
+    model,
+    ordered,
+    canvas,
+    workers,
+    pair_ids,
+    bbox_by_frame,
+) -> dict:
+    """Prove a bounded GPU-owner envelope from a DISABLED ``no_gain`` plan.
+
+    ZM-PHOTO-GPU-CONSERVATIVE-ADMISSION: the adaptive pairs plan and the GPU
+    owner admission answer DIFFERENT questions. The plan refuses a WIDER CPU
+    pool than the historical conservative count (``no_gain_vs_conservative``);
+    it does NOT prove the workload is too large for the GPU owner. This helper
+    therefore re-derives, at RUN time and ONLY for that one fallback reason:
+
+    * the workload identity (the transported plan's identity must equal the
+      current canvas/model/ordered-frames/bboxes digest),
+    * the TRUSTED admitted budget (carried by the bundle, never the plan's),
+    * a FRESH per-pair reservation for EVERY pair task from the CURRENT model,
+      ordered frames and bboxes (the disabled plan's empty reservations are
+      never treated as proof),
+    * the reference construction peak against the same budget,
+    * the reference planes' RESIDENT footprint for the whole pool, and
+    * the conservative worker cap actually admitted by this run (never raised).
+
+    A disabled plan for any OTHER reason, a stale/mismatched identity or budget,
+    an unsupported model, a cap above the run's own cap, or a singleton cap all
+    return ``admitted=False`` with a precise bounded reason; the caller keeps
+    the historical CPU path. The returned costs are the ONLY ones a conservative
+    GPU dispatch may use.
+    """
+    def _refuse(reason: str) -> dict:
+        return {
+            "admitted": False,
+            "reason": str(reason),
+            "workers": 0,
+            "reservations": None,
+            "budget_bytes": _gauge_plan_positive_int(trusted_budget_bytes) or 0,
+            "reference_peak_bytes": 0,
+            "reference_resident_bytes": 0,
+            "conservative_workers": 0,
+            "reservation_max_bytes": 0,
+        }
+
+    if not isinstance(plan, dict):
+        return _refuse("plan_unavailable")
+    if bool(plan.get("enabled")):
+        return _refuse("plan_enabled")
+    # Classify the fallback reason BEFORE the schema: every disabled plan for
+    # another reason keeps the historical ``pairs_plan_disabled`` diagnosis.
+    if str(plan.get("fallback_reason") or "") != _GAUGE_GPU_CONSERVATIVE_PLAN_REASON:
+        return _refuse("plan_fallback_not_no_gain")
+    if plan.get("schema") != _GAUGE_PAIRS_PLAN_SCHEMA:
+        return _refuse("plan_schema_mismatch")
+    if runtime_identity is None:
+        return _refuse("plan_identity_unavailable")
+    if not bool(identity_match):
+        return _refuse("plan_identity_mismatch")
+    budget = _gauge_plan_positive_int(trusted_budget_bytes)
+    if budget is None:
+        return _refuse("budget_untrusted")
+    plan_budget = _gauge_plan_positive_int(plan.get("budget_bytes"))
+    if plan_budget is None:
+        return _refuse("plan_budget_unavailable")
+    if int(plan_budget) != int(budget):
+        # A pressure rebind lowered the envelope after the plan was frozen: the
+        # plan is stale as an accounting artifact even if identity still holds.
+        return _refuse("plan_budget_mismatch")
+    if not isinstance(model, dict) or not model:
+        return _refuse("model_unavailable")
+    if bool(model.get("zero_accounting")):
+        return _refuse("model_unsupported")
+    if model.get("mode") != _GAUGE_MEMORY_MODE_R32C or model.get("strict_reason"):
+        return _refuse("model_unsupported")
+    if not bool(model.get("bounded_pairs")) or not bool(model.get("tiled_reference")):
+        return _refuse("model_unsupported")
+    conservative = _gauge_plan_positive_int(plan.get("conservative_workers"))
+    if conservative is None:
+        return _refuse("conservative_cap_unavailable")
+    run_cap = _gauge_plan_positive_int(workers) or 1
+    if int(conservative) > int(run_cap):
+        return _refuse("conservative_cap_stale")
+    if not pair_ids:
+        return _refuse("no_pair_tasks")
+    cap = min(int(run_cap), int(conservative), int(len(pair_ids)))
+    if cap < 2:
+        # A singleton pool would only pretend the owner adds concurrency.
+        return _refuse("conservative_cap_one")
+    if not isinstance(bbox_by_frame, dict):
+        return _refuse("frame_geometry_unavailable")
+    reservations = {}
+    try:
+        for frame in ordered:
+            key = str(frame.frame_id.logical_path)
+            bbox_px = _gauge_plan_positive_int(bbox_by_frame.get(key))
+            if bbox_px is None:
+                return _refuse("frame_geometry_incomplete")
+            h, w = (int(v) for v in frame.shape_hw)
+            if h <= 0 or w <= 0:
+                return _refuse("frame_geometry_incomplete")
+            value = int(
+                gauge_pair_reservation_bytes(
+                    model, source_px=int(h) * int(w), bbox_px=int(bbox_px)
+                )
+            )
+            if value <= 0:
+                return _refuse("reservation_unavailable")
+            reservations[key] = int(value)
+    except Exception:  # noqa: BLE001 - any doubt is a refusal, never a guess
+        return _refuse("reservation_unavailable")
+    try:
+        ordered_reservations = [int(reservations[str(pid)]) for pid in pair_ids]
+    except (KeyError, TypeError, ValueError):
+        return _refuse("reservation_incomplete")
+    area = int(getattr(canvas, "width", 0)) * int(getattr(canvas, "height", 0))
+    if area <= 0:
+        return _refuse("empty_canvas")
+    reference_peak = int(gauge_reference_peak_bytes(model, area))
+    if reference_peak <= 0:
+        return _refuse("reference_peak_unknown")
+    if reference_peak > int(budget):
+        return _refuse("reference_peak_over_budget")
+    reference_resident = int(area) * int(_GAUGE_REFERENCE_RESIDENT_BYTES_PER_PX)
+    if reference_resident <= 0:
+        return _refuse("reference_resident_unknown")
+    # NO reservation pre-check here. ``plan_slots`` walks K = cap..1 and admits
+    # the largest K that fits the SAME trusted budget with the owner baseline,
+    # slots, staging, D2H temporary and this resident charge. A pre-check on
+    # the top-cap sum would forbid the documented reduced-K admission and
+    # mislabel it as infeasible; if even ONE pair cannot be priced, ``activate``
+    # refuses with `pairs_budget_insufficient` and the caller keeps the CPU path.
+    return {
+        "admitted": True,
+        "reason": None,
+        "workers": int(cap),
+        "reservations": [int(v) for v in ordered_reservations],
+        "budget_bytes": int(budget),
+        "reference_peak_bytes": int(reference_peak),
+        "reference_resident_bytes": int(reference_resident),
+        "conservative_workers": int(cap),
+        "reservation_max_bytes": int(max(ordered_reservations)),
+    }
+
+
 def _pairs_gpu_refusal_diag(pairs_adaptive, pairs_plan, pairs_budget_bytes) -> str:
     """Both fallback reasons for the requested-but-disabled GPU pairs WARN.
 
@@ -2449,6 +2610,12 @@ def compute_global_gauge(
         _pairs_effective_workers = int(workers)
         _pairs_adaptive = None
         _pair_reservations = None
+        # Runtime proof inputs shared by the adaptive plan and the (decoupled)
+        # GPU owner admission. Safe defaults when no plan was transported.
+        _runtime_bbox_map = None
+        _runtime_identity = None
+        _identity_match = False
+        _trusted_budget = _gauge_plan_positive_int(pairs_budget_bytes)
         if pairs_plan is not None:
             _pairs_adaptive = {
                 "schema": _GAUGE_PAIRS_PLAN_SCHEMA,
@@ -2624,12 +2791,19 @@ def compute_global_gauge(
         _pair_mp_ctx = None
         _pair_shared = 0
         _gpu_workers = None
+        _gpu_envelope = None
+        _reserved_budget = None
+        _conservative_historical_cap = None
+        _adaptive_admitted = bool(
+            _pairs_adaptive is not None and _pairs_adaptive.get("enabled")
+        )
         if gpu_photometry is not None and not gpu_photometry.get("requested"):
             # GPU OFF: nothing was requested, so nothing may be attempted. Quiet
             # (INFO), truthful reason, no plan inspection.
             _gpu_diag = {
                 "requested": False,
                 "attempted": False,
+                "admitted": False,
                 "used": 0,
                 "enabled": False,
                 "reason": "gpu_not_requested",
@@ -2637,31 +2811,90 @@ def compute_global_gauge(
                 "parity": "unqualified_empirical_f32",
                 "scope": "pairs_interpolation_only",
             }
-        elif gpu_photometry is not None and pair_tasks and not (
-            _pairs_adaptive is not None and bool(_pairs_adaptive.get("enabled"))
-        ):
-            # The GPU path is only admitted inside the trusted adaptive envelope
-            # (it needs per-pair reservations). Record the refusal honestly.
+        elif gpu_photometry is not None and not pair_tasks:
+            # Requested but nothing to interpolate: record it, never spawn.
             _gpu_diag = {
                 "requested": True,
                 "attempted": False,
+                "admitted": False,
                 "used": 0,
                 "enabled": False,
-                "reason": (
-                    "pairs_plan_disabled"
-                    if _pairs_adaptive is not None
-                    else "pairs_plan_unavailable"
-                ),
+                "reason": "no_pair_tasks",
                 "experimental": True,
                 "parity": "unqualified_empirical_f32",
                 "scope": "pairs_interpolation_only",
             }
-        if (
-            gpu_photometry is not None
-            and pair_tasks
-            and _pairs_adaptive is not None
-            and bool(_pairs_adaptive.get("enabled"))
-        ):
+        elif gpu_photometry is not None:
+            if _adaptive_admitted:
+                # The gain plan itself admitted a trusted per-pair envelope.
+                _gpu_envelope = {
+                    "admission": "adaptive_gain",
+                    "workers": int(_pairs_adaptive["effective_cap"]),
+                    "budget_bytes": pairs_budget_bytes,
+                    "reservations": _pair_reservations,
+                    # KNOWN DEBT (F2, rework-1): the shipped adaptive_gain
+                    # path does NOT charge the canvas*13 B resident reference
+                    # (6000x4000 => 312 MB), and neither does the upstream
+                    # gauge_pairs_adaptive_plan ``peak=max(reference,running)``.
+                    # Fixing it changes admit-ability of an existing path and
+                    # needs its own decision; the conservative path DOES charge
+                    # it. Do not silently change it here.
+                    "coexisting_bytes": 0,
+                }
+                _reserved_budget = int(_pairs_adaptive.get("budget_bytes") or 0)
+            else:
+                # ZM-PHOTO-GPU-CONSERVATIVE-ADMISSION: a plan disabled ONLY by
+                # "no_gain_vs_conservative" refuses a WIDER CPU pool, not the
+                # GPU owner. Re-prove a bounded owner envelope at RUN time from
+                # the CURRENT model/frames/bboxes and the trusted budget.
+                _conservative_historical_cap = int(_pairs_effective_workers)
+                _cons = _resolve_gpu_conservative_admission(
+                    pairs_plan,
+                    runtime_identity=_runtime_identity,
+                    identity_match=_identity_match,
+                    trusted_budget_bytes=pairs_budget_bytes,
+                    model=_gauge_memory_model,
+                    ordered=ordered,
+                    canvas=canvas,
+                    workers=int(workers),
+                    pair_ids=pair_ids,
+                    bbox_by_frame=_runtime_bbox_map,
+                )
+                if bool(_cons.get("admitted")):
+                    _pair_reservations = list(_cons["reservations"])
+                    _pairs_effective_workers = int(_cons["workers"])
+                    _reserved_budget = int(_cons["budget_bytes"])
+                    _gpu_envelope = {
+                        "admission": "gpu_conservative_owner",
+                        "workers": int(_cons["workers"]),
+                        "budget_bytes": int(_cons["budget_bytes"]),
+                        "reservations": _pair_reservations,
+                        "coexisting_bytes": int(
+                            _cons["reference_resident_bytes"]
+                        ),
+                    }
+                else:
+                    _token = str(_cons.get("reason") or "unknown")
+                    if _token == "plan_unavailable":
+                        _reason = "pairs_plan_unavailable"
+                    elif _token == "plan_fallback_not_no_gain":
+                        # Any OTHER disabled/stale/unsupported plan stays
+                        # fail-closed to the historical CPU path.
+                        _reason = "pairs_plan_disabled"
+                    else:
+                        _reason = "gpu_conservative_refused:" + _token
+                    _gpu_diag = {
+                        "requested": True,
+                        "attempted": False,
+                        "admitted": False,
+                        "used": 0,
+                        "enabled": False,
+                        "reason": _reason,
+                        "experimental": True,
+                        "parity": "unqualified_empirical_f32",
+                        "scope": "pairs_interpolation_only",
+                    }
+        if gpu_photometry is not None and _gpu_envelope is not None:
             try:
                 from . import gpu_photometry as _zgphot
 
@@ -2679,19 +2912,41 @@ def compute_global_gauge(
                     expected_uuid=gpu_photometry.get("expected_uuid"),
                     expected_pci=gpu_photometry.get("expected_pci"),
                     task_shapes=_task_shapes,
-                    workers=int(_pairs_adaptive["effective_cap"]),
-                    budget_bytes=pairs_budget_bytes,
-                    reservations=_pair_reservations,
+                    workers=int(_gpu_envelope["workers"]),
+                    budget_bytes=_gpu_envelope["budget_bytes"],
+                    reservations=_gpu_envelope["reservations"],
                     emit=emit,
+                    coexisting_bytes=int(_gpu_envelope["coexisting_bytes"]),
                 )
                 _gpu_diag = _gpu_handle.diagnostics()
+                # requested / attempted / admitted / used are DISTINCT facts:
+                # attempted means the owner admission ran, admitted means it
+                # produced a usable owner, used is the per-pair route count.
                 _gpu_diag["requested"] = True
-                _gpu_diag["attempted"] = bool(_gpu_handle.enabled)
+                _gpu_diag["attempted"] = True
+                _gpu_diag["admitted"] = bool(_gpu_handle.enabled)
+                _gpu_diag["admission"] = str(_gpu_envelope["admission"])
+                _gpu_diag["requested_workers"] = int(_gpu_envelope["workers"])
+                _gpu_diag["budget_bytes"] = int(_gpu_envelope["budget_bytes"])
+                if _gpu_envelope["admission"] == "gpu_conservative_owner":
+                    _gpu_diag["reference_peak_bytes"] = int(
+                        _cons["reference_peak_bytes"]
+                    )
+                    _gpu_diag["reference_resident_bytes"] = int(
+                        _cons["reference_resident_bytes"]
+                    )
             except Exception as _gpu_exc:  # noqa: BLE001 - never break the CPU path
                 _gpu_handle = None
                 _gpu_diag = {
+                    "requested": True,
+                    "attempted": True,
+                    "admitted": False,
                     "enabled": False,
                     "reason": f"activate_error:{type(_gpu_exc).__name__}",
+                    "admission": (
+                        None if _gpu_envelope is None
+                        else str(_gpu_envelope.get("admission"))
+                    ),
                     "experimental": True,
                     "parity": "unqualified_empirical_f32",
                     "scope": "pairs_interpolation_only",
@@ -2704,13 +2959,26 @@ def compute_global_gauge(
             _gpu_workers = int(_gpu_handle.workers)
             if _gpu_diag is not None:
                 _planned_cap = int(
-                    (_pairs_adaptive or {}).get("effective_cap") or 0
+                    (
+                        (_pairs_adaptive or {}).get("effective_cap")
+                        if _adaptive_admitted
+                        else (_gpu_envelope or {}).get("workers")
+                    )
+                    or 0
                 )
                 _gpu_diag["planned_cap"] = _planned_cap
                 _gpu_diag["admitted_workers"] = int(_gpu_workers)
                 _gpu_diag["concurrency_reduced"] = bool(
                     _planned_cap and _gpu_workers < _planned_cap
                 )
+        if (
+            _conservative_historical_cap is not None
+            and (_gpu_handle is None or not _gpu_handle.enabled)
+        ):
+            # The owner was refused/unavailable: the historical CPU dispatch
+            # keeps the ORIGINAL conservative count. A GPU-derived reduced cap
+            # is never applied to the CPU fallback.
+            _pairs_effective_workers = int(_conservative_historical_cap)
         if _gpu_diag is not None and emit is not None:
             try:
                 _requested = bool(_gpu_diag.get("requested"))
@@ -2728,11 +2996,15 @@ def compute_global_gauge(
                 emit(
                     "[ZEGRID] gauge pairs GPU photometry "
                     f"requested={_requested} attempted={bool(_gpu_diag.get('attempted'))} "
+                    f"admitted={bool(_gpu_diag.get('admitted'))} "
                     f"enabled={_enabled} reason={_gpu_diag.get('reason')} "
+                    f"admission={_gpu_diag.get('admission')} "
                     f"planned_cap={_gpu_diag.get('planned_cap')} "
                     f"admitted_workers={_gpu_diag.get('admitted_workers')} "
                     f"slots={_gpu_diag.get('slots')} "
                     f"shared={_gpu_diag.get('shared_bytes')} B "
+                    f"candidate_shared={_gpu_diag.get('candidate_shared_bytes')} B "
+                    f"ref_resident={_gpu_diag.get('reference_resident_bytes')} B "
                     f"owner_pid={_gpu_diag.get('owner_pid')} "
                     f"device={(_gpu_diag.get('owner_identity') or {}).get('device')}"
                     f"{_refusal_txt} "
@@ -2742,23 +3014,31 @@ def compute_global_gauge(
             except Exception:
                 pass
 
-        if (
-            _pairs_adaptive is not None
-            and bool(_pairs_adaptive.get("enabled"))
-            and pair_tasks
-        ):
+        _reserved_dispatch = bool(pair_tasks) and (
+            _adaptive_admitted
+            or (
+                _gpu_diag is not None
+                and _gpu_diag.get("admission") == "gpu_conservative_owner"
+                and _gpu_handle is not None
+                and bool(_gpu_handle.enabled)
+            )
+        )
+        if _reserved_dispatch:
+            _dispatch_cap = (
+                int(_pairs_adaptive["effective_cap"])
+                if _adaptive_admitted
+                else int((_gpu_envelope or {}).get("workers") or 1)
+            )
             pair_results = zpar.pmap_reserved(
                 _pair_worker,
                 pair_tasks,
                 _pair_reservations,
                 shared_bytes=int(_pair_shared),
-                decision_budget_bytes=int(
-                    _pairs_adaptive.get("budget_bytes") or 0
-                ),
+                decision_budget_bytes=int(_reserved_budget or 0),
                 workers=(
-                    int(_pairs_adaptive["effective_cap"])
+                    int(_dispatch_cap)
                     if _gpu_workers is None
-                    else max(1, min(int(_pairs_adaptive["effective_cap"]), _gpu_workers))
+                    else max(1, min(int(_dispatch_cap), _gpu_workers))
                 ),
                 cell_ids=[str(v) for v in pair_ids],
                 progress_callback=pair_progress,
@@ -2773,32 +3053,57 @@ def compute_global_gauge(
                 for e in (pairs_meta.get("events") or ())
                 if e.get("event") == "dispatch"
             ]
-            _pairs_adaptive.update(
-                {
-                    "max_concurrent": int(pairs_meta.get("max_concurrent") or 0),
-                    "dispatches": int(pairs_meta.get("dispatches") or 0),
-                    "observed_peak_reserved_bytes": int(
-                        max(_dispatch_peaks, default=0)
-                    ),
-                    "executor": pairs_meta.get("executor"),
-                }
-            )
-            if emit is not None:
-                try:
-                    emit(
-                        "[ZEGRID] gauge pairs adaptive — "
-                        f"cap={int(_pairs_adaptive['effective_cap'])} "
-                        f"max_in_flight={int(_pairs_adaptive['max_concurrent'])} "
-                        f"reservation={int(_pairs_adaptive['reservation_min_bytes'])}"
-                        f"..{int(_pairs_adaptive['reservation_max_bytes'])} B "
-                        f"aggregate={int(_pairs_adaptive['observed_peak_reserved_bytes'])} B "
-                        f"budget={int(_pairs_adaptive['budget_bytes'])} B "
-                        f"reference_peak={int(_pairs_adaptive['reference_peak_bytes'])} B "
-                        f"fallback={_pairs_adaptive['fallback_reason']}",
-                        "INFO",
+            if _adaptive_admitted:
+                _pairs_adaptive.update(
+                    {
+                        "max_concurrent": int(pairs_meta.get("max_concurrent") or 0),
+                        "dispatches": int(pairs_meta.get("dispatches") or 0),
+                        "observed_peak_reserved_bytes": int(
+                            max(_dispatch_peaks, default=0)
+                        ),
+                        "executor": pairs_meta.get("executor"),
+                    }
+                )
+                if emit is not None:
+                    try:
+                        emit(
+                            "[ZEGRID] gauge pairs adaptive — "
+                            f"cap={int(_pairs_adaptive['effective_cap'])} "
+                            f"max_in_flight={int(_pairs_adaptive['max_concurrent'])} "
+                            f"reservation={int(_pairs_adaptive['reservation_min_bytes'])}"
+                            f"..{int(_pairs_adaptive['reservation_max_bytes'])} B "
+                            f"aggregate={int(_pairs_adaptive['observed_peak_reserved_bytes'])} B "
+                            f"budget={int(_pairs_adaptive['budget_bytes'])} B "
+                            f"reference_peak={int(_pairs_adaptive['reference_peak_bytes'])} B "
+                            f"fallback={_pairs_adaptive['fallback_reason']}",
+                            "INFO",
+                        )
+                    except Exception:
+                        pass
+            else:
+                if _gpu_diag is not None:
+                    _gpu_diag["dispatch_cap"] = int(_dispatch_cap)
+                    _gpu_diag["dispatches"] = int(
+                        pairs_meta.get("dispatches") or 0
                     )
-                except Exception:
-                    pass
+                    _gpu_diag["observed_peak_reserved_bytes"] = int(
+                        max(_dispatch_peaks, default=0)
+                    )
+                if emit is not None:
+                    try:
+                        emit(
+                            "[ZEGRID] gauge pairs GPU conservative dispatch — "
+                            f"cap={int(_dispatch_cap)} "
+                            f"max_in_flight={int(pairs_meta.get('max_concurrent') or 0)} "
+                            f"reservation={min(_pair_reservations) if _pair_reservations else 0}"
+                            f"..{max(_pair_reservations) if _pair_reservations else 0} B "
+                            f"aggregate={int(max(_dispatch_peaks, default=0))} B "
+                            f"budget={int(_reserved_budget or 0)} B "
+                            f"fallback_plan={(_pairs_adaptive or {}).get('fallback_reason')}",
+                            "INFO",
+                        )
+                    except Exception:
+                        pass
         elif pair_tasks:
             pair_results = zpar.pmap(
                 _pair_worker, pair_tasks, int(_pairs_effective_workers),
