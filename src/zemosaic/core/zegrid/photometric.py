@@ -146,6 +146,20 @@ __all__ = [
 ]
 
 # ---------------------------------------------------------------------------
+# ZM-PHOTO-2A — counts geometric-support branch (H1b)
+# ---------------------------------------------------------------------------
+# Internal A/B switch for the qualification stage; NOT a user setting, not a
+# config file, no GUI. ``ZEGRID_COUNTS_GEOMETRIC`` is read at import so pooled
+# worker processes inherit it (same pattern as ``ZEGRID_REPROJECT_FORCE_FALLBACK``):
+# unset/empty -> ``_COUNTS_GEOMETRIC_DEFAULT``; "0" disables; "1" enables.
+# The default stays OFF until the production gates (count/gauge parity, actual
+# product-decode parity, unconfounded benefit, resource) are all green.
+# QUALIFICATION RESULT (r1): all four gates green -> default ON; "0" remains the
+# reversible opt-out. See docs/qualification/photo-2a-counts-geometric-20261208.md.
+_COUNTS_GEOMETRIC_DEFAULT = True
+_COUNTS_GEOMETRIC = os.environ.get("ZEGRID_COUNTS_GEOMETRIC")
+
+# ---------------------------------------------------------------------------
 # ZM-CELL-PHOTOMETRY-R34B — per-Cell photometric gauge MODE (opt-in)
 # ---------------------------------------------------------------------------
 #
@@ -1686,26 +1700,120 @@ def _reproject_full(decode_fn, f, canvas):
     return rgb, geom
 
 
+def _counts_geometric_enabled() -> bool:
+    """Resolve the internal counts-geometric switch (env read at import)."""
+    raw = _COUNTS_GEOMETRIC
+    if raw is None or str(raw).strip() == "":
+        return bool(_COUNTS_GEOMETRIC_DEFAULT)
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _counts_geometric_gate_reason(chw, src_wcs, patch_wcs) -> str | None:
+    """Cheap H1b activation gates in the mission order (``None`` == activate).
+
+    forced flag -> plain TAN (both sides) -> structural (3-D CHW, C in {1,3},
+    H/W > 0) -> finite all channels. Never decodes, never guesses from a header.
+    """
+    if zxe._REPROJECT_FORCE_FALLBACK:
+        return "forced_fallback"
+    try:
+        if not (zxe._plain_tan_wcs(src_wcs) and zxe._plain_tan_wcs(patch_wcs)):
+            return "non_plain_tan"
+    except Exception:  # noqa: BLE001 - a gate error must fall back, never raise
+        return "wcs_gate_error"
+    shape = tuple(int(v) for v in np.shape(chw))
+    if len(shape) != 3:
+        return "decoded_not_3d"
+    c, h, w = shape
+    if c not in (1, 3) or h <= 0 or w <= 0:
+        return "structural"
+    if not bool(np.isfinite(chw).all()):
+        return "nonfinite_source"
+    return None
+
+
 def _counts_worker(task):
-    zxe.reset_reproject_path_stats()
+    zxe.reset_reproject_path_stats()  # EVERY task, before any route is chosen
     (decode_fn, f, bbox_wcs_header, bbox_shape) = task
     t0 = time.perf_counter()
     chw = _decode_to_chw(decode_fn, f)
     t1 = time.perf_counter()
-    rgb, geom = zxe.reproject_cropped(chw, f.wcs(), WCS(bbox_wcs_header), tuple(bbox_shape))
-    t2 = time.perf_counter()
-    b = prepare_canonical_inputs([rgb], [geom])
-    t3 = time.perf_counter()
     area = int(bbox_shape[0]) * int(bbox_shape[1])
+    shape_hw = (int(bbox_shape[0]), int(bbox_shape[1]))
+    src_wcs = f.wcs()
+    patch_wcs = WCS(bbox_wcs_header)
+
+    route = "legacy"
+    fallback_reason = "switch_off"
+    if _counts_geometric_enabled():
+        fallback_reason = _counts_geometric_gate_reason(chw, src_wcs, patch_wcs)
+        if fallback_reason is None:
+            # Catch MASK-STAGE errors only: decode is already done and the
+            # legacy prepare call stays outside this block (never swallowed).
+            count = None
+            mask_error = None
+            t2 = time.perf_counter()
+            try:
+                geom = zxe.geometric_support_mask(
+                    src_wcs, patch_wcs, shape_hw, tuple(chw.shape[1:])
+                )
+                count = int(geom.sum())
+                t3 = time.perf_counter()
+            except Exception as exc:  # noqa: BLE001 - fall back on the SAME bytes
+                mask_error = f"{type(exc).__name__}: {exc}"
+            if mask_error is None:
+                geometric_count_s = t3 - t2
+                return {
+                    "count": count,
+                    "decode_s": t1 - t0,
+                    "reproject_s": geometric_count_s,
+                    "prepare_s": 0.0,
+                    "bbox_area": area,
+                    # Logical legacy RGB domain: KEPT so existing consumers
+                    # (bytes_lifted, GUI lines) keep their historical meaning.
+                    "bytes_reprojected": int(area) * 3 * 4,
+                    # Actual ones-route interpolation output (float64 plane).
+                    "bytes_reprojected_actual": int(area) * 8,
+                    "logical_RGB_bytes": int(area) * 3 * 4,
+                    # RGB output planes the legacy route would materialise but
+                    # this route does not (logical accounting only).
+                    "bytes_rgb_avoided": int(area) * 3 * 4,
+                    "actual_counts_bytes": int(area) * 8
+                    + int(chw.shape[1]) * int(chw.shape[2]) * 8,
+                    "rss_kib": _rss_kib(),
+                    # Native RGB reprojection did NOT run on this route, so the
+                    # accumulator is correctly empty (never forged fast_calls).
+                    "reproject": zxe.get_reproject_path_stats().to_dict(),
+                    "count_route": "geometric",
+                    "count_fallback_reason": None,
+                    "count_geometric_eligible": True,
+                    "geometric_count_s": geometric_count_s,
+                }
+            route = "fallback_after_mask_error"
+            fallback_reason = mask_error
+
+    t2 = time.perf_counter()
+    rgb, geom = zxe.reproject_cropped(chw, src_wcs, patch_wcs, shape_hw)
+    t3 = time.perf_counter()
+    b = prepare_canonical_inputs([rgb], [geom])
+    t4 = time.perf_counter()
     return {
         "count": int(b.frame_valid_counts[0]),
         "decode_s": t1 - t0,
-        "reproject_s": t2 - t1,
-        "prepare_s": t3 - t2,
+        "reproject_s": t3 - t2,
+        "prepare_s": t4 - t3,
         "bbox_area": area,
         "bytes_reprojected": int(area) * 3 * 4,
+        "bytes_reprojected_actual": int(area) * 3 * 4,
+        "logical_RGB_bytes": int(area) * 3 * 4,
+        "bytes_rgb_avoided": 0,
+        "actual_counts_bytes": int(area) * 3 * 4,
         "rss_kib": _rss_kib(),
         "reproject": zxe.get_reproject_path_stats().to_dict(),
+        "count_route": route,
+        "count_fallback_reason": fallback_reason,
+        "count_geometric_eligible": False,
+        "geometric_count_s": None,
     }
 
 
@@ -2645,6 +2753,33 @@ def _gauge_instrumentation(
     counts_reproject = _col(count_results, "reproject_s")
     counts_area = _col(count_results, "bbox_area")
     counts_bytes = sum(int(r.get("bytes_reprojected", 0)) for r in count_results)
+    # ZM-PHOTO-2A: honest logical-vs-actual counters. ``bytes_reprojected`` keeps
+    # its historical LOGICAL 3-channel RGB-domain meaning (so ``bytes_lifted``
+    # and its consumers do not change); the actual counts-route bytes and the
+    # RGB planes it avoids are reported separately, never as a fake RGB run.
+    counts_bytes_actual = sum(
+        int(r.get("bytes_reprojected_actual", r.get("bytes_reprojected", 0)))
+        for r in count_results
+    )
+    counts_logical_rgb = sum(
+        int(r.get("logical_RGB_bytes", 0)) for r in count_results
+    )
+    counts_rgb_avoided = sum(
+        int(r.get("bytes_rgb_avoided", 0)) for r in count_results
+    )
+    counts_geometric_s = _col(count_results, "geometric_count_s")
+    counts_routes: dict[str, int] = {}
+    counts_fallback_reasons: dict[str, int] = {}
+    for r in count_results:
+        _r = str(r.get("count_route", "unknown"))
+        counts_routes[_r] = counts_routes.get(_r, 0) + 1
+        _reason = r.get("count_fallback_reason")
+        if _reason is not None:
+            # Additive histogram of the per-frame gate/mask-error reason. The
+            # historical per-frame string is used as the key; no traceback or
+            # array is retained here (the worker already stores only a string).
+            _key = str(_reason)
+            counts_fallback_reasons[_key] = counts_fallback_reasons.get(_key, 0) + 1
 
     pairs_reproject = _col(pair_results, "reproject_s")
     pairs_normalize = _col(pair_results, "normalize_s")
@@ -2683,6 +2818,13 @@ def _gauge_instrumentation(
             "reproject_s": _dist_stats(counts_reproject),
             "bbox_area_px": _dist_stats(counts_area),
             "bytes_reprojected": int(counts_bytes),
+            "bytes_reprojected_actual": int(counts_bytes_actual),
+            "logical_RGB_bytes": int(counts_logical_rgb),
+            "bytes_rgb_avoided": int(counts_rgb_avoided),
+            "routes": dict(sorted(counts_routes.items())),
+            "fallback_reasons": dict(sorted(counts_fallback_reasons.items())),
+            "geometric_frames": int(counts_routes.get("geometric", 0)),
+            "geometric_count_s": _dist_stats(counts_geometric_s),
             "rss_kib_max": max(worker_rss) if worker_rss else None,
         },
         "pairs": {

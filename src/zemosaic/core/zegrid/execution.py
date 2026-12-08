@@ -311,6 +311,73 @@ def _compute_pixel_in(
     return np.stack([yi, xi])
 
 
+def geometric_coords(
+    cropped_wcs: WCS,
+    patch_wcs: WCS,
+    patch_shape_hw: tuple[int, int],
+    src_shape_hw: tuple[int, int],
+    window=None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Output->source coordinates plus the product border/reset mask.
+
+    SINGLE SOURCE OF TRUTH for the coordinate stage shared by the RGB fast path
+    (:func:`reproject_cropped_fast`) and the counts-only geometric support
+    (:func:`geometric_support_mask`): same ``_compute_pixel_in`` arguments, same
+    ``warnings`` suppression, same ``_clip_coords`` and the same ``reset`` bound
+    rule (``< -0.5`` / ``> shape - 0.5``). Keeping one implementation prevents
+    the counts branch from silently diverging if the fast path evolves.
+
+    Returns ``(coords, reset)`` where ``coords`` is float64 ``(2, H*W)`` (the
+    exact ``map_coordinates`` convention) and ``reset`` is a bool ``(H*W,)``
+    mask of output pixels whose source coordinate falls outside the valid band.
+    """
+    with warnings.catch_warnings():
+        # Match the pre-R21 path, which silenced ``reproject_interp`` warnings
+        # (e.g. TAN-singularity coordinate warnings).
+        warnings.simplefilter("ignore")
+        coords = _compute_pixel_in(cropped_wcs, patch_wcs, patch_shape_hw, window)
+    coords = _clip_coords(src_shape_hw, coords)
+    reset = np.zeros(coords.shape[1], dtype=bool)
+    for i in range(coords.shape[0]):
+        reset |= coords[i] < -0.5
+        reset |= coords[i] > src_shape_hw[i] - 0.5
+    return coords, reset
+
+
+def geometric_support_mask(
+    cropped_wcs: WCS,
+    patch_wcs: WCS,
+    patch_shape_hw: tuple[int, int],
+    src_shape_hw: tuple[int, int],
+    window=None,
+) -> np.ndarray:
+    """Counts-only geometric support mask for a FINITE source (H1b).
+
+    Reuses :func:`geometric_coords` (the exact fast-path coordinate/clip/reset
+    stage) and interpolates a float64 ONES plane with the SAME scipy constants
+    (``order=1, mode="constant", cval=NaN``). For a finite source the NaN set of
+    ``map_coordinates`` is determined by the coordinates and the source shape,
+    not by the values, so this mask reproduces the fast path's ``geom`` exactly
+    while avoiding the 3-channel float64 source, the RGB output and the
+    canonical prepare. The CALLER owns the finite-source/plain-TAN/structural
+    domain gates; this helper performs no such gate and never decodes.
+
+    NOT used by :func:`reproject_cropped_fast` (the RGB path still interpolates
+    its three channels; calling this helper there would add a fourth map).
+    """
+    y0, y1, x0, x1 = _window_rect(patch_shape_hw, window)
+    out_shape = (y1 - y0, x1 - x0)
+    coords, reset = geometric_coords(
+        cropped_wcs, patch_wcs, patch_shape_hw, src_shape_hw, window
+    )
+    ones = np.ones((int(src_shape_hw[0]), int(src_shape_hw[1])), dtype=np.float64)
+    values = _scipy_map_coordinates(
+        ones, coords, order=1, mode="constant", cval=np.nan
+    )
+    values[reset] = np.nan
+    return ~np.isnan(values.reshape(out_shape))
+
+
 def reproject_cropped_fast(
     cropped_chw: np.ndarray,
     cropped_wcs: WCS,
@@ -331,18 +398,9 @@ def reproject_cropped_fast(
     # interpolates into a float64 output array, and the float32->float64 upcast
     # is lossless, so feeding float64 to ``map_coordinates`` reproduces it.
     src = np.ascontiguousarray(cropped_chw, dtype=np.float64)  # (C, H_in, W_in)
-    with warnings.catch_warnings():
-        # Match the pre-R21 path, which silenced ``reproject_interp`` warnings
-        # (e.g. TAN-singularity coordinate warnings).
-        warnings.simplefilter("ignore")
-        coords = _compute_pixel_in(
-            cropped_wcs, patch_wcs, patch_shape_hw, window
-        )
-    coords = _clip_coords(src.shape[1:], coords)
-    reset = np.zeros(coords.shape[1], dtype=bool)
-    for i in range(coords.shape[0]):
-        reset |= coords[i] < -0.5
-        reset |= coords[i] > src.shape[1 + i] - 0.5
+    coords, reset = geometric_coords(
+        cropped_wcs, patch_wcs, patch_shape_hw, src.shape[1:], window
+    )
 
     out = np.empty((h, w, c), dtype=np.float32)
     geom: np.ndarray | None = None
