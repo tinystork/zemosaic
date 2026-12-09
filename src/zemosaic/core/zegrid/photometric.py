@@ -630,6 +630,14 @@ _GAUGE_R_FULL = None
 #: pairs owner. Set by the pairs initializer, so a pure-CPU run reads no extra
 #: clock and its per-pair receipts keep their EXACT historical shape.
 _GAUGE_PAIR_PROFILE = False
+#: ZM-PHOTO-WCS-P0 diagnostics gate (default OFF): True only for a DEBUG-
+#: instrumented run (GUI logging DEBUG / the existing deep-telemetry switch,
+#: transported by the caller). It is RUN-SCOPED module state, re-armed per run
+#: exactly like P3 because a pooled worker keeps its last value.
+_GAUGE_WCS_PROFILE = False
+#: Counts sibling of ``_GAUGE_WCS_PROFILE`` (the counts pool has its own
+#: initializer). Default OFF => the counts worker reads no extra clock.
+_GAUGE_COUNTS_PROFILE = False
 _GAUGE_R_SUP = None
 
 # Filenames for the memmapped reference planes written to the gauge cache dir.
@@ -750,6 +758,1013 @@ def _dist_summary(values) -> dict:
         "p95": round(float(np.percentile(arr, 95)), 6),
         "max": round(float(arr.max()), 6),
     }
+
+
+# ---------------------------------------------------------------------------
+# ZM-PHOTO-WCS-P0 — PASSIVE WCS cost + geometry-identity diagnostic (DEBUG)
+# ---------------------------------------------------------------------------
+#
+# Bounded, DEBUG-activated observation ONLY. Every value below is a clock read
+# around an EXISTING call, a copy of an already-computed scalar, or a digest of
+# an ALREADY-BUILT Astropy WCS representation. Nothing here is consulted by
+# planning/admission/execution, no WCS call/order changes and no coordinate is
+# cached or reused. A run that does not opt in pays no clock, no hash, and
+# publishes no new receipt/manifest key.
+#
+# The question it answers: on THIS run, where does coordinate computation time
+# go (grid / astropy pixel_to_pixel / pack / clip / reset), and is the EXACT
+# same coordinate transform recomputed between the counts and pairs phases?
+#
+# MEMORY is FIXED BY HARD CAPS, never by the frame count: identity events are
+# packed (8-byte uint64 key + 1-byte phase bits) in preallocated arrays capped
+# at ``_IDENTITY_MAX_EVENTS`` per family (~1.8 MiB for two families at 100k);
+# each (route bucket, stage key) keeps exact count/sum/min/max plus a fixed
+# 256-value reservoir (~0.2 MiB worst case) for APPROXIMATE median/p95. At the
+# 20k-frame target (~40k events/family) the repeat and cross-phase counts are
+# therefore EXACT; beyond the cap only dropped-event counts are kept and the
+# repeat counts are explicitly a LOWER BOUND.
+
+#: Sub-phases of ``execution.geometric_coords`` (each measured inside the same
+#: already-existing call, in this order). ``wcs_coords_s`` remains the outer
+#: total; ``residual_s`` is the DERIVED signed remainder.
+_WCS_STAGE_KEYS = (
+    "grid_build_s", "pixel_transform_s", "coords_pack_s",
+    "coords_clip_s", "reset_mask_s",
+)
+
+#: Allowlisted per-route durations aggregated from the receipts (fixed output
+#: size; a key with no sample reports ``n = 0`` and null statistics, never 0 s).
+_WCS_AGG_KEYS = (
+    "src_f64_s",
+    *_WCS_STAGE_KEYS,
+    "wcs_coords_s",
+    "residual_s",
+    "wcs_setup_s",
+    "eligible_gate_s",
+    "map_s",
+    "post_s",
+    "ones_alloc_s",
+    "ones_map_s",
+    "ones_mask_s",
+    "count_sum_s",
+    "total_s",
+    "route_total_s",
+)
+
+#: Route buckets are FIXED (six), so the aggregate cannot grow with the run.
+_WCS_ROUTE_BUCKETS = (
+    "counts:geometric",
+    "counts:legacy",
+    "counts:fallback_after_mask_error",
+    "pairs:cpu",
+    "pairs:gpu",
+    "pairs:cpu_fallback",
+)
+
+#: Hard cap of RETAINED identity EVENTS per family (transform / destination
+#: grid), not of "distinct keys". A 20k-frame gauge emits ~40k transform events
+#: and ~40k grid events, so 100k events keeps EVERY event of a 20k-frame run and
+#: therefore keeps the repeat/cross-phase counts EXACT at the target size. The
+#: representation is packed (uint64 key + uint8 phase); no per-key dict/set is
+#: kept. Beyond the cap extra events are counted in ``dropped_events`` and NO
+#: claim is extrapolated from them.
+_IDENTITY_MAX_EVENTS = 100_000
+_IDENTITY_TOP_K = 8
+#: Fixed reservoir size per (route bucket, stage key) used ONLY for the
+#: approximate median/p95. Count/sum/min/max stay EXACT; memory is O(1).
+_STAGE_RESERVOIR = 256
+
+
+def _cpu_times_snapshot() -> dict | None:
+    """Best-effort process/children CPU-time snapshot (POSIX ``os.times``).
+
+    ``parent_cpu_s`` is EXACT process CPU time. ``children_cpu_s`` is the CPU of
+    children this process has already reaped; it is NOT the parent's own CPU and
+    NOT elapsed time. On Windows ``os.times()`` leaves the children fields at 0,
+    so a 0 there would be a FABRICATED zero: the children figure is reported as
+    ``None`` with an explicit reason instead. Unavailable snapshot -> ``None``.
+    """
+    try:
+        t = os.times()
+    except Exception:  # noqa: BLE001 - observation only
+        return None
+    parent = float(t.user) + float(t.system)
+    if sys.platform == "win32":
+        return {
+            "parent_cpu_s": parent,
+            "children_cpu_s": None,
+            "children_cpu_unavailable_reason": "unavailable_on_windows",
+        }
+    return {
+        "parent_cpu_s": parent,
+        "children_cpu_s": float(t.children_user) + float(t.children_system),
+        "children_cpu_unavailable_reason": None,
+    }
+
+
+def _cpu_delta(start, end) -> dict:
+    """Delta of two :func:`_cpu_times_snapshot` values (``None`` if unavailable)."""
+    if not (isinstance(start, dict) and isinstance(end, dict)):
+        return {"parent_cpu_s": None, "children_cpu_s": None,
+                "children_cpu_unavailable_reason": "no_snapshot"}
+    out = {"parent_cpu_s": None, "children_cpu_s": None,
+           "children_cpu_unavailable_reason": None}
+    try:
+        out["parent_cpu_s"] = round(
+            float(end["parent_cpu_s"]) - float(start["parent_cpu_s"]), 6)
+    except Exception:  # noqa: BLE001
+        pass
+    start_children = start.get("children_cpu_s")
+    end_children = end.get("children_cpu_s")
+    if start_children is None or end_children is None:
+        out["children_cpu_unavailable_reason"] = (
+            end.get("children_cpu_unavailable_reason")
+            or start.get("children_cpu_unavailable_reason")
+            or "unavailable"
+        )
+    else:
+        try:
+            out["children_cpu_s"] = round(
+                float(end_children) - float(start_children), 6)
+        except Exception:  # noqa: BLE001
+            out["children_cpu_unavailable_reason"] = "unavailable"
+    return out
+
+
+def _wcs_repr_digest(w) -> tuple[str, bool, str | None]:
+    """Conservative digest of the EXACT Astropy WCS representation.
+
+    Returns ``(digest, complete, reason)``. ``complete`` is **False** whenever
+    a representation component could not be read. The digest is still built
+    (with a stable ``?`` marker) but an INCOMPLETE digest MUST NOT be compared
+    with another one: two different transforms that both failed the same
+    attribute would otherwise collide. The aggregate excludes incomplete
+    identities from every repeat/cross-phase claim and reports them as
+    ``partial_events`` with a bounded reason token.
+
+    Mathematically similar WCS entered through DIFFERENT inputs get DIFFERENT
+    digests ON PURPOSE (CD tagged distinctly from PC+CDELT; SIP/PV/distortion
+    tables included verbatim). This is an identity, never a similarity metric.
+    """
+    parts: list[bytes] = []
+    complete = True
+    reason: str | None = None
+
+    def _fail(token: str) -> None:
+        nonlocal complete, reason
+        complete = False
+        if reason is None:
+            reason = token
+
+    try:
+        parts.append(b"ndim=%d" % int(w.pixel_n_dim))
+    except Exception:  # noqa: BLE001
+        _fail("pixel_n_dim")
+        parts.append(b"ndim=?")
+    wcs = getattr(w, "wcs", None)
+    if wcs is None:
+        _fail("wcs")
+    else:
+        for name in ("ctype", "cunit", "radesys", "equinox"):
+            try:
+                val = getattr(wcs, name, None)
+                if isinstance(val, (list, tuple)):
+                    parts.append(
+                        name.encode() + b"=" +
+                        b",".join(str(v).encode() for v in val)
+                    )
+                elif val is not None:
+                    parts.append(name.encode() + b"=" + str(val).encode())
+            except Exception:  # noqa: BLE001
+                _fail(name)
+                parts.append(name.encode() + b"=?")
+        for name in ("crpix", "crval"):
+            try:
+                arr = np.asarray(getattr(wcs, name), dtype=np.float64)
+                parts.append(name.encode() + arr.tobytes())
+            except Exception:  # noqa: BLE001
+                _fail(name)
+                parts.append(name.encode() + b"=?")
+        try:
+            if bool(wcs.has_cd()):
+                # CD vs PC+CDELT are tagged DISTINCTLY on purpose. CDELT is
+                # not read here when a CD matrix is present (astropy would
+                # warn that it is ignored) and is part of the PC branch.
+                parts.append(
+                    b"matrix=cd" +
+                    np.asarray(wcs.cd, dtype=np.float64).tobytes()
+                )
+            else:
+                parts.append(
+                    b"matrix=pc" +
+                    np.asarray(wcs.get_pc(), dtype=np.float64).tobytes()
+                )
+                parts.append(
+                    b"cdelt" +
+                    np.asarray(wcs.cdelt, dtype=np.float64).tobytes()
+                )
+        except Exception:  # noqa: BLE001
+            _fail("matrix")
+            parts.append(b"matrix=?")
+        try:
+            for pv in wcs.get_pv() or ():
+                parts.append(b"pv=" + repr(tuple(pv)).encode())
+        except Exception:  # noqa: BLE001
+            _fail("pv")
+            parts.append(b"pv=?")
+    try:
+        sip = getattr(w, "sip", None)
+        if sip is not None:
+            parts.append(b"sip=1")
+            for att in ("a", "b", "ap", "bp", "crpix"):
+                try:
+                    arr = np.asarray(getattr(sip, att), dtype=np.float64)
+                    parts.append(att.encode() + arr.tobytes())
+                except Exception:  # noqa: BLE001
+                    _fail("sip:" + att)
+                    parts.append(att.encode() + b"=?")
+    except Exception:  # noqa: BLE001
+        _fail("sip")
+        parts.append(b"sip=?")
+    try:
+        parts.append(
+            b"distortion=%d" % int(bool(getattr(w, "has_distortion", False)))
+        )
+        for att in ("cpdis1", "cpdis2", "det2im1", "det2im2"):
+            d = getattr(w, att, None)
+            if d is not None:
+                try:
+                    arr = np.asarray(getattr(d, "data"), dtype=np.float64)
+                    parts.append(att.encode() + arr.tobytes())
+                except Exception:  # noqa: BLE001
+                    _fail("distortion:" + att)
+                    parts.append(att.encode() + b"=?")
+    except Exception:  # noqa: BLE001
+        _fail("distortion")
+        parts.append(b"distortion=?")
+    digest = hashlib.sha1(b"\x1f".join(parts)).hexdigest()[:16]
+    return digest, complete, reason
+
+
+def _wcs_identity(
+    *,
+    phase: str,
+    interp: str,
+    coord_path: str,
+    attempt: str,
+    frame_id,
+    source_wcs,
+    patch_wcs,
+    src_shape,
+    out_shape,
+    window=None,
+) -> dict:
+    """Compact conservative identity of ONE computed coordinate transform.
+
+    Included in the transform key: the source WCS representation digest, the
+    destination WCS representation digest, both shapes, the output window, the
+    coordinate PATH that produced the numbers, and a HASHED frame/contributor
+    reference (never a raw path). ``phase``/``interp``/``attempt`` are metadata,
+    NOT key material, so an identical transform recomputed by Counts and Pairs
+    can be SEEN as repeated — while two different astropy paths can never
+    collide.
+
+    ``partial`` is True when either WCS digest could not be read completely;
+    such an identity is NEVER used for a repeat/cross-phase claim (see
+    :func:`_wcs_repr_digest` and :class:`_PackedIdentityCounter`).
+    """
+    src_digest, src_ok, src_reason = _wcs_repr_digest(source_wcs)
+    dst_digest, dst_ok, dst_reason = _wcs_repr_digest(patch_wcs)
+    partial = not (src_ok and dst_ok)
+    partial_reason = src_reason if not src_ok else dst_reason
+    src_shape = [int(src_shape[0]), int(src_shape[1])]
+    out_shape = [int(out_shape[0]), int(out_shape[1])]
+    win = None if window is None else [int(v) for v in window]
+    frame_ref = hashlib.sha1(str(frame_id).encode()).hexdigest()[:12]
+    transform_payload = b"\x1f".join([
+        b"frame=" + frame_ref.encode(),
+        b"src=" + src_digest.encode() + b":" + repr(tuple(src_shape)).encode(),
+        b"dst=" + dst_digest.encode() + b":" + repr(tuple(out_shape)).encode(),
+        b"win=" + repr(tuple(win) if win else None).encode(),
+        b"path=" + str(coord_path).encode(),
+    ])
+    grid_payload = b"\x1f".join([
+        b"dst=" + dst_digest.encode(),
+        b"shape=" + repr(tuple(out_shape)).encode(),
+        b"win=" + repr(tuple(win) if win else None).encode(),
+    ])
+    return {
+        "phase": str(phase),
+        "interp": str(interp),
+        "coord_path": str(coord_path),
+        "attempt": str(attempt),
+        "frame_ref": frame_ref,
+        "src_shape": src_shape,
+        "out_shape": out_shape,
+        "window": win,
+        "source_digest": src_digest,
+        "dest_digest": dst_digest,
+        "partial": bool(partial),
+        "partial_reason": partial_reason,
+        "transform_key": hashlib.sha1(transform_payload).hexdigest()[:16],
+        "destination_grid_key": hashlib.sha1(grid_payload).hexdigest()[:16],
+    }
+
+
+def _is_comparable_identity_key(value) -> bool:
+    """True only for a value that fits the packed ``uint64`` key exactly.
+
+    Malformed / negative / wider-than-64-bit keys are NOT comparable and must
+    be excluded from every repeat claim (see ``_PackedIdentityCounter.add``).
+    """
+    try:
+        key_int = int(str(value), 16)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return 0 <= key_int <= 0xFFFFFFFFFFFFFFFF
+
+
+class _PackedIdentityCounter:
+    """EXACT identity-event counter in packed arrays (fixed, small memory).
+
+    One event per identity block: 8-byte uint64 key + 1-byte phase bits, in
+    PREALLOCATED arrays of ``max_events``. No per-key dict, no set, no string.
+    Exact duplicate and cross-phase counts are obtained by sorting the retained
+    keys; memory is therefore ``9 * max_events`` bytes (plus one int64 argsort
+    index, ~8 * retained events, transient) — ~0.7 MiB for the ~40k events of a
+    20k-frame gauge and ~1.8 MiB at the 100k cap.
+
+    Beyond ``max_events`` extra events are counted in ``dropped_events`` and no
+    repeat rate is extrapolated from them. ``partial_events`` counts every event
+    whose identity cannot be compared EXACTLY — unreadable WCS representation,
+    malformed / negative / wider-than-64-bit key, or a store failure. Such
+    events are NEVER compared and NEVER abort the aggregation.
+    """
+
+    PHASE_BITS = {"counts": 0x01, "pairs": 0x02}
+
+    def __init__(self, max_events: int = _IDENTITY_MAX_EVENTS) -> None:
+        self._max = int(max_events)
+        self._keys = np.empty(self._max, dtype=np.uint64)
+        self._phase = np.empty(self._max, dtype=np.uint8)
+        self._n = 0
+        self.total_events = 0
+        self.dropped_events = 0
+        self.partial_events = 0
+
+    def add(self, key_hex, phase: str, *, partial: bool = False) -> None:
+        self.total_events += 1
+        if partial:
+            self.partial_events += 1
+            return
+        if self._n >= self._max:
+            self.dropped_events += 1
+            return
+        # Malformed / negative / wider-than-64-bit keys are NOT comparable:
+        # count them as partial (never compare, never abort). ``np.uint64``
+        # raises ``OverflowError`` for negatives and >64-bit values, so the
+        # range is validated BEFORE the store and the store is guarded too.
+        try:
+            key_int = int(str(key_hex), 16)
+            if key_int < 0 or key_int > 0xFFFFFFFFFFFFFFFF:
+                raise ValueError("identity key outside uint64")
+        except (TypeError, ValueError, OverflowError):
+            self.partial_events += 1
+            return
+        try:
+            self._keys[self._n] = np.uint64(key_int)
+            self._phase[self._n] = np.uint8(
+                self.PHASE_BITS.get(str(phase), 0x00)
+            )
+        except (OverflowError, ValueError):
+            self.partial_events += 1
+            return
+        self._n += 1
+
+    @property
+    def retained_events(self) -> int:
+        return int(self._n)
+
+    def array_bytes(self) -> int:
+        return int(self._keys.nbytes + self._phase.nbytes)
+
+    def summary(self, top_k: int = _IDENTITY_TOP_K) -> dict:
+        n = int(self._n)
+        if n == 0:
+            return {
+                "retained_events": 0,
+                "total_events": int(self.total_events),
+                "distinct_retained": 0,
+                "repeated_keys": 0,
+                "repeated_events": 0,
+                "cross_phase_keys": 0,
+                "dropped_events": int(self.dropped_events),
+                "partial_events": int(self.partial_events),
+                "top_keys": [],
+                "array_bytes": self.array_bytes(),
+                "max_events": int(self._max),
+                "repeats_lower_bound": bool(self.dropped_events),
+            }
+        keys = self._keys[:n]
+        phase = self._phase[:n]
+        order = np.argsort(keys, kind="stable")
+        sk = keys[order]
+        sp = phase[order]
+        starts = np.flatnonzero(np.r_[True, sk[1:] != sk[:-1]])
+        ends = np.r_[starts[1:], n]
+        counts = ends - starts
+        phase_or = np.bitwise_or.reduceat(sp, starts)
+        repeated = counts > 1
+        cross = repeated & ((phase_or & 0x03) == 0x03)
+        rep_idx = np.flatnonzero(repeated)
+        # deterministic top-K: count desc, then key asc
+        if rep_idx.size:
+            rep_counts = counts[rep_idx]
+            rep_keys = sk[starts[rep_idx]]
+            rep_order = np.lexsort((rep_keys, -rep_counts))
+            rep_idx = rep_idx[rep_order][:top_k]
+        top = []
+        for i in rep_idx:
+            bits = int(phase_or[i])
+            top.append({
+                "key": format(int(sk[starts[i]]), "016x"),
+                "count": int(counts[i]),
+                "phase_bits": bits,
+                "phases": [
+                    name for name, bit in (("counts", 0x01), ("pairs", 0x02))
+                    if bits & bit
+                ],
+            })
+        return {
+            "retained_events": n,
+            "total_events": int(self.total_events),
+            "distinct_retained": int(starts.size),
+            "repeated_keys": int(repeated.sum()),
+            "repeated_events": int(counts[repeated].sum()),
+            "cross_phase_keys": int(cross.sum()),
+            "dropped_events": int(self.dropped_events),
+            "partial_events": int(self.partial_events),
+            "top_keys": top,
+            "array_bytes": self.array_bytes(),
+            "max_events": int(self._max),
+            "repeats_lower_bound": bool(self.dropped_events),
+        }
+
+
+class _StageAccumulator:
+    """Exact count/sum/min/max + APPROXIMATE median/p95 from a fixed reservoir.
+
+    Memory is O(1) per (bucket, stage key): one preallocated float64 reservoir
+    of ``_STAGE_RESERVOIR`` values. The quantiles are explicitly labelled
+    approximate; count/sum/min/max are exact. The reservoir uses a seeded RNG,
+    so a recording is reproducible for the same event order.
+    """
+
+    __slots__ = ("n", "total", "minimum", "maximum", "_res", "_rng")
+
+    def __init__(self, rng) -> None:
+        self.n = 0
+        self.total = 0.0
+        self.minimum = None
+        self.maximum = None
+        self._res = np.empty(_STAGE_RESERVOIR, dtype=np.float64)
+        self._rng = rng
+
+    def add(self, value) -> None:
+        v = float(value)
+        self.n += 1
+        self.total += v
+        if self.minimum is None or v < self.minimum:
+            self.minimum = v
+        if self.maximum is None or v > self.maximum:
+            self.maximum = v
+        if self.n <= _STAGE_RESERVOIR:
+            self._res[self.n - 1] = v
+        else:
+            j = int(self._rng.integers(0, self.n))
+            if j < _STAGE_RESERVOIR:
+                self._res[j] = v
+
+    def reservoir_bytes(self) -> int:
+        return int(self._res.nbytes)
+
+    def summary(self) -> dict:
+        if self.n == 0:
+            return {
+                "n": 0, "sum": None, "min": None, "max": None, "mean": None,
+                "median_approx": None, "p95_approx": None,
+                "quantiles": "none",
+            }
+        k = min(self.n, _STAGE_RESERVOIR)
+        sample = self._res[:k]
+        return {
+            "n": int(self.n),
+            "sum": round(float(self.total), 6),
+            "min": round(float(self.minimum), 9),
+            "max": round(float(self.maximum), 9),
+            "mean": round(float(self.total) / float(self.n), 9),
+            "median_approx": round(float(np.median(sample)), 6),
+            "p95_approx": round(float(np.percentile(sample, 95)), 6),
+            "quantiles": "approximate_reservoir",
+            "reservoir": int(k),
+        }
+
+
+def _aggregate_wcs_diagnostic(
+    count_results,
+    pair_results,
+    *,
+    counts_meta,
+    pairs_meta,
+    n: int,
+    wall_s,
+    phase_cpu: dict,
+    gpu_requested: bool,
+    wcs_profile: bool,
+    reference_wall_s=None,
+) -> dict:
+    """ONE bounded, self-labelled summary of the WCS diagnostic.
+
+    Memory is FIXED BY THE CAPS, not by the frame count:
+    * identity = packed uint64 key + uint8 phase per event, 100k events max per
+      family (a 20k-frame gauge emits ~40k per family, so its repeat AND
+      cross-phase counts are exact);
+    * stage distributions = exact count/sum/min/max plus a 256-value reservoir
+      per (route bucket, stage key) for APPROXIMATE median/p95.
+
+    Durations are HOST ``time.perf_counter`` wall from the reporting (worker)
+    process and are SUMMED over tasks/workers: a value above the phase wall is
+    concurrency, never a per-core cost. ``process_cpu`` is ``os.times`` CPU, a
+    different quantity from elapsed wall and labelled as such.
+    """
+    rng = np.random.default_rng(0x5EED2026)
+    accum: dict = {b: {} for b in _WCS_ROUTE_BUCKETS}
+    availability = {
+        b: {"available": 0, "unavailable": 0, "reasons": {}}
+        for b in _WCS_ROUTE_BUCKETS
+    }
+    coord_px = {b: 0 for b in _WCS_ROUTE_BUCKETS}
+    logical = {b: {"coord_bytes": 0, "grid_temp_bytes": 0, "pack_bytes": 0}
+               for b in _WCS_ROUTE_BUCKETS}
+    transform_keys = _PackedIdentityCounter()
+    grid_keys = _PackedIdentityCounter()
+    partial_events = 0
+    partial_reasons: dict = {}
+
+    def _note_partial(identity) -> None:
+        nonlocal partial_events
+        partial_events += 1
+        reason = str(identity.get("partial_reason") or "unknown")
+        partial_reasons[reason] = partial_reasons.get(reason, 0) + 1
+
+    def _collect(block, bucket) -> None:
+        nonlocal partial_events
+        if not isinstance(block, dict):
+            return
+        avail = bool(block.get("stages_available"))
+        if avail:
+            availability[bucket]["available"] += 1
+        else:
+            availability[bucket]["unavailable"] += 1
+            reason = str(block.get("stages_unavailable_reason") or "not_measured")
+            reasons = availability[bucket]["reasons"]
+            reasons[reason] = reasons.get(reason, 0) + 1
+        bucket_acc = accum[bucket]
+        for key in _WCS_AGG_KEYS:
+            val = block.get(key)
+            if val is None:
+                continue
+            try:
+                acc = bucket_acc.get(key)
+                if acc is None:
+                    acc = _StageAccumulator(rng)
+                    bucket_acc[key] = acc
+                acc.add(val)
+            except (TypeError, ValueError):
+                continue
+        # Denominator and logical-byte accounting cover the SAME blocks that
+        # reported a complete coordinate measurement, so a failed GPU attempt
+        # (or a reproject_interp fallback) can never inflate the pixel count of
+        # a numerator it does not contribute to.
+        if avail:
+            try:
+                out_shape = block.get("out_shape") or ()
+                if len(out_shape) == 2:
+                    px = int(out_shape[0]) * int(out_shape[1])
+                    coord_px[bucket] += px
+                    logical[bucket]["coord_bytes"] += 16 * px
+                    logical[bucket]["grid_temp_bytes"] += 16 * px
+                    logical[bucket]["pack_bytes"] += 16 * px
+            except Exception:  # noqa: BLE001
+                pass
+        identity = block.get("identity")
+        if isinstance(identity, dict):
+            if identity.get("partial"):
+                _note_partial(identity)
+            else:
+                transform_key = identity.get("transform_key")
+                grid_key = identity.get("destination_grid_key")
+                # A key that cannot be represented EXACTLY makes the WHOLE
+                # identity non-comparable: exclude it from BOTH families and
+                # count it once (never compare it, never abort the run).
+                if not (
+                    _is_comparable_identity_key(transform_key)
+                    and _is_comparable_identity_key(grid_key)
+                ):
+                    partial_events += 1
+                    partial_reasons["malformed_key"] = (
+                        partial_reasons.get("malformed_key", 0) + 1)
+                else:
+                    transform_keys.add(transform_key, identity.get("phase"))
+                    grid_keys.add(grid_key, identity.get("phase"))
+
+    counts_routes: dict[str, int] = {}
+    for r in count_results:
+        detail = r.get("wcs_detail")
+        if not isinstance(detail, dict):
+            continue
+        route = str(detail.get("route") or r.get("count_route") or "unknown")
+        counts_routes[route] = counts_routes.get(route, 0) + 1
+        bucket = {
+            "geometric": "counts:geometric",
+            "legacy": "counts:legacy",
+            "fallback_after_mask_error": "counts:fallback_after_mask_error",
+        }.get(route, "counts:legacy")
+        _collect(detail, bucket)
+
+    pairs_routes: dict[str, int] = {}
+    for r in pair_results:
+        detail = r.get("reproject_detail")
+        if not isinstance(detail, dict):
+            continue
+        groute = str(r.get("gpu_route") or "cpu")
+        pairs_routes[groute] = pairs_routes.get(groute, 0) + 1
+        attempt = detail.get("gpu_attempt")
+        if isinstance(attempt, dict):
+            _collect(attempt, "pairs:gpu")
+        cpu_block = detail.get("cpu_route")
+        if isinstance(cpu_block, dict):
+            bucket = (
+                "pairs:cpu_fallback" if groute.startswith("cpu_fallback")
+                else "pairs:cpu"
+            )
+            _collect(cpu_block, bucket)
+
+    transform_summary = transform_keys.summary()
+    grid_summary = grid_keys.summary()
+
+    # ------------------------------------------------------------------
+    # SECOND PASS: derive the top-K metadata from the receipts that are
+    # already in memory (no per-key set/dict is retained during collection).
+    # ------------------------------------------------------------------
+    def _iter_identities():
+        for r in count_results:
+            detail = r.get("wcs_detail")
+            if isinstance(detail, dict):
+                yield detail.get("identity"), "counts"
+        for r in pair_results:
+            detail = r.get("reproject_detail")
+            if not isinstance(detail, dict):
+                continue
+            for block_name in ("gpu_attempt", "cpu_route"):
+                block = detail.get(block_name)
+                if isinstance(block, dict):
+                    yield block.get("identity"), "pairs"
+
+    def _top_meta(field: str, top_keys: set) -> dict:
+        if not top_keys:
+            return {}
+        meta: dict = {}
+        for identity, phase in _iter_identities():
+            if not isinstance(identity, dict) or identity.get("partial"):
+                continue
+            key = identity.get(field)
+            if key not in top_keys:
+                continue
+            entry = meta.get(key)
+            if entry is None:
+                entry = {
+                    "phases": set(), "interps": set(),
+                    "coord_paths": set(), "attempts": set(),
+                    "sample_frame_ref": identity.get("frame_ref"),
+                }
+                meta[key] = entry
+            entry["phases"].add(str(phase))
+            entry["interps"].add(str(identity.get("interp")))
+            entry["coord_paths"].add(str(identity.get("coord_path")))
+            entry["attempts"].add(str(identity.get("attempt")))
+        return meta
+
+    def _phase_names(bits: int) -> list:
+        names = []
+        if int(bits) & 0x01:
+            names.append("counts")
+        if int(bits) & 0x02:
+            names.append("pairs")
+        return names
+
+    top_transform = {e["key"] for e in transform_summary["top_keys"]}
+    top_grid = {e["key"] for e in grid_summary["top_keys"]}
+    transform_meta = _top_meta("transform_key", top_transform)
+    grid_meta = _top_meta("destination_grid_key", top_grid)
+
+    def _attach_meta(summary: dict, meta: dict) -> dict:
+        for entry in summary["top_keys"]:
+            m = meta.get(entry["key"]) or {}
+            if "phases" not in entry:
+                entry["phases"] = _phase_names(entry.pop("phase_bits", 0))
+            else:
+                entry.pop("phase_bits", None)
+            entry["interps"] = sorted(m.get("interps", ()))
+            entry["coord_paths"] = sorted(m.get("coord_paths", ()))
+            entry["attempts"] = sorted(m.get("attempts", ()))
+            entry["sample_frame_ref"] = m.get("sample_frame_ref")
+        return summary
+
+    _attach_meta(transform_summary, transform_meta)
+    _attach_meta(grid_summary, grid_meta)
+
+    wall = float(wall_s) if wall_s else None
+    phase_out = {}
+    for name in ("counts", "reference", "pairs"):
+        if name == "reference":
+            phase_out[name] = {
+                "wall_s": (round(float(reference_wall_s), 6)
+                           if reference_wall_s is not None else None),
+                "units": 1,
+                "worker_summed_route_total_s": None,
+                "over_wall_ratio": None,
+                "elapsed_host_wall_s": reference_wall_s,
+                "process_cpu": {
+                    **(phase_cpu.get("reference") or {}),
+                    "clock": "os.times (process/children CPU)",
+                },
+                "note": (
+                    "reference selection + full-canvas alignment + reference "
+                    "weighting; this stage has no WCS sub-phase marks"
+                ),
+            }
+            continue
+        meta = counts_meta if name == "counts" else pairs_meta
+        bucket_prefix = "counts:" if name == "counts" else "pairs:"
+        route_total_sum = sum(
+            (acc.total for b in _WCS_ROUTE_BUCKETS if b.startswith(bucket_prefix)
+             for k, acc in accum[b].items() if k == "route_total_s"),
+            0.0,
+        )
+        elapsed = meta.get("seconds") if isinstance(meta, dict) else None
+        phase_out[name] = {
+            "wall_s": elapsed,
+            "units": int(n) if name == "counts" else int(max(n - 1, 0)),
+            "worker_summed_route_total_s": round(float(route_total_sum), 6),
+            "over_wall_ratio": (
+                round(float(route_total_sum) / float(elapsed), 6)
+                if elapsed and float(elapsed) > 0 else None
+            ),
+            "elapsed_host_wall_s": elapsed,
+            "process_cpu": {
+                **(phase_cpu.get(name) or {}),
+                "clock": "os.times (process/children CPU)",
+            },
+        }
+
+    total_px = int(sum(coord_px.values()))
+    total_wcs_coords = sum(
+        (accum[b]["wcs_coords_s"].total if "wcs_coords_s" in accum[b] else 0.0)
+        for b in _WCS_ROUTE_BUCKETS
+    )
+    total_route = sum(
+        (accum[b]["route_total_s"].total if "route_total_s" in accum[b] else 0.0)
+        for b in _WCS_ROUTE_BUCKETS
+    )
+    per_mpx = {
+        "coord_grid_points": total_px,
+        "wcs_coords_s_per_mpx": (
+            round(total_wcs_coords / (total_px / 1e6), 9) if total_px else None
+        ),
+        "route_total_s_per_mpx": (
+            round(total_route / (total_px / 1e6), 9) if total_px else None
+        ),
+        "note": (
+            "coordinate GRID points (output pixels per coordinate computation; "
+            "channels share one transform), not source pixels"
+        ),
+    }
+
+    residual_accs = [
+        accum[b]["residual_s"] for b in _WCS_ROUTE_BUCKETS
+        if "residual_s" in accum[b]
+    ]
+    max_abs_residual = (
+        round(max(max(abs(a.minimum), abs(a.maximum)) for a in residual_accs), 9)
+        if residual_accs else None
+    )
+    n_recon = sum(
+        accum[b]["wcs_coords_s"].n for b in _WCS_ROUTE_BUCKETS
+        if "wcs_coords_s" in accum[b]
+    )
+
+    logical_total = {
+        key: int(sum(logical[b][key] for b in _WCS_ROUTE_BUCKETS))
+        for key in ("coord_bytes", "grid_temp_bytes", "pack_bytes")
+    }
+    rss_max = max(
+        [int(r.get("rss_kib", 0)) for r in list(count_results) + list(pair_results)
+         if int(r.get("rss_kib", 0)) > 0] or [0]
+    )
+
+    stage_res_bytes = int(sum(
+        acc.reservoir_bytes() for b in _WCS_ROUTE_BUCKETS
+        for acc in accum[b].values()
+    ))
+    stage_accumulators = int(sum(len(accum[b]) for b in _WCS_ROUTE_BUCKETS))
+    identity_bytes = int(
+        transform_keys.array_bytes() + grid_keys.array_bytes()
+    )
+
+    def _coverage(summary: dict) -> dict:
+        dropped = int(summary.get("dropped_events") or 0)
+        # Partial identities are family-independent: one unreadable WCS
+        # representation excludes the identity from BOTH counters.
+        partial = int(partial_events)
+        return {
+            "complete": bool(dropped == 0 and partial == 0),
+            "retained_events": int(summary.get("retained_events") or 0),
+            "total_events_seen": int(summary.get("total_events") or 0),
+            "dropped_events": dropped,
+            "partial_events": partial,
+            "repeats_lower_bound": bool(dropped),
+            "note": (
+                "repeat and cross-phase counts are EXACT over retained, "
+                "COMPLETE events. Dropped (over cap) or partial (unreadable WCS "
+                "representation) events are excluded and never extrapolated; if "
+                "dropped_events > 0 the repeat counts are a LOWER BOUND."
+            ),
+        }
+
+    return {
+        "schema": "zegrid-wcs-diagnostic-p0",
+        "passive": True,
+        "debug_activated": bool(wcs_profile),
+        "gpu_requested": bool(gpu_requested),
+        "clocks": {
+            "durations": "host_perf_counter (worker process)",
+            "process_cpu": "os.times (parent + reaped children, where supported)",
+        },
+        "units": {"durations": "seconds", "cpu": "seconds", "bytes": "bytes"},
+        "gauge_wall_s": (round(wall, 6) if wall is not None else None),
+        "routes": {
+            "counts": dict(sorted(counts_routes.items())),
+            "pairs": dict(sorted(pairs_routes.items())),
+            "stages_availability": {
+                b: {
+                    "available": int(availability[b]["available"]),
+                    "unavailable": int(availability[b]["unavailable"]),
+                    "reasons": dict(sorted(availability[b]["reasons"].items())),
+                }
+                for b in _WCS_ROUTE_BUCKETS
+            },
+        },
+        "stages": {
+            b: {
+                k: (
+                    accum[b][k].summary() if k in accum[b]
+                    else {
+                        "n": 0, "sum": None, "min": None, "max": None,
+                        "mean": None, "median_approx": None,
+                        "p95_approx": None, "quantiles": "none",
+                    }
+                )
+                for k in _WCS_AGG_KEYS
+            }
+            for b in _WCS_ROUTE_BUCKETS
+        },
+        "stage_quantiles": (
+            f"approximate reservoir ({_STAGE_RESERVOIR} values, seeded); "
+            "count/sum/min/max are exact"
+        ),
+        "phase": phase_out,
+        "per_million_px": per_mpx,
+        "reconciliation": {
+            "rule": (
+                "wcs_coords_s == grid_build_s + pixel_transform_s + "
+                "coords_pack_s + coords_clip_s + reset_mask_s + residual_s"
+            ),
+            "samples": int(n_recon),
+            "max_abs_residual_s": max_abs_residual,
+            "residual_definition": (
+                "DERIVED: measured outer wcs_coords_s minus the measured "
+                "children; not separately measured, signed on purpose"
+            ),
+            "note": (
+                "only FAST pixel_to_pixel routes have children; a "
+                "reproject_interp fallback reports stages_available=false with "
+                "null statistics, never a fabricated zero"
+            ),
+        },
+        "memory": {
+            **logical_total,
+            "worker_rss_kib_max": (rss_max or None),
+            "diagnostic_structures": {
+                "identity_array_bytes": identity_bytes,
+                "identity_max_events_per_family": int(_IDENTITY_MAX_EVENTS),
+                "stage_reservoir_bytes": stage_res_bytes,
+                "stage_reservoir_capacity_bytes": int(
+                    len(_WCS_ROUTE_BUCKETS) * len(_WCS_AGG_KEYS)
+                    * _STAGE_RESERVOIR * 8),
+                "stage_accumulators": stage_accumulators,
+                "fixed_by_caps": True,
+            },
+            "note": (
+                "logical byte counts are ARRAY SIZES derived from shapes "
+                "(coords 2*N*8, meshgrid x/y 2*N*8, packed stack 2*N*8); "
+                "astropy internal temporaries are not counted. The diagnostic "
+                "structures are fixed by their caps (9 B/event, 100k events per "
+                "identity family; 256 float64 per stage accumulator), NOT by "
+                "the frame count. rss_kib_max is ONE sampled process peak. "
+                "Logical is NOT physical."
+            ),
+        },
+        "identity": {
+            "transform": transform_summary,
+            "destination_grid": grid_summary,
+            "coverage": {
+                "transform": _coverage(transform_summary),
+                "destination_grid": _coverage(grid_summary),
+            },
+            "partial_events": int(partial_events),
+            "partial_reasons": dict(sorted(partial_reasons.items())),
+            "note": (
+                "an identical recorded representation AND coordinate path is a "
+                "CANDIDATE for reuse only: it is not proof of scientific "
+                "equivalence, and nothing here is cached or auto-reused"
+            ),
+        },
+    }
+
+
+def _render_wcs_diagnostic_line(diag) -> str | None:
+    """ONE compact durable line for the run log / emitted log (never per task)."""
+    if not isinstance(diag, dict) or not diag.get("schema"):
+        return None
+    if diag.get("available") is False:
+        return (
+            "[ZEGRID][WCS-PROFILE] unavailable reason="
+            f"{diag.get('reason') or 'unknown'} "
+            "(diagnostic degraded; gauge result and science untouched)"
+        )
+    routes = diag.get("routes") or {}
+    counts = routes.get("counts") or {}
+    pairs = routes.get("pairs") or {}
+    stages = diag.get("stages") or {}
+
+    def _sum(bucket, key):
+        return ((stages.get(bucket) or {}).get(key) or {}).get("sum")
+
+    def _med(bucket, key):
+        block = (stages.get(bucket) or {}).get(key) or {}
+        return block.get("median_approx")
+
+    transform = (diag.get("identity") or {}).get("transform") or {}
+    grid = (diag.get("identity") or {}).get("destination_grid") or {}
+    partial = (diag.get("identity") or {}).get("partial_events") or 0
+    phase = diag.get("phase") or {}
+    perf = diag.get("per_million_px") or {}
+    cpu = ((phase.get("pairs") or {}).get("process_cpu") or {})
+    fast_wcs = sum(
+        float(_sum(b, "wcs_coords_s") or 0.0)
+        for b in _WCS_ROUTE_BUCKETS
+    )
+    return (
+        "[ZEGRID][WCS-PROFILE] routes(counts="
+        + ",".join(f"{k}:{v}" for k, v in sorted(counts.items()))
+        + " pairs="
+        + ",".join(f"{k.split(':')[-1]}:{v}" for k, v in sorted(pairs.items()))
+        + f") wcs_sum_s={_fmt_s(fast_wcs)}"
+        f" split_med(grid={_fmt_s(_med('pairs:cpu', 'grid_build_s'))}"
+        f" px={_fmt_s(_med('pairs:cpu', 'pixel_transform_s'))}"
+        f" pack={_fmt_s(_med('pairs:cpu', 'coords_pack_s'))}"
+        f" clip={_fmt_s(_med('pairs:cpu', 'coords_clip_s'))}"
+        f" reset={_fmt_s(_med('pairs:cpu', 'reset_mask_s'))}"
+        f" resid={_fmt_s(_med('pairs:cpu', 'residual_s'))})"
+        f" setup_s={_fmt_s(_sum('pairs:cpu', 'wcs_setup_s'))}"
+        f" gate_s={_fmt_s(_sum('counts:geometric', 'eligible_gate_s'))}"
+        f" | keys(transform={transform.get('distinct_retained')}"
+        f"/{transform.get('retained_events')}"
+        f" of {transform.get('total_events')}"
+        f" rep={transform.get('repeated_keys')}"
+        f" cross={transform.get('cross_phase_keys')}"
+        f" grid_rep={grid.get('repeated_keys')}"
+        f" partial={partial}"
+        f" dropped={transform.get('dropped_events')}"
+        f"+{grid.get('dropped_events')})"
+        f" wall(counts={_fmt_s((phase.get('counts') or {}).get('wall_s'))}"
+        f" pairs={_fmt_s((phase.get('pairs') or {}).get('wall_s'))})"
+        f" cpu(pairs_parent={_fmt_s(cpu.get('parent_cpu_s'))}"
+        f" children={_fmt_s(cpu.get('children_cpu_s'))})"
+        f" s_per_Mpx={_fmt_s(perf.get('wcs_coords_s_per_mpx'))}"
+        " (host_perf_counter; worker-summed; passive)"
+    )
 
 
 #: Host sub-phases reported by ``execution.reproject_cropped_fast``.
@@ -2119,6 +3134,18 @@ def _aggregate_gpu_routes(pair_results) -> dict:
     return routes
 
 
+def _init_gauge_counts_profile(profile: bool = False) -> None:
+    """Counts-pool initializer: arm the WCS diagnostic for THIS run only.
+
+    Under spawn the child re-imports this module, so a module-global set in the
+    parent would be lost; the initializer is the start-method-agnostic seam
+    (same pattern as the pairs initializer). ``False`` restores the historical
+    counts worker byte for byte.
+    """
+    global _GAUGE_COUNTS_PROFILE
+    _GAUGE_COUNTS_PROFILE = bool(profile)
+
+
 def _init_gauge_reference(ref_dir: str) -> None:
     """Child/parent initializer: memmap the reference planes into the globals.
 
@@ -2131,7 +3158,8 @@ def _init_gauge_reference(ref_dir: str) -> None:
 
 
 def _init_gauge_pair_worker(ref_dir: str, gpu_payload=None,
-                            profile_detail: bool = False) -> None:
+                            profile_detail: bool = False,
+                            wcs_profile: bool = False) -> None:
     """Pairs initializer: the reference planes PLUS the optional GPU client.
 
     ZM-PHOTO-2B (M2): exactly the same initializer as before when
@@ -2145,9 +3173,15 @@ def _init_gauge_pair_worker(ref_dir: str, gpu_payload=None,
     refused), so a GPU-OFF run pays nothing and publishes no
     ``reproject_detail`` key at all — its receipts stay byte-identical to the
     pre-P3 ones.
+
+    ``wcs_profile`` (ZM-PHOTO-WCS-P0, default ``False``) is the DEBUG-scoped
+    sibling that ALSO obtains the WCS diagnostic on a GPU-OFF run. It enables
+    the same ``reproject_detail`` container plus the coordinate sub-phases and
+    the transform identity; without either flag nothing is measured.
     """
-    global _GAUGE_PAIR_PROFILE
+    global _GAUGE_PAIR_PROFILE, _GAUGE_WCS_PROFILE
     _GAUGE_PAIR_PROFILE = bool(profile_detail)
+    _GAUGE_WCS_PROFILE = bool(wcs_profile)
     _init_gauge_reference(ref_dir)
     if gpu_payload is None:
         return
@@ -2268,34 +3302,100 @@ def _counts_geometric_gate_reason(chw, src_wcs, patch_wcs) -> str | None:
 def _counts_worker(task):
     zxe.reset_reproject_path_stats()  # EVERY task, before any route is chosen
     (decode_fn, f, bbox_wcs_header, bbox_shape) = task
+    # ZM-PHOTO-WCS-P0: armed per RUN by the counts initializer; OFF means this
+    # worker takes its historical path with no extra clock read and no extra key.
+    _prof = bool(_GAUGE_COUNTS_PROFILE)
+    _wcs_detail: dict | None = None
     t0 = time.perf_counter()
     chw = _decode_to_chw(decode_fn, f)
     t1 = time.perf_counter()
     area = int(bbox_shape[0]) * int(bbox_shape[1])
     shape_hw = (int(bbox_shape[0]), int(bbox_shape[1]))
+    # WCS construction is timed SEPARATELY (``wcs_setup_s``): it is not part of
+    # ``wcs_coords_s`` and never was. Same two calls, same order.
+    _t_route0 = time.perf_counter() if _prof else 0.0
     src_wcs = f.wcs()
     patch_wcs = WCS(bbox_wcs_header)
+    _wcs_setup_s = time.perf_counter() - _t_route0 if _prof else None
 
     route = "legacy"
     fallback_reason = "switch_off"
+    _eligible_gate_s = None
     if _counts_geometric_enabled():
-        fallback_reason = _counts_geometric_gate_reason(chw, src_wcs, patch_wcs)
+        if _prof:
+            _t_gate0 = time.perf_counter()
+            fallback_reason = _counts_geometric_gate_reason(
+                chw, src_wcs, patch_wcs
+            )
+            _eligible_gate_s = time.perf_counter() - _t_gate0
+        else:
+            fallback_reason = _counts_geometric_gate_reason(
+                chw, src_wcs, patch_wcs
+            )
         if fallback_reason is None:
             # Catch MASK-STAGE errors only: decode is already done and the
             # legacy prepare call stays outside this block (never swallowed).
             count = None
             mask_error = None
+            _t_detail: dict | None = {} if _prof else None
+            _count_sum_s = None
             t2 = time.perf_counter()
             try:
                 geom = zxe.geometric_support_mask(
-                    src_wcs, patch_wcs, shape_hw, tuple(chw.shape[1:])
+                    src_wcs, patch_wcs, shape_hw, tuple(chw.shape[1:]),
+                    timings=_t_detail,
                 )
-                count = int(geom.sum())
+                if _prof:
+                    _t_sum0 = time.perf_counter()
+                    count = int(geom.sum())
+                    _count_sum_s = time.perf_counter() - _t_sum0
+                else:
+                    count = int(geom.sum())
                 t3 = time.perf_counter()
             except Exception as exc:  # noqa: BLE001 - fall back on the SAME bytes
                 mask_error = f"{type(exc).__name__}: {exc}"
             if mask_error is None:
                 geometric_count_s = t3 - t2
+                if _prof:
+                    _wcs_detail = {
+                        "phase": "counts",
+                        "route": "geometric",
+                        "interp": "ones",
+                        "coord_path": "pixel_to_pixel",
+                        "attempt": "effective",
+                        "stages_available": True,
+                        "wcs_setup_s": _wcs_setup_s,
+                        "eligible_gate_s": _eligible_gate_s,
+                        "count_sum_s": _count_sum_s,
+                        "route_total_s": t3 - _t_route0,
+                        "out_shape": [int(shape_hw[0]), int(shape_hw[1])],
+                        "identity": _wcs_identity(
+                            phase="counts",
+                            interp="ones",
+                            coord_path="pixel_to_pixel",
+                            attempt="effective",
+                            frame_id=f.frame_id.logical_path,
+                            source_wcs=src_wcs,
+                            patch_wcs=patch_wcs,
+                            src_shape=tuple(chw.shape[1:]),
+                            out_shape=shape_hw,
+                        ),
+                    }
+                    _wcs_detail.update(
+                        {k: v for k, v in (_t_detail or {}).items()
+                         if k in _WCS_STAGE_KEYS or k in (
+                             "wcs_coords_s", "residual_s",
+                             "ones_alloc_s", "ones_map_s", "ones_mask_s",
+                         )}
+                    )
+                    # derived signed reconciliation of the coordinate stage
+                    _children = sum(
+                        float(_wcs_detail.get(k) or 0.0)
+                        for k in _WCS_STAGE_KEYS
+                    )
+                    _wcs_detail["residual_s"] = (
+                        float(_wcs_detail.get("wcs_coords_s") or 0.0) - _children
+                    )
                 return {
                     "count": count,
                     "decode_s": t1 - t0,
@@ -2321,13 +3421,63 @@ def _counts_worker(task):
                     "count_fallback_reason": None,
                     "count_geometric_eligible": True,
                     "geometric_count_s": geometric_count_s,
+                    **({"wcs_detail": _wcs_detail} if _prof else {}),
                 }
             route = "fallback_after_mask_error"
             fallback_reason = mask_error
 
     t2 = time.perf_counter()
-    rgb, geom = zxe.reproject_cropped(chw, src_wcs, patch_wcs, shape_hw)
+    _prof_fast: dict | None = {} if _prof else None
+    rgb, geom = zxe.reproject_cropped(
+        chw, src_wcs, patch_wcs, shape_hw, timings=_prof_fast
+    )
     t3 = time.perf_counter()
+    if _prof:
+        # A COMPLETE fast measurement needs the outer total; a partial dict
+        # (e.g. a failure inside pixel_to_pixel) is "unavailable", not a zero.
+        _stages = bool(
+            _prof_fast and _prof_fast.get("wcs_coords_s") is not None
+            and _prof_fast.get("grid_build_s") is not None
+        )
+        _wcs_detail = {
+            "phase": "counts",
+            "route": route,
+            "interp": "rgb",
+            "coord_path": "pixel_to_pixel" if _stages else "reproject_interp",
+            "attempt": "effective",
+            "stages_available": _stages,
+            "wcs_setup_s": _wcs_setup_s,
+            "eligible_gate_s": _eligible_gate_s,
+            "route_total_s": t3 - _t_route0,
+            "out_shape": [int(shape_hw[0]), int(shape_hw[1])],
+            "identity": _wcs_identity(
+                phase="counts",
+                interp="rgb",
+                coord_path=("pixel_to_pixel" if _stages
+                            else "reproject_interp"),
+                attempt="effective",
+                frame_id=f.frame_id.logical_path,
+                source_wcs=src_wcs,
+                patch_wcs=patch_wcs,
+                src_shape=tuple(chw.shape[1:]),
+                out_shape=shape_hw,
+            ),
+        }
+        if _stages:
+            _wcs_detail.update(
+                {k: v for k, v in _prof_fast.items()
+                 if k in _WCS_AGG_KEYS}
+            )
+            _children = sum(
+                float(_wcs_detail.get(k) or 0.0) for k in _WCS_STAGE_KEYS
+            )
+            _wcs_detail["residual_s"] = (
+                float(_wcs_detail.get("wcs_coords_s") or 0.0) - _children
+            )
+        else:
+            # Unavailable, NOT zero: the reproject_interp fallback has no
+            # sub-phase marks and its internals are never instrumented here.
+            _wcs_detail["stages_unavailable_reason"] = "fallback_reproject_interp"
     b = prepare_canonical_inputs([rgb], [geom])
     t4 = time.perf_counter()
     return {
@@ -2347,6 +3497,7 @@ def _counts_worker(task):
         "count_fallback_reason": fallback_reason,
         "count_geometric_eligible": False,
         "geometric_count_s": None,
+        **({"wcs_detail": _wcs_detail} if _prof else {}),
     }
 
 
@@ -2382,19 +3533,43 @@ def _pair_worker(task):
     # science receipts are untouched, and a missing detail is just absent. On a
     # GPU-OFF run ``_want_detail`` is False => ``timings=None`` => the product
     # fast path reads no clock and no ``reproject_detail`` key is published.
-    _want_detail = bool(_GAUGE_PAIR_PROFILE)
+    _want_detail = bool(_GAUGE_PAIR_PROFILE or _GAUGE_WCS_PROFILE)
+    # P3 (GPU-requested) and WCS-P0 (DEBUG) share the timing out-params, but
+    # ONLY WCS-P0 adds the extra setup clocks, the identity hashes and the new
+    # block keys. A P3-only INFO run keeps its historical sub-phase detail.
+    _wcs_detail = bool(_GAUGE_WCS_PROFILE)
     _prof_gpu: dict | None = {} if _want_detail else None
     _prof_cpu: dict | None = {} if _want_detail else None
+    # ZM-PHOTO-WCS-P0 per-attempt marks. WCS object construction happens exactly
+    # as before (once per attempt, in the same order); only its duration is
+    # captured separately from ``wcs_coords_s``.
+    _gpu_setup_s = None
+    _gpu_attempt_s = None
+    _t_att0 = 0.0
+    _gpu_src_wcs = None
+    _gpu_patch_wcs = None
+    _cpu_setup_s = None
+    _cpu_attempt_s = None
+    _cpu_src_wcs = None
+    _cpu_patch_wcs = None
     try:
         # Imported ONLY when the gauge actually started an owner for this run:
         # an OFF/CPU gauge never imports this module at all.
         _zgphot = sys.modules.get("zemosaic.core.zegrid.gpu_photometry")
         if _zgphot is not None and _zgphot.get_client() is not None:
+            _t_att0 = time.perf_counter() if _wcs_detail else 0.0
+            _src_wcs = f.wcs()
+            _patch_wcs = WCS(bbox_wcs_header)
+            if _wcs_detail:
+                _gpu_setup_s = time.perf_counter() - _t_att0
+                _gpu_src_wcs, _gpu_patch_wcs = _src_wcs, _patch_wcs
             rgb, geom = _zgphot.reproject_via_client(
-                chw, f.wcs(), WCS(bbox_wcs_header), tuple(bbox_shape),
+                chw, _src_wcs, _patch_wcs, tuple(bbox_shape),
                 timings=_prof_gpu,
             )
             _gpu_route = "gpu"
+            if _wcs_detail:
+                _gpu_attempt_s = time.perf_counter() - _t_att0
     except Exception as _gpu_exc:  # noqa: BLE001 - classified below
         # BOUNDED reason: the manifest must never carry raw exception text/paths.
         if _zgphot is not None:
@@ -2404,12 +3579,171 @@ def _pair_worker(task):
         _gpu_route = "cpu_fallback:" + _gpu_reason
         rgb = None
         geom = None
+        if _wcs_detail and _t_att0:
+            _gpu_attempt_s = time.perf_counter() - _t_att0
     if rgb is None:
-        rgb, geom = zxe.reproject_cropped(
-            chw, f.wcs(), WCS(bbox_wcs_header), tuple(bbox_shape),
-            timings=_prof_cpu,
-        )
+        if _wcs_detail:
+            _t_att0 = time.perf_counter()
+            _src_wcs = f.wcs()
+            _patch_wcs = WCS(bbox_wcs_header)
+            _cpu_setup_s = time.perf_counter() - _t_att0
+            _cpu_src_wcs, _cpu_patch_wcs = _src_wcs, _patch_wcs
+            rgb, geom = zxe.reproject_cropped(
+                chw, _src_wcs, _patch_wcs, tuple(bbox_shape),
+                timings=_prof_cpu,
+            )
+            _cpu_attempt_s = time.perf_counter() - _t_att0
+        else:
+            rgb, geom = zxe.reproject_cropped(
+                chw, f.wcs(), WCS(bbox_wcs_header), tuple(bbox_shape),
+                timings=_prof_cpu,
+            )
     t2 = time.perf_counter()
+
+    # ZM-PHOTO-WCS-P0: assemble the per-attempt blocks ONCE, here. The GPU
+    # attempt and the effective CPU retry are SEPARATE attempts with their own
+    # WCS setup and their own identity, so a retry can never be silently
+    # attributed to the GPU or double-counted as the same unit of work.
+    _detail_blocks = None
+    if _want_detail and not _wcs_detail:
+        # P3-only shape, byte-identical to the historical receipts. A sample is
+        # published ONLY when the measurement COMPLETED (the outer total is
+        # present); the P0 child marks alone are not a measurement.
+        # Keep the EXACT historical key set: the P0 child marks live in the
+        # same raw dict and must not leak into a P3-only receipt.
+        _p3_keys = set(_PROFILE_PRODUCT_KEYS) | {
+            "channels", "map_impl", "clock", "client_channels",
+            "client_source",
+        }
+        _gpu_sample = (
+            {k: v for k, v in _prof_gpu.items() if k in _p3_keys}
+            if (_prof_gpu and _prof_gpu.get("wcs_coords_s") is not None)
+            else None
+        )
+        _cpu_sample = (
+            {k: v for k, v in _prof_cpu.items() if k in _p3_keys}
+            if (_prof_cpu and _prof_cpu.get("wcs_coords_s") is not None)
+            else None
+        )
+        _detail_blocks = {
+            "gpu_attempt": _gpu_sample,
+            "cpu_route": _cpu_sample,
+        }
+    elif _wcs_detail:
+        _out_shape = [int(bbox_shape[0]), int(bbox_shape[1])]
+        _gpu_block = None
+        # P3 (GPU-requested, no DEBUG) keeps its historical rule: a failed
+        # attempt publishes NOTHING (no timing sample). ZM-PHOTO-WCS-P0 is
+        # explicitly asked to DISTINGUISH an attempted GPU WCS from the
+        # effective CPU retry, so a DEBUG run keeps the failed-attempt block
+        # (marked unavailable), and never folds it into the retry.
+        if _gpu_setup_s is not None:
+            _gpu_stages = bool(
+                _prof_gpu and _prof_gpu.get("wcs_coords_s") is not None
+                and _prof_gpu.get("grid_build_s") is not None
+            )
+            _gpu_ok = _gpu_route == "gpu"
+            _gpu_block = {
+                "phase": "pairs",
+                "route": "gpu" if _gpu_ok else "gpu_attempt_failed",
+                "interp": "gpu",
+                "coord_path": ("pixel_to_pixel" if _gpu_stages
+                               else "reproject_interp"),
+                "attempt": "effective" if _gpu_ok else "failed",
+                "stages_available": _gpu_stages,
+                "wcs_setup_s": _gpu_setup_s,
+                "route_total_s": _gpu_attempt_s,
+                "out_shape": _out_shape,
+                "identity": _wcs_identity(
+                    phase="pairs",
+                    interp="gpu",
+                    coord_path=("pixel_to_pixel" if _gpu_stages
+                                else "reproject_interp"),
+                    attempt=("effective" if _gpu_ok else "failed"),
+                    frame_id=f.frame_id.logical_path,
+                    source_wcs=_gpu_src_wcs,
+                    patch_wcs=_gpu_patch_wcs,
+                    src_shape=tuple(chw.shape[1:]),
+                    out_shape=tuple(bbox_shape),
+                ),
+            }
+            if _gpu_stages:
+                _gpu_block.update(
+                    {k: v for k, v in _prof_gpu.items()
+                     if k in _WCS_AGG_KEYS}
+                )
+                _children = sum(
+                    float(_gpu_block.get(k) or 0.0)
+                    for k in _WCS_STAGE_KEYS
+                )
+                _gpu_block["residual_s"] = (
+                    float(_gpu_block.get("wcs_coords_s") or 0.0) - _children
+                )
+                _gpu_block.update({
+                    k: v for k, v in _prof_gpu.items()
+                    if k in ("map_impl", "channels", "clock",
+                             "client_channels", "client_source")
+                })
+            else:
+                _gpu_block["stages_unavailable_reason"] = (
+                    "fallback_reproject_interp" if _gpu_ok
+                    else "gpu_attempt_failed:" + str(_gpu_reason or "unknown")
+                )
+        _cpu_block = None
+        if _cpu_setup_s is not None:
+            _cpu_stages = bool(
+                _prof_cpu and _prof_cpu.get("wcs_coords_s") is not None
+                and _prof_cpu.get("grid_build_s") is not None
+            )
+            _cpu_block = {
+                "phase": "pairs",
+                "route": (
+                    "cpu_fallback" if _gpu_setup_s is not None else "cpu"
+                ),
+                "interp": "cpu",
+                "coord_path": ("pixel_to_pixel" if _cpu_stages
+                               else "reproject_interp"),
+                "attempt": ("retry" if _gpu_setup_s is not None else "effective"),
+                "stages_available": _cpu_stages,
+                "wcs_setup_s": _cpu_setup_s,
+                "route_total_s": _cpu_attempt_s,
+                "out_shape": _out_shape,
+                "identity": _wcs_identity(
+                    phase="pairs",
+                    interp="cpu",
+                    coord_path=("pixel_to_pixel" if _cpu_stages
+                                else "reproject_interp"),
+                    attempt=("retry" if _gpu_setup_s is not None
+                             else "effective"),
+                    frame_id=f.frame_id.logical_path,
+                    source_wcs=_cpu_src_wcs,
+                    patch_wcs=_cpu_patch_wcs,
+                    src_shape=tuple(chw.shape[1:]),
+                    out_shape=tuple(bbox_shape),
+                ),
+            }
+            if _cpu_stages:
+                _cpu_block.update(
+                    {k: v for k, v in _prof_cpu.items()
+                     if k in _WCS_AGG_KEYS}
+                )
+                _children = sum(
+                    float(_cpu_block.get(k) or 0.0)
+                    for k in _WCS_STAGE_KEYS
+                )
+                _cpu_block["residual_s"] = (
+                    float(_cpu_block.get("wcs_coords_s") or 0.0) - _children
+                )
+                _cpu_block.update({
+                    k: v for k, v in _prof_cpu.items()
+                    if k in ("map_impl", "channels", "clock")
+                })
+            else:
+                _cpu_block["stages_unavailable_reason"] = "fallback_reproject_interp"
+        _detail_blocks = {
+            "gpu_attempt": _gpu_block,
+            "cpu_route": _cpu_block,
+        }
     y0, y1, x0, x1 = bbox
     r_crop = np.ascontiguousarray(_GAUGE_R_FULL[y0:y1, x0:x1])
     r_sup = _GAUGE_R_SUP[y0:y1, x0:x1]
@@ -2495,12 +3829,7 @@ def _pair_worker(task):
         # sub-phase durations of the route that actually ran, plus the failed GPU
         # attempt when present. Absent entirely on a GPU-OFF run.
         **(
-            {
-                "reproject_detail": {
-                    "gpu_attempt": _prof_gpu or None,
-                    "cpu_route": _prof_cpu or None,
-                }
-            }
+            {"reproject_detail": _detail_blocks}
             if _want_detail
             else {}
         ),
@@ -2833,6 +4162,10 @@ def compute_global_gauge(
     # ZM-PHOTO-2B (M2, experimental): verified device authority from the product
     # path. ``None`` (default) keeps the historical CPU pairs path byte-identical.
     gpu_photometry: Mapping | None = None,
+    # ZM-PHOTO-WCS-P0: run-scoped DEBUG diagnostic (GUI logging DEBUG / existing
+    # deep-telemetry switch, transported by the caller). False => no clock, no
+    # hash, no new receipt or manifest key (historical path byte for byte).
+    wcs_profile: bool = False,
 ) -> tuple[FixedNormalization, tuple[str, ...]]:
     """Compute the global photometric gauge over the full canvas (bounded).
 
@@ -2869,9 +4202,15 @@ def compute_global_gauge(
     selected bundle. An enabled plan without it is refused (no unproven budget);
     the transported costs are also re-derived from the CURRENT model/frames and
     compared exactly.
+
+    ``wcs_profile`` (ZM-PHOTO-WCS-P0, default ``False``) is a PASSIVE, run-scoped
+    DEBUG diagnostic. When true it arms the WCS sub-phase timers and the
+    transform-identity analysis on the counts and pairs pools (GPU or CPU) and
+    publishes ONE bounded ``wcs_diagnostic`` block plus one log line. It never
+    changes a WCS call, a route, an admission decision or a scientific value.
     """
-    #: P3 module-level sticky flag, re-armed per run (see the pairs dispatch).
-    global _GAUGE_PAIR_PROFILE
+    #: P3/WCS-P0 module-level sticky flags, re-armed per run (see the dispatch).
+    global _GAUGE_PAIR_PROFILE, _GAUGE_WCS_PROFILE, _GAUGE_COUNTS_PROFILE
     ordered = sorted(frames, key=lambda f: f.frame_id)
     frame_ids = [f.frame_id.logical_path for f in ordered]
     n = len(ordered)
@@ -2887,6 +4226,12 @@ def compute_global_gauge(
     _tiled_ref = _resolve_switch(tiled_reference, _GAUGE_TILED_REFERENCE_DEFAULT)
     _rss_start_kib = _rss_kib()
     _t_gauge0 = time.perf_counter()
+    # ZM-PHOTO-WCS-P0: run-scoped arming. Reset the sticky pool flags FIRST so a
+    # reused worker can never inherit a previous run's diagnostic state.
+    _wcs_profile = bool(wcs_profile)
+    _GAUGE_WCS_PROFILE = _wcs_profile
+    _GAUGE_COUNTS_PROFILE = _wcs_profile
+    _cpu_start = _cpu_times_snapshot() if _wcs_profile else None
 
     # ZM-ZEGRID-R14 rework-1 (M1): live gauge progress is CUMULATIVE across the
     # two sub-passes so the phase-level ETA is honest throughout. Total work =
@@ -2941,12 +4286,21 @@ def compute_global_gauge(
             )
         except Exception:
             pass
+    # ZM-PHOTO-WCS-P0: the counts pool gets its OWN initializer only for a
+    # DEBUG-instrumented run (start-method-agnostic arming). Without it the call
+    # is exactly the historical one.
+    _count_init_kwargs = (
+        {"initializer": _init_gauge_counts_profile, "initargs": (True,)}
+        if _wcs_profile else {}
+    )
     count_results = zpar.pmap(
         _counts_worker, count_tasks, _counts_workers,
         progress_callback=count_progress, emit=emit, meta=counts_meta,
+        **_count_init_kwargs,
     )
     counts = np.asarray([r["count"] for r in count_results], dtype=np.int64)
     _rss_counts_end = _rss_kib()
+    _cpu_counts_end = _cpu_times_snapshot() if _wcs_profile else None
 
 
     # --- reference selection (reuse the frozen function; exact argmax of counts) ---
@@ -3036,6 +4390,9 @@ def compute_global_gauge(
     # during the pairs pass; harmless no-op for the memmap-tiled case.
     del r_full, r_sup, ref_norm
     _rss_ref_end = _rss_kib()
+    # L1: a boundary AFTER the reference block, so reference CPU is not
+    # mislabelled as pairs CPU.
+    _cpu_ref_end = _cpu_times_snapshot() if _wcs_profile else None
     pairs_meta: dict = {}
     prefiltered_pairs: list = []
     # ZM-PHOTO-2B (M2): the experimental GPU owner handle lives for the pairs
@@ -3303,8 +4660,15 @@ def compute_global_gauge(
         # so it is re-armed per run here: OFF unless this run requested the owner.
         # The initializer below turns it on for a GPU-requested run.
         _GAUGE_PAIR_PROFILE = False
-        _pair_init = _init_gauge_reference
-        _pair_initargs = (ref_dir,)
+        _GAUGE_WCS_PROFILE = _wcs_profile
+        if _wcs_profile:
+            # DEBUG run: the pairs initializer must also arm the WCS diagnostic,
+            # so a GPU-OFF run still obtains it. Same initializer, extra flag.
+            _pair_init = _init_gauge_pair_worker
+            _pair_initargs = (ref_dir, None, False, True)
+        else:
+            _pair_init = _init_gauge_reference
+            _pair_initargs = (ref_dir,)
         _pair_mp_ctx = None
         _pair_shared = 0
         _gpu_workers = None
@@ -3470,7 +4834,9 @@ def compute_global_gauge(
                 }
         if _gpu_handle is not None and _gpu_handle.enabled:
             _pair_init = _init_gauge_pair_worker
-            _pair_initargs = (ref_dir, _gpu_handle.client_payload(), True)
+            _pair_initargs = (
+                ref_dir, _gpu_handle.client_payload(), True, bool(_wcs_profile)
+            )
             _pair_mp_ctx = _gpu_handle._ctx
             _pair_shared = int(_gpu_handle.shared_bytes)
             _gpu_workers = int(_gpu_handle.workers)
@@ -3494,7 +4860,7 @@ def compute_global_gauge(
             # profiling block can still explain the refused run. This is the
             # historical CPU initializer, only with the P3 profile flag on.
             _pair_init = _init_gauge_pair_worker
-            _pair_initargs = (ref_dir, None, True)
+            _pair_initargs = (ref_dir, None, True, bool(_wcs_profile))
         if (
             _conservative_historical_cap is not None
             and (_gpu_handle is None or not _gpu_handle.enabled)
@@ -3845,6 +5211,46 @@ def compute_global_gauge(
     weight_exclusions.sort(key=lambda e: e.index)
     _t_pairs_end = time.perf_counter()
     _rss_pairs_end = _rss_kib()
+    _cpu_pairs_end = _cpu_times_snapshot() if _wcs_profile else None
+
+    # ZM-PHOTO-WCS-P0: aggregate the optional diagnostic ONCE (bounded output),
+    # separate from the science result. Worker-summed durations, the phase WALL
+    # and process CPU stay distinct quantities; nothing here feeds the gauge.
+    _wcs_diag = None
+    if _wcs_profile:
+        try:
+            _wcs_diag = _aggregate_wcs_diagnostic(
+                count_results,
+                pair_results,
+                counts_meta=counts_meta,
+                pairs_meta=pairs_meta,
+                n=n,
+                wall_s=_t_pairs_end - _t_gauge0,
+                phase_cpu={
+                    "counts": _cpu_delta(_cpu_start, _cpu_counts_end),
+                    "reference": _cpu_delta(_cpu_counts_end, _cpu_ref_end),
+                    "pairs": _cpu_delta(_cpu_ref_end, _cpu_pairs_end),
+                },
+                reference_wall_s=ref_timing.get("total_s"),
+                gpu_requested=_gpu_requested,
+                wcs_profile=_wcs_profile,
+            )
+        except Exception as _wcs_exc:  # noqa: BLE001 - diagnostics never break a run
+            # F1 (review-1): an aggregation failure degrades to an EXPLICIT
+            # unavailable diagnostic. The gauge result and every scientific
+            # value are already computed and untouched; a bounded reason token
+            # (exception type only) is published instead of a traceback.
+            _wcs_diag = {
+                "schema": "zegrid-wcs-diagnostic-p0",
+                "passive": True,
+                "available": False,
+                "debug_activated": bool(_wcs_profile),
+                "reason": f"aggregator_error:{type(_wcs_exc).__name__}",
+                "note": (
+                    "the WCS diagnostic could not be aggregated; the gauge "
+                    "result, routes and science are unaffected"
+                ),
+            }
 
     # --- weighting-level active + weight normalization (reuse _phase1 semantics) ---
     if weight_token == "none":
@@ -3928,6 +5334,11 @@ def compute_global_gauge(
         # ZM-ZEGRID-R21: which reprojection path (fast vs fallback) the gauge
         # actually took, aggregated over the reference plane + the counts/pairs
         # workers (each worker reports its own process-local stats).
+        if _wcs_diag is not None:
+            # ADDITIVE, DEBUG-only: one bounded summary/manifest block. Absent
+            # entirely on an INFO/OFF run, so its diagnostics stay
+            # byte-identical to the historical ones.
+            diagnostics["wcs_diagnostic"] = _wcs_diag
         diagnostics["reprojection"] = zxe.merge_reproject_stats(
             ref_reproj,
             *(r.get("reproject") for r in count_results),
@@ -3956,6 +5367,17 @@ def compute_global_gauge(
             tiled_reference=_tiled_ref,
             chunk_px=int(canvas.height) * int(canvas.width),
         )
+
+    # ZM-PHOTO-WCS-P0: ONE compact durable line (never per task/pair) so a
+    # DEBUG run keeps its WCS cost evidence even if the manifest is never
+    # written. Emitted at INFO: DEBUG is already an explicit user choice.
+    if _wcs_diag is not None and emit is not None:
+        try:
+            _wline = _render_wcs_diagnostic_line(_wcs_diag)
+            if _wline:
+                emit(_wline, "INFO")
+        except Exception:  # noqa: BLE001 - observation is never fatal
+            pass
 
     return gauge, tuple(frame_ids)
 

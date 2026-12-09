@@ -283,6 +283,7 @@ def _compute_pixel_in(
     patch_wcs: WCS,
     patch_shape_hw: tuple[int, int],
     window=None,
+    timings: dict | None = None,
 ) -> np.ndarray:
     """Map the output pixel grid to input-pixel coordinates.
 
@@ -303,12 +304,27 @@ def _compute_pixel_in(
     # Same per-pixel transform on a SUBSET of the full output grid: the target
     # pixel values never depend on the other target pixels (no cross-talk), so
     # restricting the grid cannot change any retained value.
+    #
+    # ZM-PHOTO-WCS-P0: ``timings`` (default ``None``) is an OPTIONAL out-param.
+    # When given, this function fills three already-defined sub-phases of the
+    # same work, in order; the transforms, their arguments and their ORDER are
+    # untouched, and no value is read back. ``None`` reads no clock at all.
+    _t_grid0 = time.perf_counter() if timings is not None else 0.0
     x, y = np.meshgrid(
         np.arange(x0, x1, dtype=float), np.arange(y0, y1, dtype=float),
         indexing="xy",
     )
+    if timings is not None:
+        _t_grid1 = time.perf_counter()
+        timings["grid_build_s"] = _t_grid1 - _t_grid0
     xi, yi = pixel_to_pixel(patch_wcs, cropped_wcs, x.ravel(), y.ravel())
-    return np.stack([yi, xi])
+    if timings is not None:
+        _t_px1 = time.perf_counter()
+        timings["pixel_transform_s"] = _t_px1 - _t_grid1
+    coords = np.stack([yi, xi])
+    if timings is not None:
+        timings["coords_pack_s"] = time.perf_counter() - _t_px1
+    return coords
 
 
 def geometric_coords(
@@ -317,6 +333,7 @@ def geometric_coords(
     patch_shape_hw: tuple[int, int],
     src_shape_hw: tuple[int, int],
     window=None,
+    timings: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Output->source coordinates plus the product border/reset mask.
 
@@ -335,12 +352,20 @@ def geometric_coords(
         # Match the pre-R21 path, which silenced ``reproject_interp`` warnings
         # (e.g. TAN-singularity coordinate warnings).
         warnings.simplefilter("ignore")
-        coords = _compute_pixel_in(cropped_wcs, patch_wcs, patch_shape_hw, window)
+        coords = _compute_pixel_in(
+            cropped_wcs, patch_wcs, patch_shape_hw, window, timings=timings
+        )
+    _t_clip0 = time.perf_counter() if timings is not None else 0.0
     coords = _clip_coords(src_shape_hw, coords)
+    if timings is not None:
+        _t_clip1 = time.perf_counter()
+        timings["coords_clip_s"] = _t_clip1 - _t_clip0
     reset = np.zeros(coords.shape[1], dtype=bool)
     for i in range(coords.shape[0]):
         reset |= coords[i] < -0.5
         reset |= coords[i] > src_shape_hw[i] - 0.5
+    if timings is not None:
+        timings["reset_mask_s"] = time.perf_counter() - _t_clip1
     return coords, reset
 
 
@@ -350,6 +375,7 @@ def geometric_support_mask(
     patch_shape_hw: tuple[int, int],
     src_shape_hw: tuple[int, int],
     window=None,
+    timings: dict | None = None,
 ) -> np.ndarray:
     """Counts-only geometric support mask for a FINITE source (H1b).
 
@@ -367,15 +393,37 @@ def geometric_support_mask(
     """
     y0, y1, x0, x1 = _window_rect(patch_shape_hw, window)
     out_shape = (y1 - y0, x1 - x0)
+    _t_coords0 = time.perf_counter() if timings is not None else 0.0
     coords, reset = geometric_coords(
-        cropped_wcs, patch_wcs, patch_shape_hw, src_shape_hw, window
+        cropped_wcs, patch_wcs, patch_shape_hw, src_shape_hw, window,
+        timings=timings,
     )
+    if timings is not None:
+        # Same outer total + derived signed residual convention as
+        # ``reproject_cropped_fast`` (this route has no product timing dict).
+        _wcs_coords_s = time.perf_counter() - _t_coords0
+        _child_sum = sum(float(timings.get(k) or 0.0) for k in (
+            "grid_build_s", "pixel_transform_s", "coords_pack_s",
+            "coords_clip_s", "reset_mask_s",
+        ))
+        timings["wcs_coords_s"] = _wcs_coords_s
+        timings["residual_s"] = _wcs_coords_s - _child_sum
+    _t_ones0 = time.perf_counter() if timings is not None else 0.0
     ones = np.ones((int(src_shape_hw[0]), int(src_shape_hw[1])), dtype=np.float64)
+    if timings is not None:
+        _t_ones1 = time.perf_counter()
+        timings["ones_alloc_s"] = _t_ones1 - _t_ones0
     values = _scipy_map_coordinates(
         ones, coords, order=1, mode="constant", cval=np.nan
     )
+    if timings is not None:
+        _t_map1 = time.perf_counter()
+        timings["ones_map_s"] = _t_map1 - _t_ones1
     values[reset] = np.nan
-    return ~np.isnan(values.reshape(out_shape))
+    mask = ~np.isnan(values.reshape(out_shape))
+    if timings is not None:
+        timings["ones_mask_s"] = time.perf_counter() - _t_map1
+    return mask
 
 
 def fast_path_eligible(cropped_wcs: WCS, patch_wcs: WCS) -> bool:
@@ -424,6 +472,15 @@ def reproject_cropped_fast(
 
         src_f64_s     ascontiguousarray(CHW -> float64) + window validation
         wcs_coords_s  geometric_coords (pixel_to_pixel + clip + reset mask)
+        grid_build_s  the output meshgrid (arange + meshgrid), ZM-PHOTO-WCS-P0
+        pixel_transform_s  the EXACT astropy ``pixel_to_pixel`` call only
+        coords_pack_s      ``np.stack`` of the (2, N) coordinate array
+        coords_clip_s      ``_clip_coords`` border clamp (a copy + 2 masks)
+        reset_mask_s       the reset/valid-band bool mask
+        residual_s         DERIVED signed remainder
+                           ``wcs_coords_s - (the five children above)``; a
+                           small value is call/timing overhead, never a claim
+                           that the split covered the interval if it did not
         map_s         the per-channel interpolation CALLS only (summed); with a
                       ``map_stack_fn`` seam each per-plane adapter call (the
                       ``next`` that stages/waits/copies one channel) is timed
@@ -472,7 +529,8 @@ def reproject_cropped_fast(
     src = np.ascontiguousarray(cropped_chw, dtype=np.float64)  # (C, H_in, W_in)
     _t_src = time.perf_counter() if _prof else 0.0
     coords, reset = geometric_coords(
-        cropped_wcs, patch_wcs, patch_shape_hw, src.shape[1:], window
+        cropped_wcs, patch_wcs, patch_shape_hw, src.shape[1:], window,
+        timings=timings,
     )
     _t_coords = time.perf_counter() if _prof else 0.0
 
@@ -541,9 +599,24 @@ def reproject_cropped_fast(
     out[~geom] = _INVALID
     if _prof:
         _t_end = time.perf_counter()
+        # ZM-PHOTO-WCS-P0: signed reconciliation of the ``wcs_coords_s`` total
+        # against its measured children. ``residual_s`` is DERIVED (the outer
+        # interval minus the children), never separately measured: a small
+        # signed value is call/timing overhead, and a large or negative value
+        # means the split did not cover the interval (a consumer must not
+        # pretend it did).
+        _wcs_children = (
+            "grid_build_s", "pixel_transform_s", "coords_pack_s",
+            "coords_clip_s", "reset_mask_s",
+        )
+        _wcs_coords_s = _t_coords - _t_src
+        _wcs_child_sum = sum(
+            float(timings.get(k) or 0.0) for k in _wcs_children
+        )
         timings.update({
             "src_f64_s": _t_src - _t_call0,
-            "wcs_coords_s": _t_coords - _t_src,
+            "wcs_coords_s": _wcs_coords_s,
+            "residual_s": _wcs_coords_s - _wcs_child_sum,
             "map_s": _map_s,
             # per-channel post work + the final invalid mask
             "post_s": (_t_end - _t_coords) - _map_s,
@@ -699,6 +772,12 @@ def reproject_cropped(
             return out, geom
         except Exception as exc:  # noqa: BLE001 - fast path failure must fall back
             fallback_reason = f"{type(exc).__name__}: {exc}"
+            # ZM-PHOTO-WCS-P0: a fast-path failure leaves PARTIAL stage marks
+            # (it may die inside ``pixel_to_pixel``). The fallback has no
+            # sub-phase marks, so a consumer must see "unavailable", never a
+            # half-filled block or a forged zero.
+            if timings is not None:
+                timings.clear()
             _warn_fallback(emit, f"fast reprojection failed ({fallback_reason})")
     elif _REPROJECT_FORCE_FALLBACK:
         fallback_reason = _FALLBACK_REASON_FORCED

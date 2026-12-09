@@ -9867,6 +9867,13 @@ def _write_run_log(
         _gpu_prof_line = _render_gpu_profiling_line(gd.get("gpu_photometry"))
         if _gpu_prof_line:
             lines.append(_gpu_prof_line)
+        # ZM-PHOTO-WCS-P0: ONE compact WCS cost/identity line (DEBUG runs only;
+        # the same single formatting source as the emitted line).
+        _wcs_diag_line = zphot._render_wcs_diagnostic_line(
+            gd.get("wcs_diagnostic")
+        )
+        if _wcs_diag_line:
+            lines.append(_wcs_diag_line)
         # ZM-ZEGRID-R32a: bounded per-subsystem gauge instrumentation (additive;
         # never changes science). Rendered only when present.
         _ginstr = gd.get("instrumentation") or {}
@@ -22357,7 +22364,8 @@ def _run_single(
     # expert/headless override. The GUI-derived flag itself is run-scoped, so a
     # later INFO/WARN/ERROR run cannot inherit DEBUG activation when that
     # explicit env override is absent.
-    if deep_telemetry or zdeep.deep_telemetry_enabled():
+    _deep_active = bool(deep_telemetry or zdeep.deep_telemetry_enabled())
+    if _deep_active:
         try:
             _deep = zdeep.DeepTelemetryRecorder(
                 output_dir,
@@ -24632,6 +24640,11 @@ def _run_single(
                         # ZM-PHOTO-2B (M2, experimental): pass the VERIFIED device
                         # authority of this run. ``None`` keeps the CPU path.
                         gpu_photometry=_gpu_photometry_authority(gpu_context),
+                        # ZM-PHOTO-WCS-P0: PASSIVE DEBUG diagnostic via the
+                        # EXISTING deep-telemetry route (GUI logging DEBUG, or
+                        # the documented expert env switch). INFO/OFF runs pass
+                        # False and pay no clock/hash.
+                        wcs_profile=_deep_active,
                     )
                 except Exception as _gauge_exc:
                     _quarantine_payload_failure(
