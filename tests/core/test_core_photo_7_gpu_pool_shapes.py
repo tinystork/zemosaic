@@ -526,9 +526,33 @@ def test_shape_line_is_one_bounded_correlated_line():
 # 5. P6 semantics and the GPU-OFF path stay unchanged
 # ---------------------------------------------------------------------------
 def test_p6_block_and_segment_are_unchanged():
-    assert zgph.OWNER_STATS_WORDS == 41
-    assert zgph.OWNER_STATS_BYTES == 328
+    # P8 APPENDS its own words to the SAME fixed segment (no new queue, no new
+    # process): the P6/P7 prefix keeps its exact indices/semantics, and the
+    # segment stays a bounded protocol object well under the 512 B margin.
+    names = [n for n, _k in zgph._OWNER_STATS_LAYOUT]
+    assert names[:41] == [
+        "requests_done", "requests_failed", "timed_requests",
+        "h2d_src_sum_s", "h2d_src_max_s", "h2d_coords_sum_s",
+        "h2d_coords_max_s", "kernel_ms_sum", "kernel_ms_max",
+        "d2h_sync_sum_s", "d2h_sync_max_s", "d2h_dev_ms_sum",
+        "d2h_dev_ms_max", "req_host_sum_s", "req_host_max_s", "attach_s",
+        "attached", "device_time_errors", "coords_uploads", "coords_reused",
+        "coords_cache_slots", "coords_cache_bytes", "vram_cadence",
+        "vram_samples", "vram_sample_errors", "vram_probe_error_mask",
+        "vram_last_sample_request", "vram_free_first_bytes",
+        "vram_free_last_bytes", "vram_free_min_bytes", "vram_total_bytes",
+        "vram_pool_used_first_bytes", "vram_pool_used_last_bytes",
+        "vram_pool_used_max_bytes", "vram_pool_total_first_bytes",
+        "vram_pool_total_last_bytes", "vram_pool_total_max_bytes",
+        "vram_free_startup_bytes", "vram_pool_total_startup_bytes",
+        "vram_pool_total_at_free_min_bytes", "vram_pool_pair_last",
+    ]
+    assert zgph.OWNER_STATS_WORDS == 63
+    assert zgph.OWNER_STATS_BYTES == 504
     assert zgph.OWNER_STATS_BYTES <= 512
+    assert names[41:44] == ["reclaim_attempts", "reclaim_releases",
+                            "reclaim_ineffective"]
+    assert len(names) == len(set(names)) == zgph.OWNER_STATS_WORDS
     # the P7 table is a SEPARATE fixed object, not a widening of P6
     assert zgph.OWNER_SHAPE_BYTES <= 1024
     assert zgph.read_owner_stats(None)["available"] is False

@@ -114,6 +114,54 @@ only):
       and never changes a value, a route, an admission decision or the GPU/CPU
       fallback. GPU-OFF runs create no segment and keep their historical
       manifest/logs.
+
+Pool retention guard (ZM-PHOTO-GPU-VRAM-RECLAIM-P8, always on, fail-closed
+when it cannot prove safety):
+    P6/P7 are passive, so nothing ever RETURNED the pool's free-block cache to
+    the driver: on NGC7023 the owner served 1578 requests with 0 CPU fallbacks
+    while its default CuPy pool grew to 8570 MiB reserved for 810 MiB live (the
+    P5 lease is only 679 MiB of that). P8 adds the smallest owner-side guard that
+    keeps the owner's OWN device reservation inside the admitted model WITHOUT
+    touching the lease, the pair protocol, science, admission or the fallback:
+
+    * the guard is on the TOTAL reservation, not the cache: at the SAFE
+      inter-request boundary (request served, result signalled, ephemeral device
+      references dropped) the owner reads its own default-pool
+      ``used_bytes``/``total_bytes`` and requires
+
+          total (= used + cached) + ONE upcoming request <= admitted bound
+
+      where the bound is the EXACT ``device_bound_bytes`` the handle was
+      admitted with (recomputed with the same formula only if a payload does not
+      carry it, and then published as ``bound_source='recomputed'``). The pool
+      may reuse cached blocks, but that is NEVER assumed: the formula reserves a
+      full request even when shape-compatible blocks exist, and never enlarges
+      the bound to fit the policy;
+    * ROUTINE trims are amortised (threshold + hysteresis + exponential backoff,
+      at most one ``free_all_blocks()`` per ``RECLAIM_MIN_REQUESTS_BETWEEN``
+      served requests). An ENVELOPE violation is URGENT and bypasses the
+      hysteresis; if the POST-trim reservation still violates it (total above the
+      bound, or no capacity left for the next request) the guard FAILS CLOSED
+      before the next device allocation. ``free_all_blocks()`` only returns blocks
+      nothing references, so the LIVE leased coords arrays survive by
+      construction and are re-read afterwards as a gauge;
+    * a failed counter probe, a missing/raising ``free_all_blocks``, a pool that
+      reports no LIVE bytes while the owner provably holds a lease (a custom
+      allocator: the default pool is not the active one) and any init/boundary
+      exception FAIL CLOSED with a bounded reason. A backend with no caching pool
+      retains nothing and is reported as an EXPLICIT ``inert_no_caching_pool``
+      state, never as "no requests / healthy";
+    * overhead is bounded: two allocator-counter reads per served request (same
+      class as P7's single read, sync-free, no ``memGetInfo``) plus at most one
+      routine trim per hysteresis window, with every trim's wall cost published
+      (``free_all_blocks`` is a cudaFree-class call and MAY synchronize; that is
+      why it is amortised and measured);
+    * this cannot eliminate a CUDA OOM: a burst can exceed the model INSIDE the
+      just-completed request, and external device pressure is invisible to the
+      owner's own counters. Those cases keep the existing per-pair CPU fallback.
+    * on WDDM the driver's ``memGetInfo`` free figure is deliberately NOT a gate
+      (P6 measured it collapsing to 0 MiB); the guard uses the allocator's own
+      counters only.
 """
 
 from __future__ import annotations
@@ -150,6 +198,13 @@ __all__ = [
     "record_shape_probe",
     "read_owner_shape",
     "OWNER_SHAPE_EVENTS",
+    "PoolReclaimPolicy",
+    "pool_request_peak_bytes",
+    "pool_reclaim_bound_bytes",
+    "build_reclaim_policy",
+    "sample_pool_counters",
+    "reclaim_pool_blocks",
+    "RECLAIM_MIN_REQUESTS_BETWEEN",
 ]
 
 # ---------------------------------------------------------------- constants
@@ -175,16 +230,38 @@ VRAM_HEADROOM_BYTES = 256 * 1024 * 1024
 #: Live-set multiplier for allocator retention / temporaries (f64 out + f32 out).
 DEVICE_LIVE_FACTOR = 2
 
+#: ZM-PHOTO-GPU-VRAM-RECLAIM-P8: POLICY numbers (choices, never measurements).
+#: A release below this cached volume can never matter for a run whose per-request
+#: transient is hundreds of MiB, so it is not worth a cudaFree round trip.
+RECLAIM_CACHED_FLOOR_BYTES = 256 * 1024 * 1024
+#: ... and the high-water mark also scales with ONE request's device transient.
+RECLAIM_REQUEST_PEAK_FACTOR = 2
+#: HARD lower bound on requests between two release attempts: the hysteresis
+#: that makes the amortised cost a free_all_blocks call every N requests at most.
+RECLAIM_MIN_REQUESTS_BETWEEN = 8
+#: A release that returned less than this (or less than an eighth of what was
+#: reserved, for a small pool) is INEFFECTIVE: it is counted, the threshold backs
+#: off, and a persistent failure fails the policy closed.
+RECLAIM_MIN_DROP_BYTES = 8 * 1024 * 1024
+#: Consecutive ineffective ROUTINE releases before fail-closed. An ENVELOPE
+#: violation does not wait: if the post-trim reservation cannot fit the next
+#: request, the policy fails closed on that very attempt.
+RECLAIM_MAX_INEFFECTIVE = 3
+#: Exponential backoff cap on the cached high-water mark after an ineffective
+#: attempt, so a pool that cannot release is never asked on every request.
+RECLAIM_BACKOFF_MAX = 8
+
 PARITY_LABEL = "unqualified_empirical_f32"
 SCOPE_LABEL = "pairs_interpolation_only"
 CLIENT_PARCEL_PARITY = PARITY_LABEL
 CLIENT_PARCEL_SCOPE = SCOPE_LABEL
 
-#: Owner profiling counters + VRAM gauges: one FIXED float64 array (41 words =
-#: 328 B), created once, written by the owner, read by the parent (live and
-#: after the owner exits). Deliberately a bare counter array (no pickles, no new
-#: queue, no feeder thread) so it cannot grow with the number of requests.
-OWNER_STATS_WORDS = 41
+#: Owner profiling counters + VRAM gauges: one FIXED float64 array (41 P6/P7
+#: words + 22 append-only P8 reclaim words = 63 words = 504 B), created once,
+#: written by the owner, read by the parent (live and after the owner exits).
+#: Deliberately a bare counter array (no pickles, no new queue, no feeder
+#: thread) so it cannot grow with the number of requests.
+OWNER_STATS_WORDS = 63
 OWNER_STATS_BYTES = 8 * OWNER_STATS_WORDS
 #: Fixed-size counter flush period (requests). Keeps the numbers usable when the
 #: owner is terminated before its final write; one bounded store per period.
@@ -407,6 +484,41 @@ _OWNER_STATS_LAYOUT = (
     # answers), so their difference is a MATCHED cache only while this is 1.0;
     # rework-2 requires that difference to be withheld otherwise.
     ("vram_pool_pair_last", "gauge"),
+    # ------------------------------------------------------------------ P8
+    # Pool-retention guard. ``attempts`` counts the ``free_all_blocks()`` calls
+    # actually made (never the decisions to keep), ``releases`` how many returned
+    # cached bytes, ``ineffective`` how many returned (next to) nothing,
+    # ``probe_errors`` the failed allocator reads and ``refused_requests`` the
+    # requests refused after failing closed. ``reserved_before/after`` are the
+    # pool's TOTAL bytes (used + cached) around the last attempt, ``cached_*`` the
+    # free-block part, ``used_after`` the LIVE bytes after the trim (it must still
+    # contain the P5 lease: the "lease retained" witness), ``peak_request`` the
+    # one-request transient the envelope reserves, ``bound`` the EXACT admitted
+    # device bound and ``bound_source`` whether it came from the handle (1) or was
+    # recomputed (2). ``state`` is 1 active / 2 inert (no caching pool) / 3 failed
+    # closed; ``fail_code`` is the bounded reason (see ``_RECLAIM_FAIL_CODES``).
+    ("reclaim_attempts", "count"),
+    ("reclaim_releases", "count"),
+    ("reclaim_ineffective", "count"),
+    ("reclaim_probe_errors", "count"),
+    ("reclaim_refused_requests", "count"),
+    ("reclaim_reserved_before", "gauge"),
+    ("reclaim_reserved_after", "gauge"),
+    ("reclaim_bytes_before", "gauge"),
+    ("reclaim_bytes_after", "gauge"),
+    ("reclaim_used_after", "gauge"),
+    ("reclaim_released_total_bytes", "count"),
+    ("reclaim_peak_cached_bytes", "gauge"),
+    ("reclaim_high_water_bytes", "gauge"),
+    ("reclaim_bound_bytes", "gauge"),
+    ("reclaim_bound_source", "gauge"),
+    ("reclaim_peak_request_bytes", "gauge"),
+    ("reclaim_last_request", "gauge"),
+    ("reclaim_fail_code", "gauge"),
+    ("reclaim_state", "gauge"),
+    ("reclaim_sum_s", "sum"),
+    ("reclaim_max_s", "max"),
+    ("reclaim_fail_closed", "flag"),
 )
 assert len(_OWNER_STATS_LAYOUT) == OWNER_STATS_WORDS
 
@@ -430,6 +542,52 @@ _VRAM_UNKNOWN_WORDS = frozenset({
     "vram_pool_total_startup_bytes",
     "vram_pool_total_at_free_min_bytes",
 })
+
+#: P8 gauges whose "not measured yet" state needs the same -1.0 sentinel: 0 is a
+#: legitimate cached volume and 0 fail-code means "no failure", so an unwritten
+#: word must never be read as one of those.
+_RECLAIM_UNKNOWN_WORDS = frozenset({
+    "reclaim_reserved_before",
+    "reclaim_reserved_after",
+    "reclaim_bytes_before",
+    "reclaim_bytes_after",
+    "reclaim_used_after",
+    "reclaim_last_request",
+    #: a high-water mark that was never observed must read as UNKNOWN, not as a
+    #: measured "the cache never exceeded 0 bytes".
+    "reclaim_peak_cached_bytes",
+})
+
+#: Bounded fail-closed reasons of the reclaim guard, published as ONE integer
+#: word (never a raw exception string / path). ``0`` means "did not fail".
+_RECLAIM_FAIL_CODES = {
+    "pool_probe_failed": 1,
+    "pool_reclaim_unavailable": 2,
+    "pool_reclaim_error": 3,
+    "pool_total_above_bound": 4,
+    "pool_no_capacity_next_request": 5,
+    "pool_reclaim_ineffective": 6,
+    "pool_probe_failed_after_reclaim": 7,
+    "reclaim_init_failed": 8,
+    "reclaim_boundary_error": 9,
+    "pool_not_active_suspected": 10,
+}
+_RECLAIM_FAIL_NAMES = {v: k for k, v in _RECLAIM_FAIL_CODES.items()}
+
+#: Policy state published in ``reclaim_state``: an ABSENT policy must be visible,
+#: never disguised as a healthy run that simply served no requests.
+_RECLAIM_STATE_ACTIVE = 1
+_RECLAIM_STATE_INERT_NO_POOL = 2
+_RECLAIM_STATE_FAILED_CLOSED = 3
+_RECLAIM_STATE_NAMES = {
+    _RECLAIM_STATE_ACTIVE: "active",
+    _RECLAIM_STATE_INERT_NO_POOL: "inert_no_caching_pool",
+    _RECLAIM_STATE_FAILED_CLOSED: "failed_closed",
+}
+_RECLAIM_BOUND_SOURCE_CODES = {"admitted": 1, "recomputed": 2}
+_RECLAIM_BOUND_SOURCE_NAMES = {
+    v: k for k, v in _RECLAIM_BOUND_SOURCE_CODES.items()
+}
 
 #: Bounded probe-failure reasons (bit per reason) published as one mask word, so
 #: "which probe failed" survives without an unbounded list of strings. Unknown
@@ -462,7 +620,7 @@ _META_BYTES = 4
 #: Owner -> client error codes written in ``_M_ERR`` when the request is refused
 #: (the state is ``_ST_ERR`` in that case). ``0`` keeps its historical meaning
 #: "no specific code / generic owner error".
-_ERR_NONE, _ERR_COORDS = 0, 1
+_ERR_NONE, _ERR_COORDS, _ERR_RECLAIM = 0, 1, 2
 
 _ST_EMPTY, _ST_REQ, _ST_DONE, _ST_ERR = 0, 1, 2, 3
 
@@ -501,6 +659,10 @@ BOUNDED_REASONS = frozenset({
     #: any slot was taken (or the lease was quarantined); the pair falls back to
     #: the CPU on the same decoded CHW.
     "out_of_memory",
+    #: P8: the owner's pool-retention policy failed closed (it could not prove
+    #: the allocator stays inside the admitted device model). The pair takes the
+    #: proven CPU fallback; no NEW device allocation is attempted.
+    "vram_reclaim_failed",
 })
 
 
@@ -523,7 +685,8 @@ def _owner_stats_words() -> dict:
     ``_VRAM_UNKNOWN_WORDS``) so an unwritten segment cannot fake an empty pool.
     """
     return {
-        name: (-1.0 if name in _VRAM_UNKNOWN_WORDS else 0.0)
+        name: (-1.0 if (name in _VRAM_UNKNOWN_WORDS
+                        or name in _RECLAIM_UNKNOWN_WORDS) else 0.0)
         for name, _kind in _OWNER_STATS_LAYOUT
     }
 
@@ -541,7 +704,10 @@ def _write_owner_stats(view, stats: dict) -> None:
             value = stats.get(name)
             if value is None:
                 view[idx] = (
-                    -1.0 if name in _VRAM_UNKNOWN_WORDS else 0.0
+                    -1.0
+                    if (name in _VRAM_UNKNOWN_WORDS
+                        or name in _RECLAIM_UNKNOWN_WORDS)
+                    else 0.0
                 )
             else:
                 view[idx] = float(value)
@@ -1502,8 +1668,131 @@ def read_owner_stats(view) -> dict:
         #: P6: SPARSE VRAM gauges (sampled low/high water, never global peaks).
         #: ``available=False`` (and every byte count None) when never sampled.
         "vram": _vram_block(values),
+        #: P8: owner-side pool-retention reclaim (bounded fail-closed policy).
+        "pool_reclaim": _reclaim_block(values),
     }
     return out
+
+
+def _reclaim_block(values: dict) -> dict:
+    """P8 guard counters as a bounded, JSON-safe block (never fabricated).
+
+    The guard's contract is the ENVELOPE: ``reserved (used + cached) + one
+    request <= admitted bound``. The block therefore publishes the bound (with
+    its source), the one-request transient, the reserved total before/after the
+    last trim and the resulting ratios, so a manifest alone answers "was the
+    owner ever over the model it was admitted with".
+
+    A ZEROED segment (the owner never attached/wrote) publishes ``state=None``
+    and ``reason='reclaim_not_observed'`` with every byte gauge ``None``: an
+    unwritten 0 is never presented as a measurement, and an ABSENT guard is
+    never disguised as a healthy run.
+    """
+    code = int(float(values.get("reclaim_fail_code", 0.0) or 0.0))
+    state_code = int(float(values.get("reclaim_state", 0.0) or 0.0))
+    closed = bool(float(values.get("reclaim_fail_closed", 0.0)) >= 0.5)
+    attempts = int(values.get("reclaim_attempts", 0.0))
+    bound = _known_bytes(values.get("reclaim_bound_bytes"))
+    observed = bool(attempts > 0 or (bound or 0) > 0 or state_code > 0)
+    bound_source = _RECLAIM_BOUND_SOURCE_NAMES.get(
+        int(float(values.get("reclaim_bound_source", 0.0) or 0.0)))
+    reserved_before = _known_bytes(values.get("reclaim_reserved_before"))
+    reserved_after = _known_bytes(values.get("reclaim_reserved_after"))
+    peak_request = _known_bytes(values.get("reclaim_peak_request_bytes"))
+
+    def _ratio(value, extra=0):
+        if value is None or not bound:
+            return None
+        return round((float(value) + float(extra)) / float(bound), 3)
+
+    return {
+        "available": True,
+        "reason": None if observed else "reclaim_not_observed",
+        "schema": "zegrid-owner-pool-reclaim-p8",
+        "basis": "own_default_pool_counters_at_inter_request_boundary",
+        "guard": "reserved_total_plus_one_request_vs_admitted_bound",
+        "state": _RECLAIM_STATE_NAMES.get(state_code) if observed else None,
+        "fail_closed": closed,
+        "fail_reason": _RECLAIM_FAIL_NAMES.get(code),
+        "bound_bytes": bound if observed else None,
+        "bound_source": bound_source if observed else None,
+        "one_request_bytes": (
+            peak_request if observed else None),
+        "attempts": attempts,
+        "releases": int(values.get("reclaim_releases", 0.0)),
+        "ineffective": int(values.get("reclaim_ineffective", 0.0)),
+        "probe_errors": int(values.get("reclaim_probe_errors", 0.0)),
+        "refused_requests": int(values.get("reclaim_refused_requests", 0.0)),
+        "reserved_before_bytes": (
+            reserved_before if observed else None),
+        "reserved_after_bytes": (
+            reserved_after if observed else None),
+        "reserved_vs_bound_ratio": _ratio(reserved_after),
+        "reserved_plus_next_vs_bound_ratio": _ratio(
+            reserved_after, peak_request or 0),
+        "cached_before_bytes": (
+            _known_bytes(values.get("reclaim_bytes_before"))
+            if observed else None),
+        "cached_after_bytes": (
+            _known_bytes(values.get("reclaim_bytes_after"))
+            if observed else None),
+        "pool_used_after_bytes": (
+            _known_bytes(values.get("reclaim_used_after"))
+            if observed else None),
+        "released_total_bytes": int(
+            values.get("reclaim_released_total_bytes", 0.0)),
+        "peak_cached_bytes": (
+            _known_bytes(values.get("reclaim_peak_cached_bytes"))
+            if observed else None),
+        "cached_high_water_bytes": (
+            _known_bytes(values.get("reclaim_high_water_bytes"))
+            if observed else None),
+        "last_request": (
+            _known_bytes(values.get("reclaim_last_request"))
+            if observed else None),
+        "seconds": {
+            "sum": values.get("reclaim_sum_s"),
+            "max": values.get("reclaim_max_s"),
+        },
+        "semantics": {
+            "guard": "the pool's TOTAL reservation (used + cached, NOT the "
+                     "cache alone) plus ONE upcoming request must fit the "
+                     "admitted device bound before the next allocation",
+            "bound_bytes": "the EXACT device_bound_bytes the handle was "
+                           "admitted with",
+            "bound_source": "admitted = taken from the handle payload; "
+                            "recomputed = same formula rebuilt by the owner "
+                            "because the payload carried no bound",
+            "one_request_bytes": "slot_bytes: f64 source + coords + f64 output "
+                                 "of one request",
+            "reserved_vs_bound_ratio": "reserved_after / bound (shown even "
+                                       "when over 1)",
+            "attempts": "free_all_blocks() calls actually made",
+            "releases": "attempts that returned cached bytes",
+            "pool_used_after_bytes": "the pool's LIVE bytes after the trim: it "
+                                    "must still contain the P5 lease "
+                                    "(lease preserved)",
+            "state": "active / inert_no_caching_pool / failed_closed; an "
+                     "absent guard is never reported as healthy",
+            "fail_closed": "the guard proved the envelope cannot be kept; "
+                           "later requests are refused with a bounded code and "
+                           "take the CPU fallback",
+        },
+        "notes": [
+            "only UNUSED pool blocks are released: a live array (the leased "
+            "coords) is never freed by free_all_blocks",
+            "free_all_blocks is a cudaFree-class call and MAY synchronize; its "
+            "measured wall cost is published in seconds",
+            "the routine trim is amortised (>= RECLAIM_MIN_REQUESTS_BETWEEN "
+            "served requests); the envelope check is urgent and bypasses it",
+            "no memGetInfo is used: on WDDM the driver free figure is not a "
+            "usable gate (P6 measured it collapsing to 0)",
+            "the admitted bound is never enlarged by max(high_water, bound)",
+            "a burst can still exceed the model INSIDE the just-completed "
+            "request; CUDA OOM during an allocation or under external pressure "
+            "is still possible and takes the existing CPU fallback",
+        ],
+    }
 
 
 def summarize_vram_pressure(vram, *, vram_free_at_admission=None,
@@ -1702,6 +1991,446 @@ class GpuPhotometryUnavailable(RuntimeError):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = str(reason)
+
+
+# ------------------------------------------------------- pool reclaim policy
+def pool_request_peak_bytes(*, max_src_px, max_area_px) -> int:
+    """Device bytes ONE in-flight request can hold: f64 source + coords + out.
+
+    Identical to ``plan_requirements()['device_live_bytes']`` and to the handle's
+    ``slot_bytes``, recomputed from the owner's own payload so the guard prices
+    exactly the request the admission priced.
+    """
+    return int(
+        8 * int(max_src_px) + 16 * int(max_area_px) + 8 * int(max_area_px)
+    )
+
+
+def pool_reclaim_bound_bytes(*, slots, max_src_px, max_area_px) -> int:
+    """FALLBACK recomputation of the admitted DEVICE bound (same formula).
+
+    The owner normally receives the EXACT ``device_bound_bytes`` the handle was
+    admitted with. This function is only the fallback for payloads that do not
+    carry it (older payloads, test doubles) and reproduces
+    ``DEVICE_LIVE_FACTOR * device_live + DEVICE_FIXED_OVERHEAD + K*16*A_max``,
+    i.e. ``plan_vram_refund``'s ``device_bound_bytes`` for ``K = slots``.
+    """
+    live = pool_request_peak_bytes(max_src_px=max_src_px,
+                                   max_area_px=max_area_px)
+    retained = int(slots) * 16 * int(max_area_px)
+    return int(DEVICE_LIVE_FACTOR * live + DEVICE_FIXED_OVERHEAD_BYTES
+               + retained)
+
+
+def build_reclaim_policy(payload) -> tuple[Any, str | None]:
+    """Build the owner policy; an INIT failure is a FAIL-CLOSED state.
+
+    Returns ``(policy, None)`` or ``(None, 'reclaim_init_failed')``. The caller
+    MUST treat the second form as "refuse GPU requests", never as "policy off":
+    silently disabling the only guard over the allocator is exactly the defect
+    P8 exists to prevent.
+    """
+    payload = payload if isinstance(payload, dict) else {}
+    try:
+        peak = pool_request_peak_bytes(
+            max_src_px=payload.get("max_src_px", 0),
+            max_area_px=payload.get("max_area_px", 0),
+        )
+    except Exception:  # noqa: BLE001 - malformed payload == cannot guard
+        return None, "reclaim_init_failed"
+    source = "admitted"
+    bound = 0
+    try:
+        raw = payload.get("device_bound_bytes")
+        bound = int(raw) if raw is not None else 0
+    except Exception:  # noqa: BLE001
+        bound = 0
+    if bound <= 0:
+        source = "recomputed"
+        try:
+            bound = pool_reclaim_bound_bytes(
+                slots=payload.get("slots", 0),
+                max_src_px=payload.get("max_src_px", 0),
+                max_area_px=payload.get("max_area_px", 0),
+            )
+        except Exception:  # noqa: BLE001
+            return None, "reclaim_init_failed"
+    try:
+        return PoolReclaimPolicy(peak_bytes=peak, bound_bytes=bound,
+                                 bound_source=source), None
+    except Exception:  # noqa: BLE001 - cannot build the guard == cannot serve
+        return None, "reclaim_init_failed"
+
+
+def _default_pool(cp) -> tuple[Any, str | None]:
+    """``(pool, reason)`` for this backend's caching allocator.
+
+    ``(None, 'no_pool_accessor')`` / ``(None, 'no_default_pool')`` mean there is
+    NO cache: CuPy hands each array back when the last reference dies, so
+    nothing can be retained and the policy is INERT (an EXPLICIT state, see
+    ``state``/``reason``; not a fabricated "healthy" run).
+    ``(None, 'pool_unavailable')`` is a real backend fault (the accessor raised)
+    and the policy fails closed.
+    """
+    getter = getattr(cp, "get_default_memory_pool", None)
+    if not callable(getter):
+        return None, "no_pool_accessor"
+    try:
+        pool = getter()
+    except Exception:  # noqa: BLE001 - reported, never raised out of a probe
+        return None, "pool_unavailable"
+    if pool is None:
+        return None, "no_default_pool"
+    return pool, None
+
+
+def sample_pool_counters(cp) -> dict:
+    """ONE fresh SAME-OWNER allocator reading (no driver call, no sync).
+
+    ``used_bytes`` is what the pool hands out right now (live arrays, INCLUDING
+    the P5 lease), ``total_bytes`` what it reserved from the driver, so
+    ``cached = total - used`` and ``total = used + cached`` are the two quantities
+    the guard needs. Counter reads are plain allocator bookkeeping: this function
+    never calls ``cudaMemGetInfo``, never synchronizes a stream and never
+    allocates. A failing counter is a bounded token, never a fabricated 0.
+    """
+    out: dict = {"used_bytes": None, "total_bytes": None, "errors": [],
+                 "no_pool": False, "reason": None, "ok": False}
+    pool, why = _default_pool(cp)
+    if pool is None:
+        out["reason"] = why
+        if why == "pool_unavailable":
+            out["errors"].append("pool_unavailable")
+        else:
+            out["no_pool"] = True
+        return out
+    try:
+        out["used_bytes"] = int(pool.used_bytes())
+    except Exception:  # noqa: BLE001
+        out["errors"].append("pool_used")
+    try:
+        out["total_bytes"] = int(pool.total_bytes())
+    except Exception:  # noqa: BLE001
+        out["errors"].append("pool_total")
+    out["ok"] = (out["used_bytes"] is not None
+                 and out["total_bytes"] is not None)
+    return out
+
+
+class PoolReclaimPolicy:
+    """Pure owner-side guard over the TOTAL device reservation (P8).
+
+    The bug this replaces: bounding only the CACHE is not a bound. A pool can
+    hold ``used + cached = 2.0 GiB`` while its cache alone (1.2 GiB) sits below a
+    raised threshold, and the next request is then admitted into a device that
+    already holds more than the admitted model allows. The guard therefore
+    compares, at every safe inter-request boundary:
+
+        total_reserved (= pool used + cached) + one_request_peak  <=  bound
+
+    where ``bound`` is the EXACT ``device_bound_bytes`` the handle was admitted
+    with (payload, ``bound_source == 'admitted'``) or, only when absent, the same
+    formula recomputed by the owner (``'recomputed'``). ``total`` already contains
+    the live lease, and ``one_request_peak`` is one request's transient, so
+    neither the lease nor the request is counted twice. The formula is
+    DELIBERATELY CONSERVATIVE: the admitted bound already contains
+    ``DEVICE_LIVE_FACTOR`` of slack, which is why the check still leaves that
+    slack free rather than assuming the pool will reuse shape-compatible cached
+    blocks (it may not).
+
+    Decisions (all numbers are policy choices, published in the counters):
+
+    * ENVELOPE (urgent, bypasses hysteresis): ``total > bound`` or
+      ``total + peak > bound`` -> trim UNUSED blocks now; if the post-trim
+      reading still violates the envelope, FAIL CLOSED before the next device
+      allocation (``pool_total_above_bound`` / ``pool_no_capacity_next_request``);
+    * ROUTINE: ``cached >= cached_high_water`` and
+      ``requests_since >= min_requests`` -> trim, at most one trim per
+      ``min_requests`` served requests (bounded churn);
+    * an INEFFECTIVE routine trim backs the threshold off (x2, capped); after
+      ``max_ineffective`` consecutive ones the policy fails closed;
+    * a counter that cannot be read, a missing/raising ``free_all_blocks``, a
+      pool whose ``used`` is 0 while the owner provably holds a lease (custom
+      allocator: the default pool is not the active one) and an init/boundary
+      exception all FAIL CLOSED with a bounded reason.
+
+    A backend with no caching pool retains nothing, so the policy is INERT there
+    - but that state is published explicitly (``state``/``reason``), never
+    disguised as "no requests / healthy".
+    """
+
+    def __init__(self, *, peak_bytes, bound_bytes, bound_source="recomputed",
+                 floor_bytes=None,
+                 peak_factor=None,
+                 min_requests=None,
+                 min_drop_bytes=None,
+                 max_ineffective=None,
+                 backoff_max=None):
+        # POLICY constants resolve from the module at CALL time, so the same
+        # object the owner builds can be parametrised by a test double.
+        if floor_bytes is None:
+            floor_bytes = RECLAIM_CACHED_FLOOR_BYTES
+        if peak_factor is None:
+            peak_factor = RECLAIM_REQUEST_PEAK_FACTOR
+        if min_requests is None:
+            min_requests = RECLAIM_MIN_REQUESTS_BETWEEN
+        if min_drop_bytes is None:
+            min_drop_bytes = RECLAIM_MIN_DROP_BYTES
+        if max_ineffective is None:
+            max_ineffective = RECLAIM_MAX_INEFFECTIVE
+        if backoff_max is None:
+            backoff_max = RECLAIM_BACKOFF_MAX
+        self.peak_bytes = max(0, int(peak_bytes))
+        self.bound_bytes = max(0, int(bound_bytes))
+        self.bound_source = str(bound_source or "recomputed")
+        self.floor_bytes = max(0, int(floor_bytes))
+        self.min_requests = max(1, int(min_requests))
+        self.min_drop_bytes = max(1, int(min_drop_bytes))
+        self.max_ineffective = max(1, int(max_ineffective))
+        self.backoff_max = max(1, int(backoff_max))
+        self.cached_high_water = max(
+            self.floor_bytes, int(peak_factor) * self.peak_bytes
+        )
+        # NO max(high_water, bound) clamp: the bound is the admission model and
+        # must never be silently enlarged. When the routine threshold sits above
+        # the bound, the envelope rule governs (and may fail closed).
+        # -- state -----------------------------------------------------
+        self.requests_since = 0
+        self.attempts = 0
+        self.releases = 0
+        self.ineffective = 0
+        self.ineffective_total = 0
+        self.probe_errors = 0
+        self.released_total_bytes = 0
+        self.backoff = 1
+        self.last_cached_bytes = None
+        self.last_total_bytes = None
+        self.last_before_reserved_bytes = None
+        self.last_after_reserved_bytes = None
+        self.last_used_after_bytes = None
+        self.peak_cached_bytes = 0
+        self.peak_total_bytes = 0
+        self.pool_available = True
+        self.pool_reason = None
+        self.pool_mismatch = False
+        self.state = _RECLAIM_STATE_ACTIVE
+        self.fail_closed = False
+        self.fail_reason = None
+
+    # -- state helpers ---------------------------------------------------
+    @property
+    def refused(self) -> bool:
+        return bool(self.fail_closed)
+
+    @property
+    def inert(self) -> bool:
+        return not bool(self.pool_available)
+
+    @property
+    def threshold_bytes(self) -> int:
+        """Routine trim threshold; may exceed the bound (envelope governs then)."""
+        return int(self.cached_high_water * int(self.backoff))
+
+    def envelope_ok(self, total_bytes) -> bool:
+        """``total + one upcoming request`` fits the admitted bound."""
+        if total_bytes is None:
+            return False
+        try:
+            return int(total_bytes) + int(self.peak_bytes) <= int(self.bound_bytes)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def mark_inert(self, reason=None) -> None:
+        self.pool_available = False
+        self.pool_reason = str(reason or "no_default_pool")
+        self.state = _RECLAIM_STATE_INERT_NO_POOL
+
+    def fail(self, reason: str) -> None:
+        """Fail closed once, with the FIRST bounded reason (never overwritten)."""
+        if self.fail_closed:
+            return
+        self.fail_closed = True
+        self.fail_reason = str(reason)
+        self.state = _RECLAIM_STATE_FAILED_CLOSED
+
+    # -- decisions -------------------------------------------------------
+    def observe(self, sample, *, known_live_bytes=0) -> str:
+        """Fold ONE fresh counter sample; keep/reclaim/fail_closed/inert."""
+        if self.fail_closed:
+            return "fail_closed"
+        if not self.pool_available:
+            return "inert"
+        self.requests_since += 1
+        sample = sample if isinstance(sample, dict) else {}
+        if sample.get("no_pool"):
+            # Nothing can be retained without a caching pool: an EXPLICIT inert
+            # state, not a refusal and not a silent "everything is fine".
+            self.mark_inert(sample.get("reason"))
+            return "inert"
+        used = sample.get("used_bytes")
+        total = sample.get("total_bytes")
+        if used is None or total is None:
+            self.probe_errors += 1
+            self.fail("pool_probe_failed")
+            return "fail_closed"
+        used = int(used)
+        total = int(total)
+        if (used == 0 and total == 0
+                and int(known_live_bytes or 0) > 0):
+            # The owner provably holds a lease array but the default pool reports
+            # NOTHING alive: a custom allocator is in use (or the pool is not the
+            # one we think). The guard cannot measure its own device use, so it
+            # cannot prove the envelope: fail closed, explicitly.
+            self.pool_mismatch = True
+            self.fail("pool_not_active_suspected")
+            return "fail_closed"
+        cached = total - used
+        if cached < 0:
+            cached = 0
+        self.last_cached_bytes = int(cached)
+        self.last_total_bytes = int(total)
+        self.peak_cached_bytes = max(self.peak_cached_bytes, int(cached))
+        self.peak_total_bytes = max(self.peak_total_bytes, int(total))
+        # ENVELOPE first: the committed reservation plus ONE upcoming request
+        # must fit the admitted bound. Urgent, hysteresis does not apply.
+        if int(total) > int(self.bound_bytes):
+            return "reclaim"
+        if not self.envelope_ok(total):
+            return "reclaim"
+        if (cached >= self.threshold_bytes
+                and self.requests_since >= self.min_requests):
+            return "reclaim"
+        return "keep"
+
+    def record_reclaim(self, *, before_sample, after_sample) -> bool:
+        """Evaluate ONE release attempt against the envelope, then the churn."""
+        self.requests_since = 0
+        before = before_sample if isinstance(before_sample, dict) else {}
+        after = after_sample if isinstance(after_sample, dict) else {}
+        b_used, b_total = before.get("used_bytes"), before.get("total_bytes")
+        a_used, a_total = after.get("used_bytes"), after.get("total_bytes")
+        if b_used is None or b_total is None:
+            self.probe_errors += 1
+            self.fail("pool_probe_failed")
+            return False
+        if a_used is None or a_total is None:
+            self.probe_errors += 1
+            self.fail("pool_probe_failed_after_reclaim")
+            return False
+        b_total = max(0, int(b_total))
+        a_total = max(0, int(a_total))
+        self.last_before_reserved_bytes = b_total
+        self.last_after_reserved_bytes = a_total
+        self.last_used_after_bytes = int(a_used)
+        self.last_total_bytes = a_total
+        self.last_cached_bytes = max(0, a_total - int(a_used))
+        # ---- SAFETY FIRST: the envelope is the contract, not the churn ----
+        if a_total > self.bound_bytes:
+            self.fail("pool_total_above_bound")
+            return False
+        if not self.envelope_ok(a_total):
+            self.fail("pool_no_capacity_next_request")
+            return False
+        freed = max(0, b_total - a_total)
+        need = min(self.min_drop_bytes, max(1, b_total // 8))
+        if freed >= need:
+            self.ineffective = 0
+            self.backoff = 1
+            self.releases += 1
+            self.released_total_bytes += int(freed)
+            return True
+        self.ineffective += 1
+        self.ineffective_total += 1
+        if self.ineffective >= self.max_ineffective:
+            self.fail("pool_reclaim_ineffective")
+            return False
+        self.backoff = min(self.backoff * 2, self.backoff_max)
+        return False
+
+
+def reclaim_pool_blocks(cp, policy) -> dict:
+    """Trim UNUSED default-pool blocks at a safe boundary, then re-check.
+
+    ``free_all_blocks()`` is a ``cudaFree``-class call: it returns every block
+    the pool holds but no array references and it MAY synchronize the device
+    (the legacy cudaFree semantics), which is exactly why it is amortised by the
+    hysteresis and measured. Live arrays (the P5 lease) are never affected.
+
+    The fresh before/after readings make the outcome measurable: the guard then
+    decides from the POST-trim reservation whether the next request may be
+    admitted at all. Returns a bounded report (never raises); ``seconds`` is the
+    wall cost of the whole attempt.
+    """
+    t0 = time.perf_counter()
+    out: dict = {
+        "attempted": False, "freed": False,
+        "cached_before_bytes": None, "cached_after_bytes": None,
+        "reserved_before_bytes": None, "reserved_after_bytes": None,
+        "used_after_bytes": None, "released_bytes": 0,
+        "seconds": 0.0, "reason": None,
+    }
+
+    def _done():
+        out["seconds"] = time.perf_counter() - t0
+        return out
+
+    pool, why = _default_pool(cp)
+    if pool is None:
+        if why == "pool_unavailable":
+            out["reason"] = "pool_unavailable"
+            if policy is not None:
+                policy.fail("pool_probe_failed")
+        else:
+            out["reason"] = str(why or "no_default_pool")
+            if policy is not None:
+                policy.mark_inert(out["reason"])
+        return _done()
+    free_all = getattr(pool, "free_all_blocks", None)
+    if not callable(free_all):
+        out["reason"] = "pool_reclaim_unavailable"
+        if policy is not None:
+            policy.fail("pool_reclaim_unavailable")
+        return _done()
+    before_sample = sample_pool_counters(cp)
+    if (before_sample.get("used_bytes") is None
+            or before_sample.get("total_bytes") is None):
+        out["reason"] = "pool_probe_failed"
+        if policy is not None:
+            policy.probe_errors += 1
+            policy.fail("pool_probe_failed")
+        return _done()
+    out["attempted"] = True
+    out["reserved_before_bytes"] = int(before_sample["total_bytes"])
+    out["cached_before_bytes"] = int(max(
+        0, int(before_sample["total_bytes"]) - int(before_sample["used_bytes"])))
+    if policy is not None:
+        policy.attempts += 1
+    try:
+        free_all()
+    except Exception:  # noqa: BLE001 - a failed release is a bounded state
+        out["reason"] = "pool_reclaim_error"
+        if policy is not None:
+            policy.fail("pool_reclaim_error")
+        return _done()
+    after_sample = sample_pool_counters(cp)
+    if (after_sample.get("used_bytes") is None
+            or after_sample.get("total_bytes") is None):
+        out["reason"] = "pool_probe_failed_after_reclaim"
+        if policy is not None:
+            policy.probe_errors += 1
+            policy.fail("pool_probe_failed_after_reclaim")
+        return _done()
+    out["reserved_after_bytes"] = int(after_sample["total_bytes"])
+    out["used_after_bytes"] = int(after_sample["used_bytes"])
+    out["cached_after_bytes"] = int(max(
+        0, int(after_sample["total_bytes"]) - int(after_sample["used_bytes"])))
+    out["released_bytes"] = int(max(
+        0, int(before_sample["total_bytes"]) - int(after_sample["total_bytes"])))
+    if policy is not None:
+        out["freed"] = bool(policy.record_reclaim(
+            before_sample=before_sample, after_sample=after_sample))
+    return _done()
+
 
 
 # ---------------------------------------------------------------- helpers
@@ -1912,6 +2641,10 @@ class _CoordsLeaseError(RuntimeError):
     def __init__(self, code: int = 1):
         super().__init__("coords_lease")
         self.code = int(code)
+
+
+class _ReclaimRefused(RuntimeError):
+    """A refused request: the pool-reclaim policy failed closed (P8)."""
 
 
 class _OwnerCoordsLease:
@@ -2197,13 +2930,19 @@ class _Client:
             self._quarantine(slot, "generation")
             raise GpuPhotometryUnavailable("generation_mismatch")
         if int(self.meta[slot, _M_STATE]) != _ST_DONE:
-            # Bounded owner refusal: a stale/malformed lease or a shape that does
-            # not match the retained coords is reported as coords_missing, never
-            # as a served result.
-            refused_coords = int(self.meta[slot, _M_ERR]) == _ERR_COORDS
+            # Bounded owner refusal: a stale/malformed lease, an over-committed
+            # allocator state (P8) or a shape that does not match the retained
+            # coords is reported with the reason the owner proved, never as a
+            # served result.
+            err = int(self.meta[slot, _M_ERR])
             self._quarantine(slot, "owner_error")
-            if refused_coords:
+            if err == _ERR_COORDS:
                 raise GpuPhotometryUnavailable("coords_missing")
+            if err == _ERR_RECLAIM:
+                # P8 fail-closed: the owner will not attempt another device
+                # allocation, so this pair (and the following ones) take the
+                # proven CPU fallback instead of risking a silent over-commit.
+                raise GpuPhotometryUnavailable("vram_reclaim_failed")
             raise GpuPhotometryUnavailable("owner_error")
         # The generation/status validation above is its own (tiny) stage so
         # ``copy_s`` below means the result copy and nothing else.
@@ -2454,6 +3193,12 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
     #: counts the cadence samples, never the startup/terminal ones, and
     #: ``terminal`` keeps the shutdown sample to exactly one.
     _vram_state = {"attempts": 0, "terminal": False}
+    #: ZM-PHOTO-GPU-VRAM-RECLAIM-P8: the owner-side pool-retention guard (pure
+    #: decision object, created below from THIS owner's own payload).
+    _reclaim = None
+    #: A policy that could not even be CONSTRUCTED is a fail-closed state, never
+    #: a silently disabled guard.
+    _reclaim_error = None
     try:
         _t_start = time.perf_counter()
         import cupy as cp  # noqa: PLC0415
@@ -2462,6 +3207,24 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
 
         _t_import = time.perf_counter()
         runtime = cp.cuda.runtime
+        # P8: the guard compares the pool's TOTAL reservation (used + cached)
+        # plus ONE upcoming request against the EXACT admitted device bound.
+        # ``device_bound_bytes`` comes from the handle payload; the owner never
+        # trusts a client number and never invents a constant.
+        _reclaim, _reclaim_error = build_reclaim_policy(payload)
+        if _reclaim is not None:
+            stats["reclaim_high_water_bytes"] = float(
+                _reclaim.cached_high_water)
+            stats["reclaim_bound_bytes"] = float(_reclaim.bound_bytes)
+            stats["reclaim_bound_source"] = float(
+                _RECLAIM_BOUND_SOURCE_CODES.get(_reclaim.bound_source, 0))
+            stats["reclaim_peak_request_bytes"] = float(_reclaim.peak_bytes)
+            stats["reclaim_state"] = float(_RECLAIM_STATE_ACTIVE)
+        else:
+            stats["reclaim_fail_closed"] = 1.0
+            stats["reclaim_state"] = float(_RECLAIM_STATE_FAILED_CLOSED)
+            stats["reclaim_fail_code"] = float(
+                _RECLAIM_FAIL_CODES.get(_reclaim_error or "", 0))
         props = runtime.getDeviceProperties(0)
         name = props.get("name")
         if isinstance(name, bytes):
@@ -2590,6 +3353,95 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
             max_src_px=int(payload["max_src_px"]),
         )
 
+        def _reclaim_boundary():
+            """P8: ONE envelope decision (+ maybe ONE trim) between requests.
+
+            Called ONLY at the safe inter-request boundary, after the request's
+            ephemeral device references were dropped: the only live device
+            arrays left are the lease entries, so ``free_all_blocks()`` can only
+            return blocks nothing references. The decision is made from the
+            pool's TOTAL reservation plus ONE upcoming request against the
+            admitted bound, and the caller treats an exception here as
+            FAIL-CLOSED (never as "carry on").
+            """
+            if _reclaim is None or _reclaim.refused or _reclaim.inert:
+                # A failed init is handled by the request gate (refusal); an
+                # already failed/inert policy has nothing to decide.
+                return
+            _sample = sample_pool_counters(_cp)
+            _action = _reclaim.observe(
+                _sample, known_live_bytes=coords_lease.retained_bytes())
+            # Publish the policy state whatever the decision (bounded gauges).
+            try:
+                stats["reclaim_high_water_bytes"] = float(
+                    _reclaim.cached_high_water)
+                stats["reclaim_bound_bytes"] = float(_reclaim.bound_bytes)
+                stats["reclaim_bound_source"] = float(
+                    _RECLAIM_BOUND_SOURCE_CODES.get(
+                        _reclaim.bound_source, 0))
+                stats["reclaim_peak_request_bytes"] = float(
+                    _reclaim.peak_bytes)
+                stats["reclaim_peak_cached_bytes"] = float(
+                    _reclaim.peak_cached_bytes)
+                if _reclaim.last_total_bytes is not None:
+                    stats["reclaim_reserved_after"] = float(
+                        _reclaim.last_total_bytes)
+                stats["reclaim_state"] = float(_reclaim.state)
+                if _reclaim.fail_closed and not stats.get("reclaim_fail_closed"):
+                    stats["reclaim_fail_code"] = float(
+                        _RECLAIM_FAIL_CODES.get(_reclaim.fail_reason or "", 0))
+                stats["reclaim_fail_closed"] = (
+                    1.0 if _reclaim.fail_closed else 0.0)
+            except Exception:  # noqa: BLE001 - telemetry never serves
+                pass
+            if _action != "reclaim":
+                return
+            _res = reclaim_pool_blocks(_cp, _reclaim)
+            try:
+                stats["reclaim_last_request"] = float(
+                    stats.get("requests_done", 0.0) or 0.0)
+                stats["reclaim_sum_s"] = (
+                    float(stats.get("reclaim_sum_s", 0.0))
+                    + float(_res.get("seconds") or 0.0))
+                stats["reclaim_max_s"] = max(
+                    float(stats.get("reclaim_max_s", 0.0)),
+                    float(_res.get("seconds") or 0.0))
+                for _key, _word in (
+                    ("reserved_before_bytes", "reclaim_reserved_before"),
+                    ("reserved_after_bytes", "reclaim_reserved_after"),
+                    ("cached_before_bytes", "reclaim_bytes_before"),
+                    ("cached_after_bytes", "reclaim_bytes_after"),
+                    ("used_after_bytes", "reclaim_used_after"),
+                ):
+                    _value = _res.get(_key)
+                    if _value is not None:
+                        stats[_word] = float(_value)
+                stats["reclaim_released_total_bytes"] = float(
+                    stats.get("reclaim_released_total_bytes", 0.0)
+                ) + float(_res.get("released_bytes") or 0)
+                if _res.get("attempted"):
+                    stats["reclaim_attempts"] = float(
+                        stats.get("reclaim_attempts", 0.0)) + 1.0
+                    if _res.get("freed"):
+                        stats["reclaim_releases"] = float(
+                            stats.get("reclaim_releases", 0.0)) + 1.0
+                    else:
+                        stats["reclaim_ineffective"] = float(
+                            stats.get("reclaim_ineffective", 0.0)) + 1.0
+                if _res.get("reason") in ("pool_probe_failed",
+                                          "pool_probe_failed_after_reclaim",
+                                          "pool_unavailable"):
+                    stats["reclaim_probe_errors"] = float(
+                        stats.get("reclaim_probe_errors", 0.0)) + 1.0
+                stats["reclaim_state"] = float(_reclaim.state)
+                stats["reclaim_fail_closed"] = (
+                    1.0 if _reclaim.fail_closed else 0.0)
+                if _reclaim.fail_reason:
+                    stats["reclaim_fail_code"] = float(
+                        _RECLAIM_FAIL_CODES.get(_reclaim.fail_reason, 0))
+            except Exception:  # noqa: BLE001 - diagnostics never break serving
+                pass
+
         while not stop.is_set():
             try:
                 slot = req_q.get(timeout=0.2)
@@ -2610,6 +3462,29 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
                 sw = int(meta[slot, _M_SW])
                 a = int(meta[slot, _M_A])
                 lease_word = int(meta[slot, _M_LEASE])
+                # P8 FAIL CLOSED, BEFORE any device allocation: once the guard
+                # has proven it cannot keep the admitted envelope (or could not
+                # even be built), no NEW GPU allocation is attempted. The bounded
+                # code lets the client take the proven CPU fallback for this
+                # pair instead of risking a silent over-commit.
+                if _reclaim_error is not None or (
+                        _reclaim is not None and _reclaim.refused):
+                    meta[slot, _M_ERR] = _ERR_RECLAIM
+                    try:
+                        stats["reclaim_refused_requests"] += 1.0
+                        stats["reclaim_state"] = float(
+                            _RECLAIM_STATE_FAILED_CLOSED)
+                        stats["reclaim_fail_closed"] = 1.0
+                        if _reclaim_error is not None:
+                            stats["reclaim_fail_code"] = float(
+                                _RECLAIM_FAIL_CODES.get(_reclaim_error, 0))
+                        elif _reclaim.fail_reason:
+                            stats["reclaim_fail_code"] = float(
+                                _RECLAIM_FAIL_CODES.get(
+                                    _reclaim.fail_reason, 0))
+                    except Exception:  # noqa: BLE001 - diagnostics never serve
+                        pass
+                    raise _ReclaimRefused()
                 _t_req0 = time.perf_counter()
                 d_src = cp.asarray(src_buf[slot, : sh * sw].reshape(sh, sw))
                 _t_h2d_src = time.perf_counter()
@@ -2747,6 +3622,22 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
                     ev_done[slot].set()
                 except Exception:  # noqa: BLE001
                     pass
+                # ---- P8: SAFE INTER-REQUEST BOUNDARY ----
+                # Drop THIS request's device references FIRST. ``d_coords`` may
+                # be the LEASED array (still referenced by the lease) and
+                # ``d_src``/``values`` are ephemeral; once these names are gone
+                # the only live device arrays are the lease entries, so a pool
+                # release here can never touch a leased array or an in-flight
+                # request. Wrapped: policy/telemetry can never break serving.
+                d_src = d_coords = values = None
+                try:
+                    _reclaim_boundary()
+                except Exception:  # noqa: BLE001 - never fatal
+                    # FAIL CLOSED: a guard that cannot RUN cannot prove the
+                    # envelope, so the next request must not allocate. It is
+                    # never silently disabled.
+                    if _reclaim is not None:
+                        _reclaim.fail("reclaim_boundary_error")
         # Publish BEFORE closing: a numpy view over a closed SharedMemory is a
         # use-after-free, so no counter write may ever follow close().
         if stats_view is not None:
@@ -2964,6 +3855,37 @@ class GpuOwnerHandle:
                     "segment_bytes": int(OWNER_SHAPE_BYTES),
                     "label": "correlated_request_not_proven_allocation",
                 },
+                #: P8: owner-side pool-retention GUARD (the first active policy
+                #: in this module). It compares the pool's TOTAL reservation plus
+                #: one upcoming request against the EXACT admitted device bound
+                #: and fails closed when it cannot prove that envelope.
+                "pool_reclaim": {
+                    "schema": "zegrid-owner-pool-reclaim-p8",
+                    "policy": "trim_unused_pool_blocks_at_inter_request_"
+                              "boundary",
+                    "guard": "reserved_total(used+cached)+one_request<=bound",
+                    "bound_source": "admitted_device_bound_bytes",
+                    "probes": ["default_pool_used_bytes",
+                               "default_pool_total_bytes"],
+                    "memgetinfo_used": False,
+                    "per_request_probes_synchronize": False,
+                    "release_call": "free_all_blocks",
+                    "release_may_synchronize": True,
+                    "frees_live_arrays": False,
+                    "cached_floor_bytes": int(RECLAIM_CACHED_FLOOR_BYTES),
+                    "peak_factor": int(RECLAIM_REQUEST_PEAK_FACTOR),
+                    "min_requests_between": int(RECLAIM_MIN_REQUESTS_BETWEEN),
+                    "min_drop_bytes": int(RECLAIM_MIN_DROP_BYTES),
+                    "max_ineffective": int(RECLAIM_MAX_INEFFECTIVE),
+                    "backoff_max": int(RECLAIM_BACKOFF_MAX),
+                    "fail_closed_reasons": sorted(_RECLAIM_FAIL_CODES),
+                    "states": dict(_RECLAIM_STATE_NAMES),
+                    "custom_allocator": (
+                        "the guard can only measure the DEFAULT CuPy pool; a "
+                        "custom allocator leaves it inert (explicit state) and "
+                        "is detected/refused only when the pool reports no "
+                        "LIVE bytes while a lease is provably held"),
+                },
                 "overhead": (
                     "one fixed bounded shared counter array for the whole run "
                     f"(OWNER_STATS_BYTES = {OWNER_STATS_BYTES} B) plus one fixed "
@@ -2973,9 +3895,13 @@ class GpuOwnerHandle:
                     "served request (allocator bookkeeping only, no memGetInfo, "
                     "no allocation, no synchronization); ONE sparse "
                     "allocator/driver counter read every "
-                    "OWNER_VRAM_SAMPLE_EVERY requests (+2 around the run) and "
-                    "ZERO added synchronizations (the existing blocking D2H "
-                    "orders the events); no per-request log line"
+                    "OWNER_VRAM_SAMPLE_EVERY requests (+2 around the run); the "
+                    "P8 guard adds two allocator counter reads per served "
+                    "request (sync-free) and at most one ``free_all_blocks()`` "
+                    "per ``min_requests_between`` served requests (a "
+                    "cudaFree-class call that MAY synchronize, measured in the "
+                    "reclaim seconds); ZERO added synchronizations for the "
+                    "counter reads and no per-request log line"
                 ),
             },
         }
@@ -3372,6 +4298,11 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
             "slots": slots,
             "max_src_px": int(req["max_src_px"]),
             "max_area_px": int(req["max_area_px"]),
+            #: P8: the EXACT device bound this handle was admitted with, so the
+            #: owner's guard cannot drift from the admission model. Absent in an
+            #: older payload, in which case the owner recomputes the same formula
+            #: and publishes ``bound_source='recomputed'``.
+            "device_bound_bytes": int(device_bound),
             "meta_name": meta_seg.name,
             "src_name": src_seg.name,
             "coords_name": coords_seg.name,

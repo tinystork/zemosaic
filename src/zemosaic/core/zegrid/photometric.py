@@ -1105,6 +1105,50 @@ def _render_gpu_shape_line(owner_shape) -> str | None:
     )
 
 
+def _render_gpu_reclaim_line(reclaim) -> str | None:
+    """ONE bounded, durable pool-reclaim line (``None`` when never attached).
+
+    P8 is the first ACTIVE policy in this module: it releases only UNUSED pool
+    blocks at a safe inter-request boundary and fails closed (bounded reason,
+    CPU fallback) when it can no longer prove the allocator stays inside the
+    admitted device model. The line is compact whatever the run length; the
+    counters live in the shared segment and the manifest.
+    """
+    if not isinstance(reclaim, dict) or not reclaim.get("available"):
+        return None
+    secs = reclaim.get("seconds") or {}
+    return (
+        "[ZEGRID][VRAMRECLAIM] owner_pool "
+        f"state={reclaim.get('state') or 'not_observed'} "
+        f"observed={0 if reclaim.get('reason') else 1} "
+        f"attempts={int(reclaim.get('attempts') or 0)} "
+        f"releases={int(reclaim.get('releases') or 0)} "
+        f"ineffective={int(reclaim.get('ineffective') or 0)} "
+        f"probe_err={int(reclaim.get('probe_errors') or 0)} "
+        f"refused={int(reclaim.get('refused_requests') or 0)} "
+        f"fail_closed={int(bool(reclaim.get('fail_closed')))} "
+        f"reason={reclaim.get('fail_reason') or 'none'} "
+        f"bound_MiB={_fmt_mib(reclaim.get('bound_bytes'))}"
+        f"({reclaim.get('bound_source') or 'na'}) "
+        f"next_req_MiB={_fmt_mib(reclaim.get('one_request_bytes'))} "
+        f"reserved_MiB={_fmt_mib(reclaim.get('reserved_before_bytes'))}"
+        f"->{_fmt_mib(reclaim.get('reserved_after_bytes'))} "
+        f"reserved_vs_bound={reclaim.get('reserved_vs_bound_ratio')}"
+        f"/+next={reclaim.get('reserved_plus_next_vs_bound_ratio')} "
+        f"cache_MiB={_fmt_mib(reclaim.get('cached_before_bytes'))}"
+        f"->{_fmt_mib(reclaim.get('cached_after_bytes'))} "
+        f"used_after_MiB={_fmt_mib(reclaim.get('pool_used_after_bytes'))} "
+        f"peak_cache_MiB={_fmt_mib(reclaim.get('peak_cached_bytes'))} "
+        f"high_water_MiB={_fmt_mib(reclaim.get('cached_high_water_bytes'))} "
+        f"cost_s={_fmt_s(secs.get('sum'))}/{_fmt_s(secs.get('max'))} "
+        "| label=guard_is_reserved_plus_next_vs_admitted_bound; trim releases "
+        "unused blocks only; leased coords are live and never freed; "
+        "free_all_blocks is cudaFree-class and may sync; per-request counter "
+        "reads are sync-free; no memGetInfo (WDDM free is not a gate); "
+        "fail-closed means CPU fallback"
+    )
+
+
 def _wrap_sparse_vram_progress(progress, handle, emit):
     """Wrap a pairs progress callback with at most ``_GPU_VRAM_LOG_LINES`` sightings.
 
@@ -3728,6 +3772,14 @@ def compute_global_gauge(
             # and never enough data to grow with the run.
             if isinstance(_owner_shape, dict):
                 _gpu_diag["pool_shape_observed"] = _owner_shape
+            # ZM-PHOTO-GPU-VRAM-RECLAIM-P8: the reclaim policy block (counters +
+            # bounded fail-closed reason) in the manifest, next to P6/P7. The
+            # full block also travels inside ``profiling.owner``; this key keeps
+            # it addressable without a deep path.
+            if isinstance(_owner_prof, dict) and isinstance(
+                    _owner_prof.get("pool_reclaim"), dict):
+                _gpu_diag["pool_reclaim_observed"] = dict(
+                    _owner_prof["pool_reclaim"])
         if _gpu_requested and emit is not None:
             try:
                 _prof_block = _gpu_diag["profiling"]
@@ -3769,6 +3821,23 @@ def compute_global_gauge(
                             "gpu") or 0
                     )
                     emit(_sline, "WARN" if _sserved > 0 else "INFO")
+            except Exception:  # noqa: BLE001 - never break the CPU path
+                pass
+            # ZM-PHOTO-GPU-VRAM-RECLAIM-P8: ONE durable line for the ACTIVE
+            # pool-reclaim policy (bounded reason when it failed closed), same
+            # durability rule: WARN while pairs were really served so a
+            # terminated run keeps the evidence.
+            try:
+                _rline = _render_gpu_reclaim_line(
+                    (_owner_prof or {}).get("pool_reclaim")
+                    if isinstance(_owner_prof, dict) else None
+                )
+                if _rline:
+                    _rserved = int(
+                        (_gpu_diag.get("profiling") or {}).get("pairs", {}).get(
+                            "gpu") or 0
+                    )
+                    emit(_rline, "WARN" if _rserved > 0 else "INFO")
             except Exception:  # noqa: BLE001 - never break the CPU path
                 pass
 
