@@ -1052,6 +1052,59 @@ def _render_gpu_vram_line(owner_profile, observed=None) -> str | None:
     )
 
 
+def _render_gpu_shape_line(owner_shape) -> str | None:
+    """ONE bounded, durable pool-shape line (``None`` when never probed).
+
+    P7 attribution is a CORRELATION with the served request that closed the
+    interval in which the pool reservation grew, never a proven cause. Only the
+    single biggest event and the two hottest area classes are printed, so the
+    line stays compact whatever the run length; the full bounded table lives in
+    the manifest.
+    """
+    if not isinstance(owner_shape, dict) or not owner_shape.get("available"):
+        return None
+    events = owner_shape.get("events") or []
+    biggest = events[0] if events else None
+    if isinstance(biggest, dict):
+        ev = (
+            f"biggest(req={biggest.get('request')} sh={biggest.get('sh')} "
+            f"sw={biggest.get('sw')} a={biggest.get('a')} "
+            f"up={int(bool(biggest.get('uploaded')))} "
+            f"delta_MiB={_fmt_mib(biggest.get('delta_bytes'))} "
+            f"bin={biggest.get('area_class')})"
+        )
+    else:
+        ev = "biggest=none"
+    bins = owner_shape.get("area_bins") or []
+    hot = sorted(
+        (b for b in bins
+         if isinstance(b, dict) and int(b.get("growth_bytes") or 0) > 0),
+        key=lambda b: int(b.get("growth_bytes") or 0), reverse=True)[:2]
+    bin_txt = ",".join(
+        f"{b.get('area_class')}:{_fmt_mib(b.get('growth_bytes'))}MiB"
+        for b in hot) or "none"
+    return (
+        "[ZEGRID][VRAMSHAPE] owner_pool "
+        f"cadence={owner_shape.get('cadence') or 'na'} "
+        f"reads={int(owner_shape.get('probe_reads') or 0)}"
+        f"/{int(owner_shape.get('probe_attempts') or 0)}"
+        f" err={int(owner_shape.get('probe_errors') or 0)} "
+        f"events={int(owner_shape.get('growth_events') or 0)}"
+        f"(stored={int(owner_shape.get('growth_events_stored') or 0)},"
+        f"dropped={int(owner_shape.get('growth_events_dropped') or 0)})"
+        f" thr_MiB={_fmt_mib(owner_shape.get('threshold_bytes'))} "
+        f"growth_MiB={_fmt_mib(owner_shape.get('growth_total_bytes'))} "
+        f"peak_MiB={_fmt_mib(owner_shape.get('peak_growth_delta_bytes'))} "
+        f"baseline_MiB={_fmt_mib(owner_shape.get('baseline_reserved_bytes'))} "
+        f"last_MiB={_fmt_mib(owner_shape.get('last_reserved_bytes'))} "
+        f"| {ev} | top_bins={bin_txt} "
+        "| label=correlated_request_not_proven_allocation; WDDM/other processes "
+        "may move pool accounting between two reads; passive, one cheap "
+        "allocator counter read per served request, no memGetInfo, no sync; "
+        "fixed event/bin table"
+    )
+
+
 def _wrap_sparse_vram_progress(progress, handle, emit):
     """Wrap a pairs progress callback with at most ``_GPU_VRAM_LOG_LINES`` sightings.
 
@@ -3637,6 +3690,12 @@ def compute_global_gauge(
                     _owner_prof = _gpu_handle.owner_profile()
                 except Exception:  # noqa: BLE001 - profiling is never fatal
                     _owner_prof = None
+            _owner_shape = None
+            if _gpu_handle is not None:
+                try:
+                    _owner_shape = _gpu_handle.owner_shape()
+                except Exception:  # noqa: BLE001 - telemetry is never fatal
+                    _owner_shape = None
             _gpu_diag["profiling"] = _aggregate_gpu_profiling(
                 pair_results,
                 _owner_prof,
@@ -3663,6 +3722,12 @@ def compute_global_gauge(
                 )
             except Exception:  # noqa: BLE001 - telemetry is never fatal
                 pass
+            # ZM-PHOTO-GPU-POOL-SHAPES-P7: retain the BOUNDED shape attribution
+            # (top-K events + fixed area-class totals) in the manifest. Strictly
+            # diagnostic: a correlation with the served request, never a policy
+            # and never enough data to grow with the run.
+            if isinstance(_owner_shape, dict):
+                _gpu_diag["pool_shape_observed"] = _owner_shape
         if _gpu_requested and emit is not None:
             try:
                 _prof_block = _gpu_diag["profiling"]
@@ -3691,6 +3756,19 @@ def compute_global_gauge(
                             "gpu") or 0
                     )
                     emit(_vline, "WARN" if _vserved > 0 else "INFO")
+            except Exception:  # noqa: BLE001 - never break the CPU path
+                pass
+            # ZM-PHOTO-GPU-POOL-SHAPES-P7: ONE separate bounded line at the end
+            # (constant size: biggest event + two hottest area classes). P6's
+            # three durable lines above are unchanged. Same durability rule.
+            try:
+                _sline = _render_gpu_shape_line(_owner_shape)
+                if _sline:
+                    _sserved = int(
+                        (_gpu_diag.get("profiling") or {}).get("pairs", {}).get(
+                            "gpu") or 0
+                    )
+                    emit(_sline, "WARN" if _sserved > 0 else "INFO")
             except Exception:  # noqa: BLE001 - never break the CPU path
                 pass
 

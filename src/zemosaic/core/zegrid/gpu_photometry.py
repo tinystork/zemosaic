@@ -83,6 +83,37 @@ VRAM telemetry (ZM-PHOTO-GPU-VRAM-TELEMETRY-P6, always on, diagnostics only):
     owner's own context is never reported as "growth"; the admission-time free
     VRAM of the handle is kept as a SEPARATE, explicitly labelled quantity
     because it predates the owner and therefore includes that context.
+
+Pool shape attribution (ZM-PHOTO-GPU-POOL-SHAPES-P7, always on, diagnostics
+only):
+    P6 samples the pool sparsely, so it can prove a climb but not say WHICH
+    request shapes closed the intervals where the reservation grew. P7 adds a
+    strictly PASSIVE per-request attribution without touching allocation
+    lifetime, admission, the route or the fallback:
+
+    * after every SERVED request the owner reads ``pool.total_bytes()`` — a
+      plain allocator bookkeeping field, NOT ``memGetInfo``, with no stream
+      synchronization, no allocation and no eviction — and compares it with the
+      previous successful reading;
+    * a positive delta feeds a FIXED top-K event table (request index, ``sh``,
+      ``sw``, ``a``, upload flag, before/after reserved, delta) and FIXED
+      area-class aggregates (one row per area bin), so storage cannot grow with
+      the request count and no per-request array or data is kept. The 8 area
+      classes are ADAPTIVE PER RUN: their exact pixel cut points are fractions
+      of that run's ``max_area_px`` (last cut at 90 % of Amax; published in the
+      segment and the manifest), so NGC-scale 4M/8M/10M requests stay
+      distinguishable instead of collapsing into one >=1M bucket;
+    * the reading is finished after the blocking D2H, so it describes the pool
+      at the end of the request's interval; it says "the reservation grew in the
+      interval closed by request i", a CORRELATION with that served request and
+      NOT a proof that its own allocation caused the reservation (CuPy may
+      split/merge blocks, and on WDDM the driver can move accounting between two
+      reads);
+    * a failed read is counted with a bounded reason and never becomes a
+      fabricated 0; the table is published through its own FIXED shared segment
+      and never changes a value, a route, an admission decision or the GPU/CPU
+      fallback. GPU-OFF runs create no segment and keep their historical
+      manifest/logs.
 """
 
 from __future__ import annotations
@@ -116,6 +147,9 @@ __all__ = [
     "summarize_vram_pressure",
     "vram_sample_due",
     "OWNER_VRAM_SAMPLE_EVERY",
+    "record_shape_probe",
+    "read_owner_shape",
+    "OWNER_SHAPE_EVENTS",
 ]
 
 # ---------------------------------------------------------------- constants
@@ -163,6 +197,122 @@ OWNER_STATS_FLUSH_EVERY = 8
 #: driver/allocator counter reads cannot matter for a phase that takes minutes,
 #: and NOT a per-request observation.
 OWNER_VRAM_SAMPLE_EVERY = 64
+
+#: ZM-PHOTO-GPU-POOL-SHAPES-P7: bounded top-K event table + bounded area-class
+#: aggregates. One cheap ``pool.total_bytes()`` counter read per SERVED request
+#: (allocator bookkeeping only: no ``memGetInfo``, no stream sync, no
+#: allocation), compared with the previous successful reading. Positive deltas
+#: feed a FIXED table, so the storage is CONSTANT (never proportional to the
+#: number of requests/pairs) and no per-request data is retained.
+OWNER_SHAPE_EVENTS = 8
+#: A positive reservation delta below this floor is folded into the area-class
+#: totals but does NOT occupy a top-K event slot (allocator noise / bookkeeping).
+SHAPE_GROWTH_MIN_BYTES = 256 * 1024
+#: Area classes are ADAPTIVE PER RUN: their 7 cut points are fixed fractions of
+#: the payload's own ``max_area_px``, with the last cut at 90 % of Amax so a
+#: request just below Amax and one AT/near Amax stay distinguishable. This keeps
+#: meaningful resolution at the run's real Amax instead of collapsing every
+#: large NGC-scale request into a single >=1M bin. Exact pixel cut points are
+#: published in the segment and in the manifest; memory stays fixed (7 words).
+SHAPE_AREA_BIN_FRACTIONS = (
+    (1, 8), (2, 8), (3, 8), (4, 8), (5, 8), (6, 8), (9, 10),
+)
+SHAPE_AREA_BOUNDARY_COUNT = len(SHAPE_AREA_BIN_FRACTIONS)
+SHAPE_AREA_BINS = SHAPE_AREA_BOUNDARY_COUNT + 1
+
+
+def shape_area_boundaries(max_area_px) -> tuple[int, ...]:
+    """The 7 exact pixel cut points for THIS run (from ``max_area_px``).
+
+    Pure and bounded: fractions of the admitted maximum output area, kept
+    strictly increasing even for a tiny maximum (a synthetic test double), so
+    ``_area_bin_index`` always has 8 well-defined classes.
+    """
+    try:
+        amax = max(1, int(max_area_px))
+    except (TypeError, ValueError):
+        amax = 1
+    bounds: list[int] = []
+    for num, den in SHAPE_AREA_BIN_FRACTIONS:
+        bound = int(round(amax * num / float(den)))
+        if bound < 1:
+            bound = 1
+        if bounds and bound <= bounds[-1]:
+            bound = bounds[-1] + 1
+        bounds.append(bound)
+    return tuple(bounds)
+
+
+#: Fixed header words of the shape segment (all float64 like the P6 block).
+_OWNER_SHAPE_HEADER = (
+    "shape_probe_attempts",
+    "shape_probe_reads",
+    "shape_probe_errors",
+    "shape_probe_error_mask",
+    #: a failed read BREAKS the comparison chain (fail-closed): the next success
+    #: re-establishes the baseline and is NOT attributed cross-gap growth.
+    "shape_probe_gaps",
+    "shape_last_request",
+    "shape_last_reserved_bytes",
+    "shape_baseline_reserved_bytes",
+    "shape_growth_events",
+    "shape_growth_dropped",
+    "shape_growth_total_bytes",
+    "shape_peak_growth_delta_bytes",
+) + tuple(
+    f"shape_bound_px_{i}" for i in range(SHAPE_AREA_BOUNDARY_COUNT)
+)
+#: One fixed event row. ``request`` is the empty-slot sentinel when < 0; every
+#: other field is a byte/shape number (never an array, never a path).
+_SHAPE_EVENT_FIELDS = (
+    "request",
+    "sh",
+    "sw",
+    "a",
+    "uploaded",
+    "reserved_before_bytes",
+    "reserved_after_bytes",
+    "delta_bytes",
+    "area_bin",
+)
+#: One fixed area-class row: how many requests landed there, how many grew the
+#: reservation, by how many bytes in total and the largest single delta.
+_SHAPE_BIN_FIELDS = (
+    "requests",
+    "growth_requests",
+    "growth_bytes",
+    "max_delta_bytes",
+)
+_OWNER_SHAPE_EVENT_WORDS = OWNER_SHAPE_EVENTS * len(_SHAPE_EVENT_FIELDS)
+_OWNER_SHAPE_BIN_WORDS = SHAPE_AREA_BINS * len(_SHAPE_BIN_FIELDS)
+OWNER_SHAPE_WORDS = (
+    len(_OWNER_SHAPE_HEADER)
+    + _OWNER_SHAPE_EVENT_WORDS
+    + _OWNER_SHAPE_BIN_WORDS
+)
+#: 123 words = 984 B: a fixed protocol object, far below the existing
+#: ``OWNER_BASELINE_MARGIN_BYTES`` allowance, so it adds no admission term.
+OWNER_SHAPE_BYTES = 8 * OWNER_SHAPE_WORDS
+
+#: Gauge words whose "never measured" state needs the -1.0 sentinel.
+_SHAPE_UNKNOWN_WORDS = frozenset({
+    "shape_last_request",
+    "shape_last_reserved_bytes",
+    "shape_baseline_reserved_bytes",
+    "shape_peak_growth_delta_bytes",
+})
+
+#: Bounded probe-failure reasons (bit per reason), mirroring P6's mask idea.
+_SHAPE_ERROR_BITS = {
+    "pool_unavailable": 1,
+    "pool_total": 2,
+    "unexpected": 4,
+}
+_SHAPE_ERROR_NAMES = (
+    ("pool_unavailable", 1),
+    ("pool_total", 2),
+    ("unexpected", 4),
+)
 
 #: Review-0 F1: the non-pool figure is only SIGNALLED above this absolute floor
 #: AND above ``VRAM_NON_POOL_SIGNAL_SHARE`` of the observed post-startup free drop
@@ -816,6 +966,447 @@ def _vram_block(values: dict) -> dict:
                         "served request and only READ allocator/driver "
                         "counters: no stream synchronization was added",
         },
+    }
+
+
+# ---------------------------------------------------------------- pool shapes
+def _shape_words(max_area_px=0) -> dict:
+    """A fresh owner-local shape accumulator (fixed size, no request data).
+
+    ``max_area_px`` fixes THIS run's exact area-class cut points; they are
+    stored both in the accumulator (written to the segment) and as ``_bounds``
+    for the merge path.
+    """
+    bounds = shape_area_boundaries(max_area_px)
+    words = {
+        name: (-1.0 if name in _SHAPE_UNKNOWN_WORDS else 0.0)
+        for name in _OWNER_SHAPE_HEADER
+    }
+    for i, bound in enumerate(bounds):
+        words[f"shape_bound_px_{i}"] = float(bound)
+    words["_bounds"] = bounds
+    words["_events"] = []
+    words["_bins"] = [
+        {"requests": 0, "growth_requests": 0, "growth_bytes": 0,
+         "max_delta_bytes": 0}
+        for _ in range(SHAPE_AREA_BINS)
+    ]
+    #: OWNER-LOCAL cache of the default CuPy pool object. It is deliberately
+    #: NEVER serialized: both writers copy the fixed layout only, and the reader
+    #: reads the shared segment. Do not add this dict to a pickle/json payload.
+    words["_pool"] = None
+    return words
+
+
+def _area_bin_index(area, bounds) -> int:
+    """Map a request area (pixels) to its bounded area-class index."""
+    try:
+        a = int(area)
+    except (TypeError, ValueError):
+        return SHAPE_AREA_BINS - 1
+    for idx, bound in enumerate(bounds):
+        if a < int(bound):
+            return idx
+    return SHAPE_AREA_BINS - 1
+
+
+def _shape_bin_label(idx: int, bounds) -> str:
+    """Human label for an area class, using THIS run's exact pixel bounds."""
+    i = max(0, min(int(idx), SHAPE_AREA_BINS - 1))
+    if i <= 0:
+        return f"a<{int(bounds[0])}"
+    if i >= len(bounds):
+        return f"a>={int(bounds[-1])}"
+    return f"{int(bounds[i - 1])}<=a<{int(bounds[i])}"
+
+
+def _merge_shape_probe(stats: dict, *, reserved=None, requests_done=0, sh=0,
+                       sw=0, a=0, uploaded=False, error=None) -> None:
+    """Fold ONE per-request pool reading into the bounded accumulator.
+
+    Pure: no device call, never raises. ``reserved`` is the default pool's
+    ``total_bytes()`` at the END of the served request; ``error`` is a bounded
+    probe reason. A positive delta against the PREVIOUS successful reading is
+    attributed to this request's interval, and is a correlation, not proof of
+    which allocation caused it (module docstring).
+
+    Sub-threshold growth is still folded into its area class (so the class
+    totals are honest); only growth at/above ``SHAPE_GROWTH_MIN_BYTES`` occupies
+    a top-K event slot. Storage stays constant whatever the request count.
+    """
+    try:
+        stats["shape_probe_attempts"] = (
+            float(stats.get("shape_probe_attempts", 0.0)) + 1.0
+        )
+        # The served request itself is counted in its shape class whatever the
+        # probe outcome, so the class table is a real request histogram even
+        # across a probe gap.
+        bounds = stats.get("_bounds")
+        if not isinstance(bounds, tuple) or len(bounds) != SHAPE_AREA_BOUNDARY_COUNT:
+            bounds = shape_area_boundaries(0)
+            stats["_bounds"] = bounds
+        bin_idx = _area_bin_index(a, bounds)
+        bins = stats.get("_bins")
+        if not isinstance(bins, list) or len(bins) != SHAPE_AREA_BINS:
+            bins = _shape_words()["_bins"]
+            stats["_bins"] = bins
+        row = bins[bin_idx]
+        row["requests"] = int(row.get("requests", 0)) + 1
+
+        if error is not None:
+            stats["shape_probe_errors"] = (
+                float(stats.get("shape_probe_errors", 0.0)) + 1.0
+            )
+            mask = int(float(stats.get("shape_probe_error_mask", 0.0) or 0.0))
+            mask |= _SHAPE_ERROR_BITS.get(
+                error, _SHAPE_ERROR_BITS["unexpected"])
+            stats["shape_probe_error_mask"] = float(mask)
+            # FAIL CLOSED (rework-1): a failed read breaks the comparison chain.
+            # Without this, the NEXT success would compute a delta spanning the
+            # whole gap and attribute it to a request that did not cause it.
+            stats["shape_last_reserved_bytes"] = -1.0
+            stats["shape_probe_gaps"] = (
+                float(stats.get("shape_probe_gaps", 0.0)) + 1.0
+            )
+            return
+        stats["shape_probe_reads"] = (
+            float(stats.get("shape_probe_reads", 0.0)) + 1.0
+        )
+        previous = _known_bytes(stats.get("shape_last_reserved_bytes"))
+        now = int(reserved)
+        stats["shape_last_reserved_bytes"] = float(now)
+        stats["shape_last_request"] = float(int(requests_done))
+        if _known_bytes(stats.get("shape_baseline_reserved_bytes")) is None:
+            stats["shape_baseline_reserved_bytes"] = float(now)
+
+        if previous is not None:
+            delta = now - previous
+            if delta > 0:
+                stats["shape_growth_total_bytes"] = (
+                    float(stats.get("shape_growth_total_bytes", 0.0)) + delta
+                )
+                peak = _known_bytes(stats.get("shape_peak_growth_delta_bytes"))
+                if peak is None or delta > peak:
+                    stats["shape_peak_growth_delta_bytes"] = float(delta)
+                row["growth_requests"] = int(row.get("growth_requests", 0)) + 1
+                row["growth_bytes"] = int(row.get("growth_bytes", 0)) + delta
+                row["max_delta_bytes"] = max(
+                    int(row.get("max_delta_bytes", 0)), delta)
+                if delta >= SHAPE_GROWTH_MIN_BYTES:
+                    stats["shape_growth_events"] = (
+                        float(stats.get("shape_growth_events", 0.0)) + 1.0
+                    )
+                    _insert_shape_event(
+                        stats,
+                        {
+                            "request": int(requests_done),
+                            "sh": int(sh),
+                            "sw": int(sw),
+                            "a": int(a),
+                            "uploaded": 1.0 if uploaded else 0.0,
+                            "reserved_before_bytes": int(previous),
+                            "reserved_after_bytes": int(now),
+                            "delta_bytes": int(delta),
+                            "area_bin": int(bin_idx),
+                        },
+                    )
+    except Exception:  # noqa: BLE001 - diagnostics never break the owner
+        return
+
+
+def _insert_shape_event(stats: dict, event: dict) -> None:
+    """Keep the top ``OWNER_SHAPE_EVENTS`` deltas; everything else is COUNTED."""
+    events = stats.get("_events")
+    if not isinstance(events, list):
+        events = []
+        stats["_events"] = events
+    if len(events) < OWNER_SHAPE_EVENTS:
+        events.append(event)
+        events.sort(key=lambda e: e.get("delta_bytes", 0), reverse=True)
+        return
+    if int(event.get("delta_bytes", 0)) > int(
+            events[-1].get("delta_bytes", 0)):
+        events[-1] = event
+        events.sort(key=lambda e: e.get("delta_bytes", 0), reverse=True)
+    stats["shape_growth_dropped"] = (
+        float(stats.get("shape_growth_dropped", 0.0)) + 1.0
+    )
+
+
+def record_shape_probe(cp, stats: dict, *, requests_done, sh, sw, a,
+                       uploaded) -> dict:
+    """ONE cheap ``pool.total_bytes()`` read, then fold it in (never raises).
+
+    This is the ONLY extra per-request cost: a Python attribute read of the
+    default pool's ``_total_bytes`` bookkeeping. It performs NO ``memGetInfo``
+    (P6 keeps that cadence), NO allocation, NO eviction, NO stream
+    synchronization and keeps NO reference to the request's arrays.
+    """
+    try:
+        pool = stats.get("_pool")
+        if pool is None:
+            try:
+                pool = cp.get_default_memory_pool()
+            except Exception:  # noqa: BLE001 - backend without a default pool
+                _merge_shape_probe(stats, requests_done=requests_done, sh=sh,
+                                   sw=sw, a=a, uploaded=uploaded,
+                                   error="pool_unavailable")
+                return {"reserved_bytes": None, "error": "pool_unavailable"}
+            if pool is None:
+                _merge_shape_probe(stats, requests_done=requests_done, sh=sh,
+                                   sw=sw, a=a, uploaded=uploaded,
+                                   error="pool_unavailable")
+                return {"reserved_bytes": None, "error": "pool_unavailable"}
+            stats["_pool"] = pool
+        try:
+            reserved = pool.total_bytes()
+        except Exception:  # noqa: BLE001
+            _merge_shape_probe(stats, requests_done=requests_done, sh=sh,
+                               sw=sw, a=a, uploaded=uploaded,
+                               error="pool_total")
+            return {"reserved_bytes": None, "error": "pool_total"}
+        if reserved is None:
+            _merge_shape_probe(stats, requests_done=requests_done, sh=sh,
+                               sw=sw, a=a, uploaded=uploaded,
+                               error="pool_total")
+            return {"reserved_bytes": None, "error": "pool_total"}
+        _merge_shape_probe(stats, reserved=int(reserved),
+                           requests_done=requests_done, sh=sh, sw=sw, a=a,
+                           uploaded=uploaded)
+        return {"reserved_bytes": int(reserved), "error": None}
+    except Exception:  # noqa: BLE001 - a telemetry bug must never serve
+        # Route the FOURTH failure path through the SAME merge (rework-2 M1):
+        # one call counts the attempt/error/mask, breaks the comparison chain
+        # (``last_reserved = -1`` + ``probe_gaps``), and counts the served
+        # request in its area class exactly once -- so the next success can
+        # never attribute cross-gap growth to it. ``_merge_shape_probe`` never
+        # raises, so this guard still cannot break the owner.
+        _merge_shape_probe(stats, requests_done=requests_done, sh=sh, sw=sw,
+                           a=a, uploaded=uploaded, error="unexpected")
+        return {"reserved_bytes": None, "error": "unexpected"}
+
+
+def _write_shape_stats(view, stats: dict) -> None:
+    """Copy the fixed shape accumulator into the shared view (never raises).
+
+    Empty event slots are written as ``request = -1`` (a clear sentinel), and
+    unknown gauges as ``-1.0``; a zeroed segment therefore cannot be mistaken
+    for a real measurement (see :func:`read_owner_shape`).
+    """
+    try:
+        idx = 0
+        for name in _OWNER_SHAPE_HEADER:
+            value = stats.get(name)
+            view[idx] = -1.0 if value is None else float(value)
+            idx += 1
+        events = stats.get("_events") or ()
+        for rank in range(OWNER_SHAPE_EVENTS):
+            event = events[rank] if rank < len(events) else None
+            for field_name in _SHAPE_EVENT_FIELDS:
+                if event is None:
+                    view[idx] = -1.0 if field_name == "request" else 0.0
+                else:
+                    value = event.get(field_name)
+                    view[idx] = -1.0 if value is None else float(value)
+                idx += 1
+        bins = stats.get("_bins") or ()
+        for rank in range(SHAPE_AREA_BINS):
+            row = bins[rank] if rank < len(bins) else None
+            for field_name in _SHAPE_BIN_FIELDS:
+                value = None if row is None else row.get(field_name)
+                view[idx] = 0.0 if value is None else float(value)
+                idx += 1
+    except Exception:  # noqa: BLE001 - diagnostics never break the owner
+        return
+
+
+def _shape_error_reasons(mask: int) -> list[str]:
+    """Decode the bounded shape probe-failure mask."""
+    bits = int(mask)
+    reasons = [name for name, bit in _SHAPE_ERROR_NAMES if bits & bit]
+    if bits & ~0b111:
+        reasons.append("unexpected")
+    return reasons
+
+
+_OWNER_SHAPE_HEADER_INDEX = {
+    name: idx for idx, name in enumerate(_OWNER_SHAPE_HEADER)
+}
+
+
+def read_owner_shape(view) -> dict:
+    """Read the fixed shape segment into a bounded, JSON-safe diagnostics dict.
+
+    ``available`` is False when the segment is absent or no request was ever
+    probed, and every number is ``None``/empty then (a zeroed segment must not
+    read as "measured nothing"). The event list has at most
+    ``OWNER_SHAPE_EVENTS`` rows and the area table exactly ``SHAPE_AREA_BINS``
+    rows, whatever the run length.
+    """
+    schema = "zegrid-owner-pool-shape-p7"
+    label = "correlated_request_not_proven_allocation"
+    caveat = (
+        "the pool reservation grew in the interval CLOSED by this served "
+        "request; this is a CORRELATION with the request (sh, sw, a, upload), "
+        "not proof that its own allocation caused the reservation. CuPy may "
+        "split/merge blocks and on WDDM the driver can move accounting between "
+        "two reads."
+    )
+    unavailable = {
+        "available": False,
+        "reason": "owner_shape_unavailable",
+        "schema": schema,
+        "label": label,
+        "caveat": caveat,
+        "source": "owner_shared_counters",
+        "cadence": "every_served_request",
+        "probes": ["default_pool_total_bytes"],
+        "memgetinfo_used": False,
+        "synchronizations_added": 0,
+        "event_capacity": int(OWNER_SHAPE_EVENTS),
+        "threshold_bytes": int(SHAPE_GROWTH_MIN_BYTES),
+        "events": [],
+        "area_bins": [],
+        "area_boundaries_px": None,
+        "area_boundary_source": None,
+        "area_bounds_status": "unavailable",
+    }
+    if view is None:
+        return unavailable
+    try:
+        values = [float(view[i]) for i in range(OWNER_SHAPE_WORDS)]
+    except Exception:  # noqa: BLE001
+        return unavailable
+    try:
+        attempts = int(values[0])
+    except Exception:  # noqa: BLE001
+        return unavailable
+    if attempts <= 0:
+        out = dict(unavailable)
+        out["reason"] = "shape_not_probed"
+        return out
+
+    def _g(name):
+        return _known_bytes(values[_OWNER_SHAPE_HEADER_INDEX[name]])
+
+    #: THIS run's exact pixel cut points (written by the owner at startup).
+    #: If any word is absent, non-positive or not strictly increasing, report
+    #: UNKNOWN instead of synthesizing a degenerate bound set that would label
+    #: every request as the top class (rework-2 L1). Every counter is preserved.
+    bounds: list[int] | None = []
+    for i in range(SHAPE_AREA_BOUNDARY_COUNT):
+        value = _g(f"shape_bound_px_{i}")
+        if value is None or int(value) <= 0:
+            bounds = None
+            break
+        bounds.append(int(value))
+    if bounds is not None:
+        for j in range(1, len(bounds)):
+            if bounds[j] <= bounds[j - 1]:
+                bounds = None
+                break
+
+    def _class_of(bin_idx) -> str:
+        return (_shape_bin_label(bin_idx, bounds)
+                if bounds is not None else "unknown")
+
+    events: list[dict] = []
+    base = len(_OWNER_SHAPE_HEADER)
+    for rank in range(OWNER_SHAPE_EVENTS):
+        off = base + rank * len(_SHAPE_EVENT_FIELDS)
+        if int(values[off]) < 0:
+            continue
+        bin_idx = int(values[off + _SHAPE_EVENT_FIELDS.index("area_bin")])
+        events.append({
+            "rank": rank,
+            "request": int(values[off + 0]),
+            "sh": int(values[off + 1]),
+            "sw": int(values[off + 2]),
+            "a": int(values[off + 3]),
+            "uploaded": bool(int(values[off + 4]) >= 1),
+            "reserved_before_bytes": int(
+                values[off + 5]) if values[off + 5] >= 0 else None,
+            "reserved_after_bytes": int(
+                values[off + 6]) if values[off + 6] >= 0 else None,
+            "delta_bytes": int(values[off + 7]) if values[off + 7] >= 0 else None,
+            "area_bin": bin_idx,
+            "area_class": _class_of(bin_idx),
+        })
+    bins: list[dict] = []
+    bin_base = base + _OWNER_SHAPE_EVENT_WORDS
+    for idx in range(SHAPE_AREA_BINS):
+        off = bin_base + idx * len(_SHAPE_BIN_FIELDS)
+        bins.append({
+            "bin": idx,
+            "area_class": _class_of(idx),
+            "area_min_px": (
+                None if bounds is None
+                else (0 if idx == 0 else int(bounds[idx - 1]))),
+            "area_max_px": (
+                None if bounds is None
+                else (None if idx >= len(bounds) else int(bounds[idx]))),
+            "requests": int(values[off + 0]),
+            "growth_requests": int(values[off + 1]),
+            "growth_bytes": int(values[off + 2]),
+            "max_delta_bytes": int(values[off + 3]),
+        })
+    return {
+        "available": True,
+        "reason": None,
+        "schema": schema,
+        "label": label,
+        "caveat": caveat,
+        "source": "owner_shared_counters",
+        "cadence": "every_served_request",
+        "probes": ["default_pool_total_bytes"],
+        "memgetinfo_used": False,
+        "synchronizations_added": 0,
+        "event_capacity": int(OWNER_SHAPE_EVENTS),
+        "threshold_bytes": int(SHAPE_GROWTH_MIN_BYTES),
+        "segment_bytes": int(OWNER_SHAPE_BYTES),
+        "probe_attempts": attempts,
+        "probe_reads": int(values[1]),
+        "probe_errors": int(values[2]),
+        "probe_gaps": int(values[
+            _OWNER_SHAPE_HEADER_INDEX["shape_probe_gaps"]]),
+        "error_reasons": _shape_error_reasons(int(values[3])),
+        "last_request": _g("shape_last_request"),
+        "last_reserved_bytes": _g("shape_last_reserved_bytes"),
+        "baseline_reserved_bytes": _g("shape_baseline_reserved_bytes"),
+        "growth_events": int(values[
+            _OWNER_SHAPE_HEADER_INDEX["shape_growth_events"]]),
+        "growth_events_stored": len(events),
+        "growth_events_dropped": int(values[
+            _OWNER_SHAPE_HEADER_INDEX["shape_growth_dropped"]]),
+        "growth_total_bytes": int(values[
+            _OWNER_SHAPE_HEADER_INDEX["shape_growth_total_bytes"]]),
+        "peak_growth_delta_bytes": _g("shape_peak_growth_delta_bytes"),
+        #: top-K, delta-descending: the FIRST row is the current biggest event.
+        "events": events,
+        "area_bins": bins,
+        #: THIS run's exact area-class cut points (fractions of max_area_px).
+        "area_boundaries_px": (
+            [int(b) for b in bounds] if bounds is not None else None),
+        "area_boundary_source": (
+            "fractions_of_payload_max_area_px"
+            if bounds is not None else None),
+        "area_bounds_status": "ok" if bounds is not None else "unavailable",
+        "labels": {
+            "events": "at most OWNER_SHAPE_EVENTS fixed rows, delta desc: "
+                      "correlated requests, never proven causes",
+            "area_bins": "fixed area-class totals of positive pool reservation "
+                         "deltas; COUNTED, not a per-request history",
+            "growth_events": "at/above the threshold; stored vs dropped is "
+                             "explicit because the table is bounded",
+            "cadence": "one cheap allocator counter read per served request; "
+                       "non-pool memGetInfo keeps P6's sparse cadence",
+        },
+        "notes": [
+            "PASSIVE: no allocation lifetime change, no gc/free_all_blocks, no "
+            "eviction, no admission or route change",
+            "no CUDA synchronization is added: the read is finished after the "
+            "existing blocking D2H",
+        ],
     }
 
 
@@ -1854,6 +2445,9 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
     # whatever the parent could read). Diagnostics only: never a control path.
     stats = _owner_stats_words()
     stats_view = None
+    #: ZM-PHOTO-GPU-POOL-SHAPES-P7: fixed shape accumulator + its own segment.
+    _shape_stats = _shape_words(payload.get("max_area_px"))
+    _shape_view = None
     _segments_closed = False
     _cp = None
     #: request-time VRAM sampling state (owner-local, bounded): ``attempts`` only
@@ -1927,6 +2521,9 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
         _stats_seg = None
         if payload.get("stats_name"):
             _stats_seg = _attach(payload["stats_name"], OWNER_STATS_BYTES)
+        _shape_seg = None
+        if payload.get("shape_name"):
+            _shape_seg = _attach(payload["shape_name"], OWNER_SHAPE_BYTES)
 
         meta = np.ndarray((payload["slots"], _META_LEN), dtype=np.int32, buffer=meta_seg.buf)
         src_buf = np.ndarray((payload["slots"], payload["max_src_px"]), dtype=np.float64,
@@ -1949,6 +2546,21 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
             # Diagnostics only: a failing probe is counted, never served.
             record_vram_sample(cp, stats, 0)
             _write_owner_stats(stats_view, stats)
+            # P7: seed the shape baseline from the P6 STARTUP pool reservation
+            # (same instant, no extra probe) so the FIRST request's growth is
+            # attributable instead of being swallowed by the missing previous
+            # reading. A failing/absent startup pool number leaves the sentinel.
+            if _shape_seg is not None:
+                _shape_view = np.ndarray((OWNER_SHAPE_WORDS,), dtype=np.float64,
+                                         buffer=_shape_seg.buf)
+                _startup_reserved = _known_bytes(
+                    stats.get("vram_pool_total_startup_bytes"))
+                if _startup_reserved is not None:
+                    _shape_stats["shape_last_reserved_bytes"] = float(
+                        _startup_reserved)
+                    _shape_stats["shape_baseline_reserved_bytes"] = float(
+                        _startup_reserved)
+                _write_shape_stats(_shape_view, _shape_stats)
 
         # CUDA events for device-side attribution: created ONLY when counters are
         # actually being collected (nothing would read them otherwise). Recording
@@ -2067,6 +2679,18 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
                         stats["d2h_sync_max_s"] = max(stats["d2h_sync_max_s"], _ds)
                         stats["req_host_sum_s"] += _rt
                         stats["req_host_max_s"] = max(stats["req_host_max_s"], _rt)
+                        # P7: ONE cheap default-pool ``total_bytes()`` read per
+                        # SERVED request, compared with the previous successful
+                        # reading; positive deltas feed the FIXED top-K events /
+                        # area-class totals. Strictly passive (no memGetInfo, no
+                        # allocation, no eviction, no sync) and fail-open.
+                        if _shape_view is not None:
+                            record_shape_probe(
+                                cp, _shape_stats,
+                                requests_done=int(stats["requests_done"]),
+                                sh=sh, sw=sw, a=a,
+                                uploaded=bool(_coords_uploaded),
+                            )
                         # P6: SPARSE VRAM sample, at the highest-live instant of
                         # THIS request (d_src/d_coords/values are still
                         # referenced here), then flushed with the block below.
@@ -2082,6 +2706,8 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
                         if _pending_flush >= OWNER_STATS_FLUSH_EVERY:
                             _pending_flush = 0
                             _write_owner_stats(stats_view, stats)
+                            if _shape_view is not None:
+                                _write_shape_stats(_shape_view, _shape_stats)
                     except Exception:  # noqa: BLE001 - timers never serve
                         pass
                     # DEVICE attribution, isolated per read: ``elapsed_time`` can
@@ -2133,9 +2759,12 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
                         _cp, stats, int(stats.get("requests_done", 0.0) or 0.0)
                     )
                 _write_owner_stats(stats_view, stats)
+                if _shape_view is not None:
+                    _write_shape_stats(_shape_view, _shape_stats)
             except Exception:  # noqa: BLE001
                 pass
             stats_view = None
+            _shape_view = None
         for seg in segs:
             try:
                 seg.close()
@@ -2159,6 +2788,8 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
                         _cp, stats, int(stats.get("requests_done", 0.0) or 0.0)
                     )
                 _write_owner_stats(stats_view, stats)
+                if _shape_view is not None and not _segments_closed:
+                    _write_shape_stats(_shape_view, _shape_stats)
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -2244,7 +2875,9 @@ class GpuOwnerHandle:
     _payload: dict | None = None
     _client: _Client | None = None
     _stats_view: Any = None
+    _shape_view: Any = None
     _owner_profile: dict | None = None
+    _owner_shape: dict | None = None
     closed: bool = False
 
     def client_payload(self) -> dict | None:
@@ -2259,6 +2892,16 @@ class GpuOwnerHandle:
         if self._owner_profile is not None:
             return dict(self._owner_profile)
         return read_owner_stats(self._stats_view)
+
+    def owner_shape(self) -> dict:
+        """Bounded pool-shape attribution table (available=False if unread).
+
+        Same durability rule as :meth:`owner_profile`: read from the fixed
+        segment live, or from the snapshot taken before it was unlinked.
+        """
+        if self._owner_shape is not None:
+            return dict(self._owner_shape)
+        return read_owner_shape(self._shape_view)
 
     def diagnostics(self) -> dict:
         return {
@@ -2305,10 +2948,30 @@ class GpuOwnerHandle:
                                "default_pool_used_total"],
                     "synchronizations_added": 0,
                 },
+                #: P7: bounded PASSIVE shape attribution of pool growth. It is
+                #: a correlation with the served request, never a proven cause.
+                "pool_shape": {
+                    "schema": "zegrid-owner-pool-shape-p7",
+                    "cadence": "every_served_request",
+                    "probes": ["default_pool_total_bytes"],
+                    "memgetinfo_used": False,
+                    "synchronizations_added": 0,
+                    "event_capacity": int(OWNER_SHAPE_EVENTS),
+                    "area_bins": int(SHAPE_AREA_BINS),
+                    "area_boundary_source": (
+                        "fractions_of_payload_max_area_px"),
+                    "threshold_bytes": int(SHAPE_GROWTH_MIN_BYTES),
+                    "segment_bytes": int(OWNER_SHAPE_BYTES),
+                    "label": "correlated_request_not_proven_allocation",
+                },
                 "overhead": (
                     "one fixed bounded shared counter array for the whole run "
-                    f"(OWNER_STATS_BYTES = {OWNER_STATS_BYTES} B); 3 CUDA event "
-                    "records + 2 elapsed_time per request; ONE sparse "
+                    f"(OWNER_STATS_BYTES = {OWNER_STATS_BYTES} B) plus one fixed "
+                    f"shape table (OWNER_SHAPE_BYTES = {OWNER_SHAPE_BYTES} B); 3 "
+                    "CUDA event records + 2 elapsed_time per request; ONE "
+                    "cheap default-pool ``total_bytes()`` counter read per "
+                    "served request (allocator bookkeeping only, no memGetInfo, "
+                    "no allocation, no synchronization); ONE sparse "
                     "allocator/driver counter read every "
                     "OWNER_VRAM_SAMPLE_EVERY requests (+2 around the run) and "
                     "ZERO added synchronizations (the existing blocking D2H "
@@ -2354,6 +3017,13 @@ class GpuOwnerHandle:
                 self._stats_view = None
         except Exception:  # noqa: BLE001
             self._owner_profile = None
+        # P7: snapshot the fixed shape table for the same reason.
+        try:
+            if self._shape_view is not None:
+                self._owner_shape = read_owner_shape(self._shape_view)
+                self._shape_view = None
+        except Exception:  # noqa: BLE001
+            self._owner_shape = None
         try:
             init_client(None)
         except Exception:  # noqa: BLE001
@@ -2668,16 +3338,23 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
             ("out", slots * req["max_area_px"] * 8),
             ("ctl", _CTL_LEN * _META_BYTES),
             ("stats", int(OWNER_STATS_BYTES)),
+            # P7: FIXED pool-shape table (top-K events + area classes). A real
+            # allocation but ~0.9 KiB, covered by OWNER_BASELINE_MARGIN_BYTES:
+            # it adds no admission term and cannot change K/shared_bytes.
+            ("shape", int(OWNER_SHAPE_BYTES)),
         ):
             seg = _shm.SharedMemory(name=f"{_SHM_PREFIX}_{suffix}_{token}",
                                     create=True, size=size)
             created["segments"].append(seg)
         (meta_seg, src_seg, coords_seg, out_seg, ctl_seg,
-         stats_seg) = created["segments"]
+         stats_seg, shape_seg) = created["segments"]
         # live view of the (parent-side) profiling counters; the owner child maps
         # the same segment. Fixed size: it can never grow with the request count.
         _stats_view = np.ndarray((OWNER_STATS_WORDS,), dtype=np.float64,
                                  buffer=stats_seg.buf)
+        #: P7: fixed shape table view (bounded events + area classes).
+        _shape_view = np.ndarray((OWNER_SHAPE_WORDS,), dtype=np.float64,
+                                 buffer=shape_seg.buf)
 
         ev_req = [ctx.Event() for _ in range(slots)]
         ev_done = [ctx.Event() for _ in range(slots)]
@@ -2701,6 +3378,7 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
             "out_name": out_seg.name,
             "ctl_name": ctl_seg.name,
             "stats_name": stats_seg.name,
+            "shape_name": shape_seg.name,
             "ev_req": ev_req,
             "ev_done": ev_done,
             "free_q": free_q,
@@ -2799,5 +3477,6 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
         _segments=list(created["segments"]),
         _payload=payload,
         _stats_view=_stats_view,
+        _shape_view=_shape_view,
     )
     return handle
