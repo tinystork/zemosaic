@@ -88,6 +88,7 @@ import shutil
 import sys
 import tempfile
 import time
+import functools
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
@@ -123,6 +124,7 @@ from zemosaic.core.canonical_streaming import (
     FixedNormalization,
     compute_fixed_normalization,
 )
+from zemosaic.core.zegrid import coord_reuse as _zcr
 from zemosaic.core.zegrid import execution as zxe
 from zemosaic.core.zegrid import geometry as zg
 from zemosaic.core.zegrid import parallel as zpar
@@ -894,116 +896,16 @@ def _cpu_delta(start, end) -> dict:
 def _wcs_repr_digest(w) -> tuple[str, bool, str | None]:
     """Conservative digest of the EXACT Astropy WCS representation.
 
-    Returns ``(digest, complete, reason)``. ``complete`` is **False** whenever
-    a representation component could not be read. The digest is still built
-    (with a stable ``?`` marker) but an INCOMPLETE digest MUST NOT be compared
-    with another one: two different transforms that both failed the same
-    attribute would otherwise collide. The aggregate excludes incomplete
-    identities from every repeat/cross-phase claim and reports them as
-    ``partial_events`` with a bounded reason token.
+    ZM-WCS-REUSE-R2: the ONE implementation now lives in
+    :mod:`zemosaic.core.zegrid.coord_reuse` so the P0 diagnostic and the
+    coordinate-reuse prototype can never answer "same representation?" with two
+    different functions. The semantics are unchanged (raw ``tobytes()`` of
+    crpix/crval/matrix/PV/SIP/distortion, CD tagged distinctly from PC+CDELT,
+    an incomplete read is never comparable).
 
-    Mathematically similar WCS entered through DIFFERENT inputs get DIFFERENT
-    digests ON PURPOSE (CD tagged distinctly from PC+CDELT; SIP/PV/distortion
-    tables included verbatim). This is an identity, never a similarity metric.
+    See :func:`zemosaic.core.zegrid.coord_reuse.wcs_repr_digest`.
     """
-    parts: list[bytes] = []
-    complete = True
-    reason: str | None = None
-
-    def _fail(token: str) -> None:
-        nonlocal complete, reason
-        complete = False
-        if reason is None:
-            reason = token
-
-    try:
-        parts.append(b"ndim=%d" % int(w.pixel_n_dim))
-    except Exception:  # noqa: BLE001
-        _fail("pixel_n_dim")
-        parts.append(b"ndim=?")
-    wcs = getattr(w, "wcs", None)
-    if wcs is None:
-        _fail("wcs")
-    else:
-        for name in ("ctype", "cunit", "radesys", "equinox"):
-            try:
-                val = getattr(wcs, name, None)
-                if isinstance(val, (list, tuple)):
-                    parts.append(
-                        name.encode() + b"=" +
-                        b",".join(str(v).encode() for v in val)
-                    )
-                elif val is not None:
-                    parts.append(name.encode() + b"=" + str(val).encode())
-            except Exception:  # noqa: BLE001
-                _fail(name)
-                parts.append(name.encode() + b"=?")
-        for name in ("crpix", "crval"):
-            try:
-                arr = np.asarray(getattr(wcs, name), dtype=np.float64)
-                parts.append(name.encode() + arr.tobytes())
-            except Exception:  # noqa: BLE001
-                _fail(name)
-                parts.append(name.encode() + b"=?")
-        try:
-            if bool(wcs.has_cd()):
-                # CD vs PC+CDELT are tagged DISTINCTLY on purpose. CDELT is
-                # not read here when a CD matrix is present (astropy would
-                # warn that it is ignored) and is part of the PC branch.
-                parts.append(
-                    b"matrix=cd" +
-                    np.asarray(wcs.cd, dtype=np.float64).tobytes()
-                )
-            else:
-                parts.append(
-                    b"matrix=pc" +
-                    np.asarray(wcs.get_pc(), dtype=np.float64).tobytes()
-                )
-                parts.append(
-                    b"cdelt" +
-                    np.asarray(wcs.cdelt, dtype=np.float64).tobytes()
-                )
-        except Exception:  # noqa: BLE001
-            _fail("matrix")
-            parts.append(b"matrix=?")
-        try:
-            for pv in wcs.get_pv() or ():
-                parts.append(b"pv=" + repr(tuple(pv)).encode())
-        except Exception:  # noqa: BLE001
-            _fail("pv")
-            parts.append(b"pv=?")
-    try:
-        sip = getattr(w, "sip", None)
-        if sip is not None:
-            parts.append(b"sip=1")
-            for att in ("a", "b", "ap", "bp", "crpix"):
-                try:
-                    arr = np.asarray(getattr(sip, att), dtype=np.float64)
-                    parts.append(att.encode() + arr.tobytes())
-                except Exception:  # noqa: BLE001
-                    _fail("sip:" + att)
-                    parts.append(att.encode() + b"=?")
-    except Exception:  # noqa: BLE001
-        _fail("sip")
-        parts.append(b"sip=?")
-    try:
-        parts.append(
-            b"distortion=%d" % int(bool(getattr(w, "has_distortion", False)))
-        )
-        for att in ("cpdis1", "cpdis2", "det2im1", "det2im2"):
-            d = getattr(w, att, None)
-            if d is not None:
-                try:
-                    arr = np.asarray(getattr(d, "data"), dtype=np.float64)
-                    parts.append(att.encode() + arr.tobytes())
-                except Exception:  # noqa: BLE001
-                    _fail("distortion:" + att)
-                    parts.append(att.encode() + b"=?")
-    except Exception:  # noqa: BLE001
-        _fail("distortion")
-        parts.append(b"distortion=?")
-    digest = hashlib.sha1(b"\x1f".join(parts)).hexdigest()[:16]
-    return digest, complete, reason
+    return _zcr.wcs_repr_digest(w)
 
 
 def _wcs_identity(
@@ -1304,6 +1206,11 @@ def _aggregate_wcs_diagnostic(
         for b in _WCS_ROUTE_BUCKETS
     }
     coord_px = {b: 0 for b in _WCS_ROUTE_BUCKETS}
+    # ZM-WCS-REUSE-R4 rework-2: a SEPARATE denominator for
+    # ``route_total_s_per_mpx``. It counts the output-grid points of exactly
+    # the attempt blocks whose ``route_total_s`` entered that numerator
+    # (recomputed, stored hit, genuine fallback and failed attempt alike).
+    route_px = {b: 0 for b in _WCS_ROUTE_BUCKETS}
     logical = {b: {"coord_bytes": 0, "grid_temp_bytes": 0, "pack_bytes": 0}
                for b in _WCS_ROUTE_BUCKETS}
     transform_keys = _PackedIdentityCounter()
@@ -1342,6 +1249,27 @@ def _aggregate_wcs_diagnostic(
                 acc.add(val)
             except (TypeError, ValueError):
                 continue
+        # ``route_total_s`` has its OWN denominator: one attempted
+        # output-grid point for every block whose route duration was actually
+        # accumulated above (same condition: not None and float-convertible).
+        # A stored hit, a genuine fallback and a failed GPU attempt all spent
+        # route time on a real output grid, and a retried pair counts once per
+        # attempt; this denominator may therefore exceed ``coord_px``.
+        _route_val = block.get("route_total_s")
+        if _route_val is not None:
+            try:
+                float(_route_val)
+            except (TypeError, ValueError):
+                pass
+            else:
+                try:
+                    out_shape = block.get("out_shape") or ()
+                    if len(out_shape) == 2:
+                        route_px[bucket] += (
+                            int(out_shape[0]) * int(out_shape[1])
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
         # Denominator and logical-byte accounting cover the SAME blocks that
         # reported a complete coordinate measurement, so a failed GPU attempt
         # (or a reproject_interp fallback) can never inflate the pixel count of
@@ -1529,6 +1457,7 @@ def _aggregate_wcs_diagnostic(
         }
 
     total_px = int(sum(coord_px.values()))
+    total_route_px = int(sum(route_px.values()))
     total_wcs_coords = sum(
         (accum[b]["wcs_coords_s"].total if "wcs_coords_s" in accum[b] else 0.0)
         for b in _WCS_ROUTE_BUCKETS
@@ -1539,15 +1468,24 @@ def _aggregate_wcs_diagnostic(
     )
     per_mpx = {
         "coord_grid_points": total_px,
+        "route_attempt_grid_points": total_route_px,
         "wcs_coords_s_per_mpx": (
             round(total_wcs_coords / (total_px / 1e6), 9) if total_px else None
         ),
         "route_total_s_per_mpx": (
-            round(total_route / (total_px / 1e6), 9) if total_px else None
+            round(total_route / (total_route_px / 1e6), 9)
+            if total_route_px else None
         ),
         "note": (
-            "coordinate GRID points (output pixels per coordinate computation; "
-            "channels share one transform), not source pixels"
+            "coord_grid_points = output-grid points of RECOMPUTED coordinates "
+            "(stages_available); wcs_coords_s_per_mpx uses ONLY these. "
+            "route_attempt_grid_points = output-grid points of EVERY attempt "
+            "whose route_total_s entered its numerator: recomputations, stored "
+            "hits, genuine fallbacks and failed attempts all count, and a "
+            "retried pair counts once per attempt, so it can exceed "
+            "coord_grid_points. Both ratios are worker-summed host wall per "
+            "million attempted output pixels (not elapsed per pixel). Output "
+            "pixels, not source pixels; channels share one transform."
         ),
     }
 
@@ -1657,9 +1595,11 @@ def _aggregate_wcs_diagnostic(
                 "children; not separately measured, signed on purpose"
             ),
             "note": (
-                "only FAST pixel_to_pixel routes have children; a "
-                "reproject_interp fallback reports stages_available=false with "
-                "null statistics, never a fabricated zero"
+                "only FAST pixel_to_pixel RECOMPUTATIONS have children; a "
+                "reproject_interp fallback and a validated stored hit "
+                "(stages_unavailable_reason=coord_reuse_hit) both report "
+                "stages_available=false with null statistics, never a "
+                "fabricated zero"
             ),
         },
         "memory": {
@@ -3134,16 +3074,21 @@ def _aggregate_gpu_routes(pair_results) -> dict:
     return routes
 
 
-def _init_gauge_counts_profile(profile: bool = False) -> None:
+def _init_gauge_counts_profile(profile: bool = False, coord_reuse_payload=None) -> None:
     """Counts-pool initializer: arm the WCS diagnostic for THIS run only.
 
     Under spawn the child re-imports this module, so a module-global set in the
     parent would be lost; the initializer is the start-method-agnostic seam
     (same pattern as the pairs initializer). ``False`` restores the historical
     counts worker byte for byte.
+
+    ``coord_reuse_payload`` (ZM-WCS-REUSE-R2, default ``None``) arms the
+    run-scoped coordinate WRITER in this process. ``None`` changes nothing.
     """
     global _GAUGE_COUNTS_PROFILE
     _GAUGE_COUNTS_PROFILE = bool(profile)
+    if coord_reuse_payload:
+        _zcr.arm(coord_reuse_payload, _zcr.ROLE_COUNTS)
 
 
 def _init_gauge_reference(ref_dir: str) -> None:
@@ -3159,7 +3104,8 @@ def _init_gauge_reference(ref_dir: str) -> None:
 
 def _init_gauge_pair_worker(ref_dir: str, gpu_payload=None,
                             profile_detail: bool = False,
-                            wcs_profile: bool = False) -> None:
+                            wcs_profile: bool = False,
+                            coord_reuse_payload=None) -> None:
     """Pairs initializer: the reference planes PLUS the optional GPU client.
 
     ZM-PHOTO-2B (M2): exactly the same initializer as before when
@@ -3182,6 +3128,10 @@ def _init_gauge_pair_worker(ref_dir: str, gpu_payload=None,
     global _GAUGE_PAIR_PROFILE, _GAUGE_WCS_PROFILE
     _GAUGE_PAIR_PROFILE = bool(profile_detail)
     _GAUGE_WCS_PROFILE = bool(wcs_profile)
+    if coord_reuse_payload:
+        # ZM-WCS-REUSE-R2: read-only role. A miss is recomputed and NOT stored,
+        # so the pairs pool can never amplify the scratch.
+        _zcr.arm(coord_reuse_payload, _zcr.ROLE_PAIRS)
     _init_gauge_reference(ref_dir)
     if gpu_payload is None:
         return
@@ -3344,6 +3294,7 @@ def _counts_worker(task):
                 geom = zxe.geometric_support_mask(
                     src_wcs, patch_wcs, shape_hw, tuple(chw.shape[1:]),
                     timings=_t_detail,
+                    frame_ref=f.frame_id.logical_path,
                 )
                 if _prof:
                     _t_sum0 = time.perf_counter()
@@ -3429,7 +3380,8 @@ def _counts_worker(task):
     t2 = time.perf_counter()
     _prof_fast: dict | None = {} if _prof else None
     rgb, geom = zxe.reproject_cropped(
-        chw, src_wcs, patch_wcs, shape_hw, timings=_prof_fast
+        chw, src_wcs, patch_wcs, shape_hw, timings=_prof_fast,
+        frame_ref=f.frame_id.logical_path,
     )
     t3 = time.perf_counter()
     if _prof:
@@ -3566,6 +3518,10 @@ def _pair_worker(task):
             rgb, geom = _zgphot.reproject_via_client(
                 chw, _src_wcs, _patch_wcs, tuple(bbox_shape),
                 timings=_prof_gpu,
+                # ZM-WCS-REUSE-R4: the SAME contributor identity the CPU retry
+                # already passes, so the GPU owner enters the identical
+                # (validated, fail-closed) coordinate-reuse seam.
+                frame_ref=f.frame_id.logical_path,
             )
             _gpu_route = "gpu"
             if _wcs_detail:
@@ -3591,12 +3547,14 @@ def _pair_worker(task):
             rgb, geom = zxe.reproject_cropped(
                 chw, _src_wcs, _patch_wcs, tuple(bbox_shape),
                 timings=_prof_cpu,
+                frame_ref=f.frame_id.logical_path,
             )
             _cpu_attempt_s = time.perf_counter() - _t_att0
         else:
             rgb, geom = zxe.reproject_cropped(
                 chw, f.wcs(), WCS(bbox_wcs_header), tuple(bbox_shape),
                 timings=_prof_cpu,
+                frame_ref=f.frame_id.logical_path,
             )
     t2 = time.perf_counter()
 
@@ -3638,17 +3596,27 @@ def _pair_worker(task):
         # effective CPU retry, so a DEBUG run keeps the failed-attempt block
         # (marked unavailable), and never folds it into the retry.
         if _gpu_setup_s is not None:
+            # ZM-WCS-REUSE-R4 rework-1: a VALIDATED stored coordinate pair is
+            # still a plain pixel_to_pixel transform. The stage child marks are
+            # absent BECAUSE nothing was recomputed, never because the legacy
+            # reproject_interp fallback ran. The coordinate path is key
+            # material, so it must stay stable across a hit and a recomputation.
+            _gpu_hit = bool((_prof_gpu or {}).get("coord_reuse_hit"))
             _gpu_stages = bool(
                 _prof_gpu and _prof_gpu.get("wcs_coords_s") is not None
                 and _prof_gpu.get("grid_build_s") is not None
+                and not _gpu_hit
             )
             _gpu_ok = _gpu_route == "gpu"
+            _gpu_coord_path = (
+                "pixel_to_pixel" if (_gpu_stages or _gpu_hit)
+                else "reproject_interp"
+            )
             _gpu_block = {
                 "phase": "pairs",
                 "route": "gpu" if _gpu_ok else "gpu_attempt_failed",
                 "interp": "gpu",
-                "coord_path": ("pixel_to_pixel" if _gpu_stages
-                               else "reproject_interp"),
+                "coord_path": _gpu_coord_path,
                 "attempt": "effective" if _gpu_ok else "failed",
                 "stages_available": _gpu_stages,
                 "wcs_setup_s": _gpu_setup_s,
@@ -3657,8 +3625,7 @@ def _pair_worker(task):
                 "identity": _wcs_identity(
                     phase="pairs",
                     interp="gpu",
-                    coord_path=("pixel_to_pixel" if _gpu_stages
-                                else "reproject_interp"),
+                    coord_path=_gpu_coord_path,
                     attempt=("effective" if _gpu_ok else "failed"),
                     frame_id=f.frame_id.logical_path,
                     source_wcs=_gpu_src_wcs,
@@ -3685,15 +3652,44 @@ def _pair_worker(task):
                              "client_channels", "client_source")
                 })
             else:
-                _gpu_block["stages_unavailable_reason"] = (
-                    "fallback_reproject_interp" if _gpu_ok
-                    else "gpu_attempt_failed:" + str(_gpu_reason or "unknown")
-                )
+                if _gpu_hit:
+                    # Factual provenance WITHOUT ever claiming stage marks:
+                    # the hit is reported separately from the attempt outcome.
+                    _gpu_block["coord_source"] = "stored"
+                    _gpu_block["coord_reuse_hit"] = True
+                    # The interpolation stage DID run (one lease, one coords
+                    # upload, three channels); keep its P3 operational detail.
+                    # These keys are not WCS durations and are never aggregated
+                    # into the coordinate cost.
+                    _gpu_block.update({
+                        k: v for k, v in _prof_gpu.items()
+                        if k in ("map_impl", "channels", "clock",
+                                 "client_channels", "client_source")
+                    })
+                if not _gpu_ok:
+                    # A failed attempt keeps its FAILURE classification even if
+                    # its coordinate stage was served from the store; it is
+                    # never relabelled as a successful GPU pair.
+                    _gpu_block["stages_unavailable_reason"] = (
+                        "gpu_attempt_failed:" + str(_gpu_reason or "unknown")
+                    )
+                else:
+                    _gpu_block["stages_unavailable_reason"] = (
+                        "coord_reuse_hit" if _gpu_hit
+                        else "fallback_reproject_interp"
+                    )
         _cpu_block = None
         if _cpu_setup_s is not None:
+            # Same rework: a stored hit is pixel_to_pixel, not a fallback.
+            _cpu_hit = bool((_prof_cpu or {}).get("coord_reuse_hit"))
             _cpu_stages = bool(
                 _prof_cpu and _prof_cpu.get("wcs_coords_s") is not None
                 and _prof_cpu.get("grid_build_s") is not None
+                and not _cpu_hit
+            )
+            _cpu_coord_path = (
+                "pixel_to_pixel" if (_cpu_stages or _cpu_hit)
+                else "reproject_interp"
             )
             _cpu_block = {
                 "phase": "pairs",
@@ -3701,8 +3697,7 @@ def _pair_worker(task):
                     "cpu_fallback" if _gpu_setup_s is not None else "cpu"
                 ),
                 "interp": "cpu",
-                "coord_path": ("pixel_to_pixel" if _cpu_stages
-                               else "reproject_interp"),
+                "coord_path": _cpu_coord_path,
                 "attempt": ("retry" if _gpu_setup_s is not None else "effective"),
                 "stages_available": _cpu_stages,
                 "wcs_setup_s": _cpu_setup_s,
@@ -3711,8 +3706,7 @@ def _pair_worker(task):
                 "identity": _wcs_identity(
                     phase="pairs",
                     interp="cpu",
-                    coord_path=("pixel_to_pixel" if _cpu_stages
-                                else "reproject_interp"),
+                    coord_path=_cpu_coord_path,
                     attempt=("retry" if _gpu_setup_s is not None
                              else "effective"),
                     frame_id=f.frame_id.logical_path,
@@ -3739,7 +3733,17 @@ def _pair_worker(task):
                     if k in ("map_impl", "channels", "clock")
                 })
             else:
-                _cpu_block["stages_unavailable_reason"] = "fallback_reproject_interp"
+                if _cpu_hit:
+                    _cpu_block["coord_source"] = "stored"
+                    _cpu_block["coord_reuse_hit"] = True
+                    _cpu_block.update({
+                        k: v for k, v in _prof_cpu.items()
+                        if k in ("map_impl", "channels", "clock")
+                    })
+                _cpu_block["stages_unavailable_reason"] = (
+                    "coord_reuse_hit" if _cpu_hit
+                    else "fallback_reproject_interp"
+                )
         _detail_blocks = {
             "gpu_attempt": _gpu_block,
             "cpu_route": _cpu_block,
@@ -4140,6 +4144,33 @@ def _pairs_gpu_refusal_diag(pairs_adaptive, pairs_plan, pairs_budget_bytes) -> s
         return "runtime_fallback=na plan_fallback=na cap=na budget=na"
 
 
+def _coord_reuse_lifecycle(fn):
+    """ZM-WCS-REUSE-R2 — ONE outer cleanup for the run-scoped coordinate scratch.
+
+    The scratch is created *before* the counts pool, so the pairs-phase
+    ``try/finally`` alone cannot cover a failure in the counts pool, in
+    reference construction/selection, or anywhere else between the two. This
+    wrapper guarantees the cleanup on EVERY exit path (normal return, any
+    exception, including one raised after ``begin`` and before the pairs block)
+    by calling :func:`coord_reuse.close_session`, which is idempotent, never
+    raises, only removes this process's marked scratch, and is a no-op when no
+    prototype request was made. The ``finally`` has no ``except``: the original
+    exception is always what escapes.
+    """
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            try:
+                _zcr.close_session()
+            except Exception:  # noqa: BLE001 - cleanup is never fatal
+                pass
+
+    return _wrapped
+
+
+@_coord_reuse_lifecycle
 def compute_global_gauge(
     frames: Sequence[zg.FrameDescriptor],
     canvas: zg.GlobalCanvas,
@@ -4166,6 +4197,10 @@ def compute_global_gauge(
     # deep-telemetry switch, transported by the caller). False => no clock, no
     # hash, no new receipt or manifest key (historical path byte for byte).
     wcs_profile: bool = False,
+    # ZM-WCS-REUSE-R2 (PROTOTYPE, DEFAULT OFF): an explicit
+    # :class:`coord_reuse.CoordReuseRequest`, or ``None`` for the historical
+    # path byte for byte (no scratch, no clock, no new diagnostic key).
+    coord_reuse: "object | None" = None,
 ) -> tuple[FixedNormalization, tuple[str, ...]]:
     """Compute the global photometric gauge over the full canvas (bounded).
 
@@ -4268,6 +4303,41 @@ def compute_global_gauge(
         normalization=getattr(config, "normalization", None),
         weighting=getattr(config, "weighting", None),
     )
+    # --- ZM-WCS-REUSE-R2 (PROTOTYPE, DEFAULT OFF) -------------------------
+    # Run-scoped, PLAN-bounded coordinate scratch between the counts and the
+    # pairs phase. NOTHING below runs unless the caller explicitly passes a
+    # request: the aggregate worst case (one entry per frame, INCLUDING the
+    # frame that later becomes the reference, which is unknown here) must fit
+    # the declared budget AND the free-space margin, otherwise the plan refuses
+    # with a bounded reason and the historical path runs untouched.
+    _coord_request = coord_reuse
+    _coord_plan = None
+    _coord_payload = None
+    _coord_snapshot: dict = {}
+    _coord_scratch_removed = None
+    if _coord_request is not None:
+        _coord_overhead = int(
+            getattr(_coord_request, "entry_overhead_bytes", 4096)
+        )
+        _coord_entry_bytes = [
+            _zcr.entry_bytes_for(
+                (bb[1] - bb[0], bb[3] - bb[2]), overhead_bytes=_coord_overhead
+            )
+            for bb in bboxes
+        ]
+        _coord_plan = _zcr.plan_coord_reuse(
+            _coord_request,
+            entry_bytes=_coord_entry_bytes,
+            gpu_requested=bool((gpu_photometry or {}).get("requested")),
+            bounded_pairs=bool(_bounded),
+        )
+        if _coord_plan.enabled:
+            _coord_payload, _coord_begin_reason = _zcr.begin(_coord_plan)
+            if _coord_payload is None:
+                _coord_plan.enabled = False
+                _coord_plan.reason = (
+                    _coord_begin_reason or "scratch_unavailable"
+                )
     count_tasks = [
         (
             decode_fn,
@@ -4290,14 +4360,24 @@ def compute_global_gauge(
     # DEBUG-instrumented run (start-method-agnostic arming). Without it the call
     # is exactly the historical one.
     _count_init_kwargs = (
-        {"initializer": _init_gauge_counts_profile, "initargs": (True,)}
-        if _wcs_profile else {}
+        {
+            "initializer": _init_gauge_counts_profile,
+            "initargs": (bool(_wcs_profile), _coord_payload),
+        }
+        if (_wcs_profile or _coord_payload) else {}
     )
-    count_results = zpar.pmap(
-        _counts_worker, count_tasks, _counts_workers,
-        progress_callback=count_progress, emit=emit, meta=counts_meta,
-        **_count_init_kwargs,
-    )
+    try:
+        count_results = zpar.pmap(
+            _counts_worker, count_tasks, _counts_workers,
+            progress_callback=count_progress, emit=emit, meta=counts_meta,
+            **_count_init_kwargs,
+        )
+    finally:
+        # The counts pool is the ONLY writer. This process then runs the
+        # reference block (a full-canvas / tiled grid the pairs phase never
+        # reads), so it must never publish another entry.
+        if _coord_payload is not None:
+            _zcr.set_role(_zcr.ROLE_NONE)
     counts = np.asarray([r["count"] for r in count_results], dtype=np.int64)
     _rss_counts_end = _rss_kib()
     _cpu_counts_end = _cpu_times_snapshot() if _wcs_profile else None
@@ -4447,6 +4527,30 @@ def compute_global_gauge(
                 )
             )
             pair_ids.append(ordered[i].frame_id.logical_path)
+
+        # ZM-WCS-REUSE-R2: the reference frame is NEVER a pair target (the loop
+        # above skips ``ref_idx``) and a prefiltered pair is provably excluded
+        # before any reprojection, so those counts entries are never read. They
+        # are pruned now — after selection, when the set is finally known — and
+        # the aggregate ledger is credited. Only entries inside THIS run's owned
+        # scratch are touched; a key mismatch simply prunes nothing.
+        if _coord_payload is not None:
+            _cr_store = _zcr.active()
+            if _cr_store is not None:
+                _cr_prune_keys = []
+                for _i in [int(ref_idx)] + [int(t[0]) for t in prefiltered_pairs]:
+                    _bb = bboxes[_i]
+                    _k, _ok, _why = _zcr.frame_entry_key(
+                        frame_id=ordered[_i].frame_id.logical_path,
+                        src_wcs=ordered[_i].wcs(),
+                        patch_wcs=WCS(_bbox_wcs_header(canvas, _bb)),
+                        src_shape=ordered[_i].shape_hw,
+                        out_shape=(_bb[1] - _bb[0], _bb[3] - _bb[2]),
+                        window=None,
+                    )
+                    if _ok and _k:
+                        _cr_prune_keys.append(_k)
+                _cr_store.prune(_cr_prune_keys)
 
         pair_progress = None
         if progress_callback is not None:
@@ -4665,10 +4769,17 @@ def compute_global_gauge(
             # DEBUG run: the pairs initializer must also arm the WCS diagnostic,
             # so a GPU-OFF run still obtains it. Same initializer, extra flag.
             _pair_init = _init_gauge_pair_worker
-            _pair_initargs = (ref_dir, None, False, True)
+            _pair_initargs = (ref_dir, None, False, True, _coord_payload)
         else:
-            _pair_init = _init_gauge_reference
-            _pair_initargs = (ref_dir,)
+            if _coord_payload:
+                # ZM-WCS-REUSE-R2: the reference-only initializer cannot arm the
+                # reader, so the pair-worker initializer (identical CPU state,
+                # all detail flags off) is used instead.
+                _pair_init = _init_gauge_pair_worker
+                _pair_initargs = (ref_dir, None, False, False, _coord_payload)
+            else:
+                _pair_init = _init_gauge_reference
+                _pair_initargs = (ref_dir,)
         _pair_mp_ctx = None
         _pair_shared = 0
         _gpu_workers = None
@@ -4835,7 +4946,8 @@ def compute_global_gauge(
         if _gpu_handle is not None and _gpu_handle.enabled:
             _pair_init = _init_gauge_pair_worker
             _pair_initargs = (
-                ref_dir, _gpu_handle.client_payload(), True, bool(_wcs_profile)
+                ref_dir, _gpu_handle.client_payload(), True, bool(_wcs_profile),
+                _coord_payload,
             )
             _pair_mp_ctx = _gpu_handle._ctx
             _pair_shared = int(_gpu_handle.shared_bytes)
@@ -4860,7 +4972,9 @@ def compute_global_gauge(
             # profiling block can still explain the refused run. This is the
             # historical CPU initializer, only with the P3 profile flag on.
             _pair_init = _init_gauge_pair_worker
-            _pair_initargs = (ref_dir, None, True, bool(_wcs_profile))
+            _pair_initargs = (
+                ref_dir, None, True, bool(_wcs_profile), _coord_payload
+            )
         if (
             _conservative_historical_cap is not None
             and (_gpu_handle is None or not _gpu_handle.enabled)
@@ -5032,6 +5146,18 @@ def compute_global_gauge(
                 pass
         _clear_gauge_reference()
         _cleanup_gauge_reference(ref_dir)
+        # ZM-WCS-REUSE-R2: snapshot the bounded counters BEFORE the scratch (and
+        # its ledger) is removed, then remove ONLY this run's owned scratch.
+        if _coord_request is not None:
+            try:
+                _coord_snapshot = _zcr.snapshot()
+            except Exception:  # noqa: BLE001 - diagnostics are never fatal
+                _coord_snapshot = {}
+            _coord_scratch_removed = (
+                None if _coord_payload is None
+                else bool(_zcr.shutdown(_coord_payload))
+            )
+            _zcr.set_role(_zcr.ROLE_NONE)
 
     for res in pair_results:
         i = int(res["index"])
@@ -5339,6 +5465,13 @@ def compute_global_gauge(
             # entirely on an INFO/OFF run, so its diagnostics stay
             # byte-identical to the historical ones.
             diagnostics["wcs_diagnostic"] = _wcs_diag
+        # ZM-WCS-REUSE-R2 (PROTOTYPE): ONE bounded block, published ONLY when a
+        # request was made, so a default run's diagnostics stay byte-identical.
+        if _coord_request is not None:
+            diagnostics["coord_reuse"] = _zcr.diagnostic(
+                _coord_plan, _coord_snapshot,
+                scratch_removed=_coord_scratch_removed,
+            )
         diagnostics["reprojection"] = zxe.merge_reproject_stats(
             ref_reproj,
             *(r.get("reproject") for r in count_results),
@@ -5371,6 +5504,34 @@ def compute_global_gauge(
     # ZM-PHOTO-WCS-P0: ONE compact durable line (never per task/pair) so a
     # DEBUG run keeps its WCS cost evidence even if the manifest is never
     # written. Emitted at INFO: DEBUG is already an explicit user choice.
+    # ZM-WCS-REUSE-R2: ONE compact line, so a blocked/aborted run keeps the
+    # decision and the bounded counters even without a manifest.
+    if _coord_request is not None and emit is not None:
+        try:
+            _cr = _zcr.diagnostic(
+                _coord_plan, _coord_snapshot,
+                scratch_removed=_coord_scratch_removed,
+            )
+            _cr_skips = sum(int(v) for v in _cr["skips"].values())
+            _cr_rejects = sum(int(v) for v in _cr["rejects"].values())
+            emit(
+                "[ZEGRID] coord reuse (PROTOTYPE, unqualified) "
+                f"enabled={str(bool(_cr['enabled'])).lower()} "
+                f"reason={_cr['reason']} "
+                f"units={_cr['planned_entries']} "
+                f"planned_worst_case={_cr['planned_worst_case_bytes']} B "
+                f"budget={_cr['budget_bytes']} B "
+                f"committed_peak={_cr['committed_peak_bytes']} B "
+                f"wrote={_cr['entries_written']} pruned={_cr['entries_pruned']} "
+                f"hits={_cr['hits']} misses={_cr['misses']} "
+                f"skips={_cr_skips} rejects={_cr_rejects} "
+                f"degraded={_cr['degraded']} "
+                f"gpu={_cr['gpu']} "
+                f"scratch_removed={_cr['scratch_removed']}",
+                "INFO" if _cr["enabled"] else "WARN",
+            )
+        except Exception:  # noqa: BLE001 - diagnostics are never fatal
+            pass
     if _wcs_diag is not None and emit is not None:
         try:
             _wline = _render_wcs_diagnostic_line(_wcs_diag)

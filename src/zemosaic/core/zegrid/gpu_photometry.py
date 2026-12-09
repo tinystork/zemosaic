@@ -3130,7 +3130,7 @@ def get_client() -> _Client | None:
 
 
 def reproject_via_client(chw, cropped_wcs, patch_wcs, patch_shape_hw,
-                         timings: dict | None = None):
+                         timings: dict | None = None, frame_ref=None):
     """Reproject with the product's own fast path, interpolation on the GPU.
 
     Raises :class:`GpuPhotometryUnavailable` for any GPU-side problem so the
@@ -3140,6 +3140,15 @@ def reproject_via_client(chw, cropped_wcs, patch_wcs, patch_shape_hw,
     sub-phases PLUS ``client_channels``: the per-channel host durations of the
     shared-slot protocol (prep / slot wait / stage / wait / copy). Nothing about
     the request or its values changes when it is passed.
+
+    ``frame_ref`` (ZM-WCS-REUSE-R4, default ``None``) is threaded UNCHANGED into
+    :func:`execution.reproject_cropped_fast` -> ``geometric_coords``, i.e. the
+    SAME seam the CPU route already uses. With ``None`` (the default) the GPU
+    path is byte-for-byte the historical one; with a reference it can consume an
+    armed, validated coordinate scratch entry. The store itself stays advisory
+    and fails closed, so the GPU owner's coords lease and its one-upload-for-
+    three-channels contract are untouched: the seam only supplies the coords
+    array the client would otherwise have received from a recomputation.
     """
     client = _CLIENT
     if client is None:
@@ -3160,12 +3169,13 @@ def reproject_via_client(chw, cropped_wcs, patch_wcs, patch_shape_hw,
         out = zxe.reproject_cropped_fast(
             chw, cropped_wcs, patch_wcs, patch_shape_hw,
             map_fn=client.map_channel, timings=timings,
-            map_stack_fn=stack_fn,
+            map_stack_fn=stack_fn, frame_ref=frame_ref,
         )
     else:
         out = zxe.reproject_cropped_fast(
             chw, cropped_wcs, patch_wcs, patch_shape_hw,
             map_fn=client.map_channel, timings=timings,
+            frame_ref=frame_ref,
         )
     if timings is not None and _drain is not None:
         try:

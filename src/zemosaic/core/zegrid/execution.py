@@ -36,6 +36,7 @@ from astropy.wcs.utils import pixel_to_pixel
 from reproject import reproject_interp
 from scipy.ndimage import map_coordinates as _scipy_map_coordinates
 
+from . import coord_reuse as _coord_reuse
 from .geometry import (
     FrameDescriptor,
     GlobalCanvas,
@@ -327,6 +328,83 @@ def _compute_pixel_in(
     return coords
 
 
+def _coord_reuse_lookup(
+    cropped_wcs: WCS,
+    patch_wcs: WCS,
+    patch_shape_hw: tuple[int, int],
+    src_shape_hw: tuple[int, int],
+    window,
+    frame_ref,
+    timings=None,
+):
+    """(ZM-WCS-REUSE-R2) Return a VALIDATED stored ``(coords, reset)`` or None.
+
+    Default OFF: with no store armed in this process the call is a single
+    module-global read and returns ``None`` (the historical path byte for byte).
+
+    Fail-closed: an ineligible pair (SIP / forced fallback / non-TAN), a
+    missing frame reference, an incomplete identity or ANY store error yields
+    ``None``, so the caller computes exactly as before.
+    """
+    store = _coord_reuse.active()
+    if store is None or frame_ref is None or not store.reads:
+        return None
+    try:
+        if not fast_path_eligible(cropped_wcs, patch_wcs):
+            return None
+        key, complete, _reason = _coord_reuse.frame_entry_key(
+            frame_id=frame_ref,
+            src_wcs=cropped_wcs,
+            patch_wcs=patch_wcs,
+            src_shape=src_shape_hw,
+            out_shape=patch_shape_hw,
+            window=window,
+        )
+        hit = store.load(key if complete else None)
+    except Exception:  # noqa: BLE001 - reuse is advisory, never fatal
+        return None
+    if hit is not None and timings is not None:
+        # Honest mark: the coordinate stage was a validated load, not a
+        # recomputation. The five P0 child marks stay ABSENT (never forged 0).
+        timings["coord_reuse_hit"] = True
+    return hit
+
+
+def _coord_reuse_offer(
+    cropped_wcs: WCS,
+    patch_wcs: WCS,
+    patch_shape_hw: tuple[int, int],
+    src_shape_hw: tuple[int, int],
+    window,
+    frame_ref,
+    coords: np.ndarray,
+    reset: np.ndarray,
+) -> None:
+    """(ZM-WCS-REUSE-R2) Offer the JUST-COMPUTED arrays to the run scratch.
+
+    The value returned to the caller is always the computed one; this only
+    publishes an exact copy for a future pairs worker. Any failure is counted
+    and ignored.
+    """
+    store = _coord_reuse.active()
+    if store is None or frame_ref is None or not store.writes:
+        return
+    try:
+        if not fast_path_eligible(cropped_wcs, patch_wcs):
+            return
+        key, complete, _reason = _coord_reuse.frame_entry_key(
+            frame_id=frame_ref,
+            src_wcs=cropped_wcs,
+            patch_wcs=patch_wcs,
+            src_shape=src_shape_hw,
+            out_shape=patch_shape_hw,
+            window=window,
+        )
+        store.store(key if complete else None, coords, reset)
+    except Exception:  # noqa: BLE001 - reuse is advisory, never fatal
+        return
+
+
 def geometric_coords(
     cropped_wcs: WCS,
     patch_wcs: WCS,
@@ -334,6 +412,7 @@ def geometric_coords(
     src_shape_hw: tuple[int, int],
     window=None,
     timings: dict | None = None,
+    frame_ref=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Output->source coordinates plus the product border/reset mask.
 
@@ -347,7 +426,21 @@ def geometric_coords(
     Returns ``(coords, reset)`` where ``coords`` is float64 ``(2, H*W)`` (the
     exact ``map_coordinates`` convention) and ``reset`` is a bool ``(H*W,)``
     mask of output pixels whose source coordinate falls outside the valid band.
+
+    ZM-WCS-REUSE-R2 (PROTOTYPE, DEFAULT OFF): when a run-scoped coordinate
+    scratch is armed in this process AND the pair is plain undistorted TAN AND
+    ``frame_ref`` identifies the contributor, a VALIDATED stored pair is
+    returned instead of recomputing. The stored pair is the byte-identical
+    output of this same function for the same exact inputs, so no value can
+    change. Everything below is unchanged for ``frame_ref=None`` (the default)
+    and on any miss/reject/error.
     """
+    _hit = _coord_reuse_lookup(
+        cropped_wcs, patch_wcs, patch_shape_hw, src_shape_hw, window, frame_ref,
+        timings=timings,
+    )
+    if _hit is not None:
+        return _hit
     with warnings.catch_warnings():
         # Match the pre-R21 path, which silenced ``reproject_interp`` warnings
         # (e.g. TAN-singularity coordinate warnings).
@@ -366,6 +459,10 @@ def geometric_coords(
         reset |= coords[i] > src_shape_hw[i] - 0.5
     if timings is not None:
         timings["reset_mask_s"] = time.perf_counter() - _t_clip1
+    _coord_reuse_offer(
+        cropped_wcs, patch_wcs, patch_shape_hw, src_shape_hw, window, frame_ref,
+        coords, reset,
+    )
     return coords, reset
 
 
@@ -376,6 +473,7 @@ def geometric_support_mask(
     src_shape_hw: tuple[int, int],
     window=None,
     timings: dict | None = None,
+    frame_ref=None,
 ) -> np.ndarray:
     """Counts-only geometric support mask for a FINITE source (H1b).
 
@@ -396,7 +494,7 @@ def geometric_support_mask(
     _t_coords0 = time.perf_counter() if timings is not None else 0.0
     coords, reset = geometric_coords(
         cropped_wcs, patch_wcs, patch_shape_hw, src_shape_hw, window,
-        timings=timings,
+        timings=timings, frame_ref=frame_ref,
     )
     if timings is not None:
         # Same outer total + derived signed residual convention as
@@ -452,6 +550,7 @@ def reproject_cropped_fast(
     map_fn=None,
     timings: dict | None = None,
     map_stack_fn=None,
+    frame_ref=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fast bilinear reprojection (bit-exact to ``reproject_interp`` on plain TAN).
 
@@ -530,7 +629,7 @@ def reproject_cropped_fast(
     _t_src = time.perf_counter() if _prof else 0.0
     coords, reset = geometric_coords(
         cropped_wcs, patch_wcs, patch_shape_hw, src.shape[1:], window,
-        timings=timings,
+        timings=timings, frame_ref=frame_ref,
     )
     _t_coords = time.perf_counter() if _prof else 0.0
 
@@ -723,6 +822,7 @@ def reproject_cropped(
     emit=None,
     timings: dict | None = None,
     map_stack_fn=None,
+    frame_ref=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Reproject a cropped ``(C,H,W)`` source to the exact patch shape.
 
@@ -767,6 +867,7 @@ def reproject_cropped(
             out, geom = reproject_cropped_fast(
                 cropped_chw, cropped_wcs, patch_wcs, patch_shape_hw, window,
                 timings=timings, map_stack_fn=map_stack_fn,
+                frame_ref=frame_ref,
             )
             _REPROJECT_STATS.record_fast(time.perf_counter() - t0)
             return out, geom

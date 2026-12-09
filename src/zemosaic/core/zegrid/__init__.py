@@ -63,6 +63,7 @@ _LAZY_SUBMODULES = frozenset(
         "calibration",
         "cell_feather",
         "cell_offset",
+        "coord_reuse",
         "execution",
         "executor",
         "file_provider",

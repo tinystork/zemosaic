@@ -22290,6 +22290,10 @@ def _run_single(
     # ZM-ZEGRID-GAUGE-IMPORT: already normalised+validated by the product entry
     # (``_normalize_gauge_import_option``); ``None`` keeps today's behaviour.
     gauge_import=None,
+    # ZM-WCS-REUSE-R6 (EXPERIMENTAL, DEFAULT OFF): already normalised by the
+    # product entry (``_normalize_coord_reuse_beta_option``). ``None`` = the
+    # historical gauge path, byte for byte.
+    coord_reuse_beta=None,
     stop_channel=None,
     # ZM-ZEGRID-INSTRUMENTED-BETA (GUI): run-scoped native deep instrumentation
     # flag. The worker derives this from the already-transported GUI logging
@@ -22300,6 +22304,8 @@ def _run_single(
     deep_telemetry: bool = False,
 ):
     _gauge_import_option = gauge_import
+    # ZM-WCS-REUSE-R6: OPTIONAL experimental coordinate reuse (default OFF).
+    _coord_reuse_beta_option = coord_reuse_beta
     # ZM-GAUGE-SWAP-G2A: the execution policy is read from the EXISTING worker
     # config namespace (G2b owns the key/default and the GUI). An absent key is
     # the historical ``ram_only`` behaviour; an unknown value is refused here,
@@ -24470,6 +24476,8 @@ def _run_single(
         _gauge_rep.progress(done, item_id=item_id, total=total)
 
     gauge_diagnostics: dict = {}
+    # ZM-WCS-REUSE-R6: the request exists ONLY on the compute branch below.
+    _coord_reuse_request = None
     if _resume_gauge is not None:
         # REWORK-1: the complete gauge is RESTORED. compute_global_gauge is not
         # called at all on this path (no hours-long re-derivation).
@@ -24521,6 +24529,15 @@ def _run_single(
                 callback=progress_callback,
             )
     else:
+        # ZM-WCS-REUSE-R6 (EXPERIMENTAL, DEFAULT OFF): the ONE fixed-cost
+        # prototype request for THIS gauge compute. Nothing is created here —
+        # the R3 PLAN still re-qualifies the platform/volume/budget/free space
+        # and REFUSES (historical path, visible reason) when it cannot prove
+        # the bound. The GPU extra opt-in is part of the GUI opt-in itself.
+        if _coord_reuse_beta_option is not None:
+            from .core.zegrid import coord_reuse as _coord_reuse_mod
+
+            _coord_reuse_request = _coord_reuse_mod.beta_request()
         # ZM-GAUGE-SWAP-G2A: the credit permit is OPENED immediately before the
         # gauge compute and is CLOSED in ``finally`` — before the cache/stack,
         # whatever happened during the gauge. The gauge runs with exactly ONE
@@ -24637,6 +24654,9 @@ def _run_single(
                         progress_callback=_gauge_progress,
                         emit=_emit_live,
                         diagnostics=gauge_diagnostics,
+                        # ZM-WCS-REUSE-R6: the explicit experimental opt-in
+                        # (None => historical path byte for byte).
+                        coord_reuse=_coord_reuse_request,
                         # ZM-PHOTO-2B (M2, experimental): pass the VERIFIED device
                         # authority of this run. ``None`` keeps the CPU path.
                         gpu_photometry=_gpu_photometry_authority(gpu_context),
@@ -24677,6 +24697,26 @@ def _run_single(
             f"ZeGrid: global photometric gauge — reference frame {global_reference_frame_id!r} "
             f"(index {global_gauge.reference_index} of {len(global_frame_ids)} frames); "
             f"exclusions={len(global_gauge.exclusions)}",
+            callback=progress_callback,
+        )
+
+    # ZM-WCS-REUSE-R6: EXACTLY ONE bounded decision line for the experimental
+    # opt-in (ADMITTED / REFUSED / NOT_APPLICABLE). The fixed-shape block is
+    # already published in ``gauge_diagnostics["coord_reuse"]`` -> manifest.
+    # OFF (no payload) emits nothing at all: the historical log is unchanged.
+    if _coord_reuse_beta_option is not None:
+        _coord_reuse_decision = None
+        if _resume_gauge is None:
+            _coord_reuse_decision = gauge_diagnostics.get("coord_reuse")
+        _emit(
+            _coord_reuse_beta_decision_line(
+                _coord_reuse_decision,
+                not_applicable_reason=(
+                    "gauge_not_computed"
+                    if _resume_gauge is not None
+                    else "gauge_did_not_publish_diagnostic"
+                ),
+            ),
             callback=progress_callback,
         )
 
@@ -36486,6 +36526,76 @@ def _normalize_gauge_import_option(raw):
     }
 
 
+_COORD_REUSE_BETA_TRANSPORT_KEYS = frozenset({"opted_in"})
+
+
+def _normalize_coord_reuse_beta_option(raw):
+    """Strict normalisation of the GUI experimental opt-in (``None`` -> ``None``).
+
+    ZM-WCS-REUSE-R6: the ordinary beta GUI transports an EXPLICIT boolean
+    intent only (``{"opted_in": True}``); OFF transports nothing at all. This
+    is the engine-side authority: an unknown key, a non-mapping or a
+    truthy-but-not-``True`` value is refused BEFORE any directory, lock, state
+    or output is created. It never invents a budget: the fixed first-beta cap
+    and free-space margin live in :mod:`zemosaic.core.zegrid.coord_reuse`.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError(
+            "zegrid_coord_reuse_beta must be a mapping with 'opted_in' "
+            f"(got {type(raw).__name__})"
+        )
+    unknown = sorted(set(raw) - _COORD_REUSE_BETA_TRANSPORT_KEYS)
+    if unknown:
+        raise ValueError(
+            "zegrid_coord_reuse_beta carries unknown key(s) "
+            f"{unknown}; only 'opted_in' is accepted"
+        )
+    if raw.get("opted_in") is not True:
+        raise ValueError(
+            "zegrid_coord_reuse_beta.opted_in must be exactly True "
+            "(omit the payload entirely to keep the historical path)"
+        )
+    return {"opted_in": True}
+
+
+def _coord_reuse_beta_decision_line(diag, *, not_applicable_reason=None):
+    """The ONE bounded decision line of the experimental WCS reuse (R6).
+
+    Never a qualification claim: the state is ADMITTED/REFUSED/NOT_APPLICABLE
+    plus the frozen PLAN numbers. The full fixed-shape block is published in
+    ``gauge_diagnostics["coord_reuse"]`` and therefore in the run manifest.
+    """
+    if diag is None:
+        return (
+            "ZeGrid: coord_reuse (experimental WCS reuse, unqualified) — "
+            f"NOT_APPLICABLE reason={not_applicable_reason}"
+        )
+    state = "ADMITTED" if diag.get("enabled") else "REFUSED"
+    parts = [
+        "ZeGrid: coord_reuse (experimental WCS reuse, unqualified) — " + state,
+    ]
+    if not diag.get("enabled"):
+        parts.append(f"reason={diag.get('reason')}")
+    parts.extend(
+        [
+            f"budget={int(diag.get('budget_bytes') or 0)} B",
+            f"worst_case={int(diag.get('planned_worst_case_bytes') or 0)} B",
+            f"margin={int(diag.get('free_space_margin_bytes') or 0)} B",
+            f"fs={diag.get('scratch_fs')}",
+            f"entries={int(diag.get('entries_written') or 0)}"
+            f"/{int(diag.get('planned_entries') or 0)}",
+            f"hits={int(diag.get('hits') or 0)}",
+            f"misses={int(diag.get('misses') or 0)}",
+            f"degraded={int(diag.get('degraded') or 0)}",
+            f"gpu={diag.get('gpu')}",
+            f"scratch_removed={bool(diag.get('scratch_removed'))}",
+        ]
+    )
+    return "; ".join([parts[0], ", ".join(parts[1:])])
+
+
 def run_zegrid_mode(
     input_folder: str,
     output_folder: str,
@@ -36519,6 +36629,12 @@ def run_zegrid_mode(
     # artifact from another run of the same frames/canvas/photometry. ``None``
     # (default) keeps the historical behaviour byte for byte.
     zegrid_gauge_import: Mapping | None = None,
+    # ZM-WCS-REUSE-R6 (EXPERIMENTAL, DEFAULT OFF): the explicit ordinary-beta
+    # GUI opt-in for the accepted coordinate-reuse prototype. ``None`` (default)
+    # keeps the historical path byte for byte: no request, no scratch, no
+    # diagnostic. The payload is the boolean intent ONLY; the fixed 8 GiB cap /
+    # 16 GiB margin are engine-owned constants.
+    zegrid_coord_reuse_beta: Mapping | None = None,
     frames_info: Sequence | None = None,
     selection_paths: Sequence[str] | None = None,
     global_wcs_output_path: str | None = None,
@@ -36540,6 +36656,11 @@ def run_zegrid_mode(
     # Validated (never guessed) BEFORE any directory, lock, state or output is
     # created: a malformed import option can never leave a partial run behind.
     _gauge_import_option = _normalize_gauge_import_option(zegrid_gauge_import)
+    # ZM-WCS-REUSE-R6: validated (never guessed) BEFORE any directory, lock,
+    # state or output is created, exactly like the gauge import option.
+    _coord_reuse_beta_option = _normalize_coord_reuse_beta_option(
+        zegrid_coord_reuse_beta
+    )
     """Run the NEW ZeGrid engine over the input folder's FITS inventory.
 
     ZM-ZEGRID-R35A: ZeGrid is an EXPLICIT mode and is fed by the eligible FITS
@@ -37116,6 +37237,21 @@ def run_zegrid_mode(
             )
             _emit(_mref, lvl="ERROR", callback=progress_callback)
             raise RuntimeError(_mref)
+        # ZM-WCS-REUSE-R6: a MOUNT-SEGREGATED run builds two independent frame
+        # sets/passes, so ONE bounded aggregate scratch budget cannot describe
+        # both. The experimental opt-in is refused VISIBLY for this run; both
+        # passes keep the historical path (an experimental performance option
+        # never aborts a science run).
+        if _coord_reuse_beta_option is not None:
+            _emit(
+                "ZeGrid: coord_reuse (experimental WCS reuse) REFUSED — a "
+                "mount-segregated run (EQ+ALTZ) builds two independent passes, "
+                "so one bounded scratch budget cannot describe both; both "
+                "passes run on the historical path.",
+                lvl="WARN",
+                callback=progress_callback,
+            )
+            _coord_reuse_beta_option = None
         _emit(
             f"ZeGrid: mount segregation detected — EQ={len(eq_frames)}, ALTZ={len(altz_frames)}",
             callback=progress_callback,
@@ -37140,6 +37276,7 @@ def run_zegrid_mode(
                         resume_mode=_resume_mode,
                         resume_run_id=_resume_run_id,
                         gauge_import=_gauge_import_option,
+                        coord_reuse_beta=_coord_reuse_beta_option,
                         stop_channel=stop_channel)
         if altz_frames:
             _run_single_guarded(altz_frames, input_folder, base_out / "grid_ALTZ",
@@ -37161,6 +37298,7 @@ def run_zegrid_mode(
                         resume_mode=_resume_mode,
                         resume_run_id=_resume_run_id,
                         gauge_import=_gauge_import_option,
+                        coord_reuse_beta=_coord_reuse_beta_option,
                         stop_channel=stop_channel)
     else:
         _emit("ZeGrid: mount info missing or homogeneous — single pass",
@@ -37184,4 +37322,5 @@ def run_zegrid_mode(
                     resume_mode=_resume_mode,
                     resume_run_id=_resume_run_id,
                     gauge_import=_gauge_import_option,
+                    coord_reuse_beta=_coord_reuse_beta_option,
                     stop_channel=stop_channel)
