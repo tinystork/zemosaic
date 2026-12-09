@@ -1,6 +1,7 @@
-"""ZM-WCS-REUSE-R2 — run-scoped, PLAN-bounded Counts→Pairs coordinate reuse.
+"""ZM-WCS-REUSE-R2…R7 — run-scoped, PLAN-bounded Counts→Pairs coordinate reuse.
 
-PROTOTYPE. DEFAULT OFF. NOT ACTIVATED BY THE PRODUCT.
+PROTOTYPE. DEFAULT ON (R7) for every normal ZeGrid gauge compute, with a
+precise technical opt-out through ``ZEMOSAIC_ZEGRID_WCS_REUSE=0``.
 
 Bounded objective
 -----------------
@@ -21,6 +22,20 @@ What it is NOT
   product would have computed; a miss/reject computes exactly as before and
   the value used is the freshly computed one. The store is ALWAYS advisory.
 * No admission change: nothing here relaxes a gauge/RAM/disk admission decision.
+
+Default policy (R7)
+-------------------
+The engine entry (:func:`zemosaic.zemosaic_zegrid_mode.run_zegrid_mode`)
+resolves :func:`resolve_reuse_policy` ONCE per run and passes the resulting
+fixed :class:`CoordReuseRequest` down to the gauge. There is no GUI control,
+no hidden activation and no persisted preference:
+
+* environment variable ABSENT -> reuse is ON (``source="default"``);
+* recognised true token (``1/true/yes/on/y/t``) -> ON (``source="env"``);
+* recognised false token (``0/false/no/off/n/f``) -> OFF, and the gauge takes
+  the historical no-request/no-scratch/no-diagnostic path byte for byte;
+* ANY other value (including an empty string) -> OFF, and the engine reports
+  the fail-closed decision visibly. A malformed value can never ENABLE reuse.
 
 Fail-closed invariants
 ----------------------
@@ -65,17 +80,19 @@ volume whose lock/rename semantics cannot be proven is never used, and the
 caller keeps the historical path. This module never emulates a POSIX lock on
 Windows.
 
-GPU pairs route (ZM-WCS-REUSE-R4, EXPERIMENTAL, DEFAULT OFF)
-------------------------------------------------------------
+GPU pairs route (ZM-WCS-REUSE-R4/R7, EXPERIMENTAL PARITY)
+--------------------------------------------------------
 The GPU pairs route enters the SAME ``execution.geometric_coords`` seam as the
 CPU route, so it can consume the identical validated ``(coords, reset)`` pair.
-It is admitted ONLY when the caller sets the EXTRA explicit internal
-``CoordReuseRequest.experimental_gpu_reuse = True`` (default ``False``) AND the
-normal PLAN platform/volume/budget/free-space gates pass AND the runtime
-identity/plain-TAN/window checks pass. Without that opt-in every GPU request
-keeps the R2/R3 ``gpu_requested_not_qualified`` refusal. This is a source-level
-experiment: it is NOT a GPU qualification, and a fake/CPU client is not a
-substitute for a real-device run.
+It is admitted ONLY when the request carries the EXTRA explicit internal
+``CoordReuseRequest.experimental_gpu_reuse = True`` AND the normal PLAN
+platform/volume/budget/free-space gates pass AND the runtime
+identity/plain-TAN/window checks pass. The R7 default request carries that
+extra opt-in, exactly as the accepted R6 beta witness did; a request built
+without it keeps the R2/R3 ``gpu_requested_not_qualified`` refusal. This is
+still a source-level experiment labelled ``experimental_parity_unqualified``:
+it is NOT a GPU qualification, and a fake/CPU client is not a substitute for a
+real-device run.
 """
 
 from __future__ import annotations
@@ -91,7 +108,6 @@ import shutil
 import struct
 import tempfile
 import time
-from collections.abc import Mapping
 
 import numpy as np
 
@@ -116,6 +132,13 @@ _O_BINARY = getattr(os, "O_BINARY", 0)
 
 #: Scratch protocol version. Bump = every existing entry is stale.
 PROTOCOL = "zm-wcs-reuse-proto-1"
+
+#: R7 technical opt-out. Unset -> default ON; a recognised false token -> the
+#: historical path; anything else -> fail closed to OFF.
+WCS_REUSE_ENV = "ZEMOSAIC_ZEGRID_WCS_REUSE"
+DEFAULT_ENABLED = True
+_TRUE_TOKENS = frozenset({"1", "true", "yes", "on", "y", "t"})
+_FALSE_TOKENS = frozenset({"0", "false", "no", "off", "n", "f"})
 
 
 #: Identity semantics version (the P0 raw-representation digest).
@@ -367,8 +390,12 @@ class CoordReuseRequest:
         # pairs route enters the same coordinate seam, so it is admitted ONLY
         # when the caller sets this to True in addition to the normal PLAN
         # disk/identity/fast-path gates. Defaults False: every existing caller
-        # (and an accidental one) keeps the R2/R3 refusal.
+        # (and an accidental one) keeps the R2/R3 refusal. R7 keeps this extra
+        # opt-in inside the now-default request; it is never a GPU
+        # qualification claim.
         "experimental_gpu_reuse",
+        # R7 policy provenance (diagnostics only, never admission input).
+        "policy_source", "policy_reason", "policy_env_var",
     )
 
     def __init__(
@@ -380,6 +407,9 @@ class CoordReuseRequest:
         scratch_root: str | None = None,
         entry_overhead_bytes: int = 4096,
         experimental_gpu_reuse: bool = False,
+        policy_source: str = "explicit",
+        policy_reason: str | None = None,
+        policy_env_var: str | None = None,
     ) -> None:
         self.enabled = bool(enabled)
         self.max_scratch_bytes = int(max_scratch_bytes)
@@ -387,6 +417,11 @@ class CoordReuseRequest:
         self.scratch_root = None if scratch_root is None else str(scratch_root)
         self.entry_overhead_bytes = int(entry_overhead_bytes)
         self.experimental_gpu_reuse = bool(experimental_gpu_reuse)
+        self.policy_source = str(policy_source)
+        self.policy_reason = None if policy_reason is None else str(policy_reason)
+        self.policy_env_var = (
+            WCS_REUSE_ENV if policy_env_var is None else str(policy_env_var)
+        )
 
     def __repr__(self) -> str:  # pragma: no cover - diagnostics only
         return (
@@ -395,7 +430,8 @@ class CoordReuseRequest:
             f"max_scratch_bytes={self.max_scratch_bytes}, "
             f"free_space_margin_bytes={self.free_space_margin_bytes}, "
             f"scratch_root={self.scratch_root!r}, "
-            f"experimental_gpu_reuse={self.experimental_gpu_reuse})"
+            f"experimental_gpu_reuse={self.experimental_gpu_reuse}, "
+            f"policy_source={self.policy_source!r})"
         )
 
 
@@ -1910,8 +1946,15 @@ def _quiet_unlink(path: str) -> None:
         pass
 
 
-def diagnostic(plan: CoordReusePlan | None, snap: dict, *, scratch_removed) -> dict:
-    """Bounded, fixed-shape diagnostic block (safe to publish in a manifest)."""
+def diagnostic(plan: CoordReusePlan | None, snap: dict, *, scratch_removed,
+               request=None) -> dict:
+    """Bounded, fixed-shape diagnostic block (safe to publish in a manifest).
+
+    ``request`` (optional) carries the R7 policy provenance decided at the
+    engine entry, so the manifest can distinguish the DEFAULT policy from an
+    ENV opt-out/invalid decision without re-reading the environment in another
+    process.
+    """
     backend = platform_backend()
     lock_name = (
         _PosixFileLock.name if backend == _BACKEND_POSIX
@@ -1946,75 +1989,118 @@ def diagnostic(plan: CoordReusePlan | None, snap: dict, *, scratch_removed) -> d
         "rejects": {r: int(snap.get(_LEDGER_REJECT_PREFIX + r, 0))
                     for r in REJECT_REASONS},
         "scratch_removed": bool(scratch_removed),
-        # ZM-WCS-REUSE-R4: the GPU route is still UNQUALIFIED. The value only
-        # distinguishes a refused prototype from an explicitly opted-in
-        # experimental admission; it is never a qualification claim.
+        # R7: the default policy is ON; this records WHERE the decision came
+        # from. A malformed env value is reported as a fail-closed OFF, never
+        # as an activation.
+        "policy_source": str(getattr(request, "policy_source", "explicit")),
+        "policy_env_var": str(getattr(request, "policy_env_var", WCS_REUSE_ENV)),
+        "policy_default_enabled": bool(DEFAULT_ENABLED),
+        "policy_reason": getattr(request, "policy_reason", None),
+        # ZM-WCS-REUSE-R4/R7: the GPU route remains EXPERIMENTAL PARITY, never
+        # a qualification claim. It is admitted only inside the extra internal
+        # opt-in carried by the default request.
         "gpu": (
-            "experimental_opt_in_unqualified"
+            "experimental_parity_unqualified"
             if (plan is not None and getattr(plan, "gpu_experimental", False))
-            else "not_qualified_prototype"
+            else (
+                "requested_not_admitted"
+                if (plan is not None and plan.reason == "gpu_requested_not_qualified")
+                else "not_applicable"
+            )
         ),
     }
     return out
 
 
 # ---------------------------------------------------------------------------
-# BETA GUI OPT-IN (ZM-WCS-REUSE-R6) — the ONE fixed policy of the first
-# ordinary-beta witness.
+# R7 DEFAULT POLICY — fixed engine-owned numbers, env opt-out only
 # ---------------------------------------------------------------------------
-#: Aggregate scratch cap of the first beta witness. NOT a user setting: the GUI
-#: transports the boolean intent only, this module owns the numbers.
-BETA_MAX_SCRATCH_BYTES = 8 * (1 << 30)
+#: Aggregate scratch cap for the whole run. NOT a user setting: the GUI has no
+#: control and the environment has no budget knob; this module owns the numbers.
+DEFAULT_MAX_SCRATCH_BYTES = 8 * (1 << 30)
 #: Free space that must remain on the scratch volume AFTER the cap is applied.
 #: A volume that cannot prove it is refused and the historical path runs.
-BETA_FREE_SPACE_MARGIN_BYTES = 16 * (1 << 30)
-#: The ONLY accepted transport key of the GUI -> engine opt-in payload.
-BETA_TRANSPORT_KEYS = frozenset({"opted_in"})
+DEFAULT_FREE_SPACE_MARGIN_BYTES = 16 * (1 << 30)
 
 
-def normalize_beta_transport(raw):
-    """Strict normalisation of the GUI opt-in payload (``None`` -> ``None``).
+class ReusePolicy:
+    """Frozen R7 opt-out decision (diagnostics + request construction only)."""
 
-    The GUI transports an EXPLICIT boolean intent only: ``{"opted_in": True}``
-    when the expert control is ON, and NO payload at all (``None``) when it is
-    OFF. Anything else (a non-mapping, an unknown key, a truthy-but-not-``True``
-    value) is refused here, before any PLAN, scratch or diagnostic exists.
+    __slots__ = ("enabled", "source", "raw", "reason", "env_var")
+
+    def __init__(self, enabled, source, raw=None, reason=None,
+                 env_var=WCS_REUSE_ENV) -> None:
+        self.enabled = bool(enabled)
+        self.source = str(source)
+        self.raw = None if raw is None else str(raw)
+        self.reason = None if reason is None else str(reason)
+        self.env_var = str(env_var)
+
+    def to_dict(self) -> dict:
+        return {
+            "enabled": self.enabled,
+            "source": self.source,
+            "reason": self.reason,
+            "env_var": self.env_var,
+        }
+
+    def __repr__(self) -> str:  # pragma: no cover - diagnostics only
+        return (
+            f"ReusePolicy(enabled={self.enabled}, source={self.source!r}, "
+            f"reason={self.reason!r})"
+        )
+
+
+def resolve_reuse_policy(environ=None) -> ReusePolicy:
+    """Resolve the R7 default policy from the environment (fail closed).
+
+    CONTRACT (documented in docs/releases/5.3.1-beta.md):
+
+    * unset -> ``enabled=True``, ``source="default"``;
+    * ``1/true/yes/on/y/t`` (case-insensitive, surrounding blanks ignored)
+      -> ``enabled=True``, ``source="env"``;
+    * ``0/false/no/off/n/f`` -> ``enabled=False``, ``source="env"``;
+    * anything else, INCLUDING an empty string -> ``enabled=False``,
+      ``source="env_invalid"``, ``reason="invalid_value"``. A typo can never
+      enable the scratch; the engine reports the fallback visibly.
+
+    Evaluated in the WORKER/ENGINE process (``run_zegrid_mode``), not in the
+    GUI, so Windows ``spawn`` child processes see the same inherited
+    environment as the process that computes the gauge.
     """
+    env = os.environ if environ is None else environ
+    raw = env.get(WCS_REUSE_ENV)
     if raw is None:
-        return None
-    if not isinstance(raw, Mapping):
-        raise ValueError(
-            "zegrid_coord_reuse_beta must be a mapping with 'opted_in' "
-            f"(got {type(raw).__name__})"
-        )
-    unknown = sorted(set(raw) - BETA_TRANSPORT_KEYS)
-    if unknown:
-        raise ValueError(
-            "zegrid_coord_reuse_beta carries unknown key(s) "
-            f"{unknown}; only 'opted_in' is accepted"
-        )
-    if raw.get("opted_in") is not True:
-        raise ValueError(
-            "zegrid_coord_reuse_beta.opted_in must be exactly True "
-            "(omit the payload entirely to keep the historical path)"
-        )
-    return {"opted_in": True}
+        return ReusePolicy(DEFAULT_ENABLED, "default")
+    token = str(raw).strip().lower()
+    if token in _TRUE_TOKENS:
+        return ReusePolicy(True, "env", raw)
+    if token in _FALSE_TOKENS:
+        return ReusePolicy(False, "env", raw)
+    return ReusePolicy(False, "env_invalid", raw, "invalid_value")
 
 
-def beta_request():
-    """The FIXED first-beta :class:`CoordReuseRequest` (never user-editable).
+def default_request(policy: ReusePolicy | None = None):
+    """The FIXED :class:`CoordReuseRequest` implied by ``policy`` (or ``None``).
 
-    8 GiB aggregate scratch cap, 16 GiB free space that must remain after that
-    cap, and the R4 EXTRA GPU opt-in enabled because the GUI control that
-    produced this request IS the explicit experimental opt-in. The scratch root
-    is left ``None``: the R3 PLAN resolves it to the platform temporary root and
-    re-qualifies the volume (local fixed NTFS on Windows). A user path is never
-    invented here.
+    Returns ``None`` when the policy is OFF, so the caller passes no request to
+    the gauge and the historical no-scratch path runs byte for byte. The scratch
+    root stays ``None``: the R3 PLAN resolves it to the platform temporary root
+    and re-qualifies the volume (local fixed NTFS on Windows). A user path is
+    never invented here. The extra GPU opt-in remains part of the request, but
+    the diagnostics label it experimental parity, never a qualification.
     """
+    if policy is None:
+        policy = resolve_reuse_policy()
+    if not policy.enabled:
+        return None
     return CoordReuseRequest(
         enabled=True,
-        max_scratch_bytes=int(BETA_MAX_SCRATCH_BYTES),
-        free_space_margin_bytes=int(BETA_FREE_SPACE_MARGIN_BYTES),
+        max_scratch_bytes=int(DEFAULT_MAX_SCRATCH_BYTES),
+        free_space_margin_bytes=int(DEFAULT_FREE_SPACE_MARGIN_BYTES),
         scratch_root=None,
         experimental_gpu_reuse=True,
+        policy_source=policy.source,
+        policy_reason=policy.reason,
+        policy_env_var=policy.env_var,
     )

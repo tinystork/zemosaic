@@ -4197,9 +4197,10 @@ def compute_global_gauge(
     # deep-telemetry switch, transported by the caller). False => no clock, no
     # hash, no new receipt or manifest key (historical path byte for byte).
     wcs_profile: bool = False,
-    # ZM-WCS-REUSE-R2 (PROTOTYPE, DEFAULT OFF): an explicit
-    # :class:`coord_reuse.CoordReuseRequest`, or ``None`` for the historical
-    # path byte for byte (no scratch, no clock, no new diagnostic key).
+    # ZM-WCS-REUSE-R2…R7 (PROTOTYPE): an explicit
+    # :class:`coord_reuse.CoordReuseRequest` built by the engine entry from its
+    # default-on/env policy, or ``None`` for the historical path byte for byte
+    # (no scratch, no clock, no new diagnostic key).
     coord_reuse: "object | None" = None,
 ) -> tuple[FixedNormalization, tuple[str, ...]]:
     """Compute the global photometric gauge over the full canvas (bounded).
@@ -4303,13 +4304,15 @@ def compute_global_gauge(
         normalization=getattr(config, "normalization", None),
         weighting=getattr(config, "weighting", None),
     )
-    # --- ZM-WCS-REUSE-R2 (PROTOTYPE, DEFAULT OFF) -------------------------
+    # --- ZM-WCS-REUSE-R2…R7 (PROTOTYPE, DEFAULT ON at the engine entry) ----
     # Run-scoped, PLAN-bounded coordinate scratch between the counts and the
-    # pairs phase. NOTHING below runs unless the caller explicitly passes a
-    # request: the aggregate worst case (one entry per frame, INCLUDING the
-    # frame that later becomes the reference, which is unknown here) must fit
-    # the declared budget AND the free-space margin, otherwise the plan refuses
-    # with a bounded reason and the historical path runs untouched.
+    # pairs phase. This function stays a SEAM: it runs NOTHING unless the engine
+    # entry passes a request (R7 resolves the default-on policy and the env
+    # opt-out once per run). The aggregate worst case (one entry per frame,
+    # INCLUDING the frame that later becomes the reference, which is unknown
+    # here) must fit the declared budget AND the free-space margin, otherwise
+    # the plan refuses with a bounded reason and the historical path runs
+    # untouched.
     _coord_request = coord_reuse
     _coord_plan = None
     _coord_payload = None
@@ -5471,6 +5474,7 @@ def compute_global_gauge(
             diagnostics["coord_reuse"] = _zcr.diagnostic(
                 _coord_plan, _coord_snapshot,
                 scratch_removed=_coord_scratch_removed,
+                request=_coord_request,
             )
         diagnostics["reprojection"] = zxe.merge_reproject_stats(
             ref_reproj,

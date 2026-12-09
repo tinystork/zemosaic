@@ -625,4 +625,4 @@ def test_diagnostic_reports_platform_lock_and_volume_provenance(tmp_path):
         assert block["lock_backend"] == zcr._WindowsFileLock.name
     assert block["scratch_fs"] == plan.scratch_fs
     assert block["enabled"] is True
-    assert block["gpu"] == "not_qualified_prototype"
+    assert block["gpu"] == "not_applicable"

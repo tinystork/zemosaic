@@ -606,7 +606,7 @@ def test_gauge_reuse_is_bitwise_and_bounded_serial(tmp_path):
     block = diag["coord_reuse"]
     assert block["enabled"] is True
     assert block["prototype"] is True
-    assert block["gpu"] == "not_qualified_prototype"
+    assert block["gpu"] == "not_applicable"
     assert block["hits"] >= 2  # N-1 pair targets
     assert block["entries_written"] == 3
     assert block["entries_pruned"] >= 1  # the reference entry

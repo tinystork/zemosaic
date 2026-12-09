@@ -2460,49 +2460,10 @@ class ZeMosaicQtMainWindow(QMainWindow):
         )
         self._apply_zegrid_gauge_import_control_state()
 
-        # ZM-WCS-REUSE-R6: EXPERIMENTAL coordinate reuse of the photometric
-        # gauge. DEFAULT OFF, ONE-RUN scoped and NEVER persisted: the widget is
-        # deliberately NOT registered in ``_config_fields`` and has no config
-        # key, so a new process/launch always starts from unchecked. The fixed
-        # 8 GiB / 16 GiB policy lives in the engine, not here.
-        coord_reuse_check = QCheckBox(
-            self._tr(
-                "qt_field_zegrid_coord_reuse_beta_label",
-                "Réutilisation WCS expérimentale (jauge)",
-            )
-        )
-        coord_reuse_check.setToolTip(
-            self._tr(
-                "qt_field_zegrid_coord_reuse_beta_tip",
-                "Experimental, unqualified. For THIS run only, the gauge phase "
-                "may reuse the WCS coordinates it already computed instead of "
-                "recomputing them. It writes up to 8 GiB of scratch in the "
-                "system temporary folder and requires at least 16 GiB free "
-                "after that; if the volume is not a trusted local NTFS disk or "
-                "the bound cannot be proven, the run visibly falls back to the "
-                "normal path. No change to the science. Off by default and "
-                "never remembered.",
-            )
-        )
-        layout.addRow(coord_reuse_check)
-        self._zegrid_coord_reuse_beta_checkbox = coord_reuse_check
-
-        coord_reuse_help = QLabel(
-            self._tr(
-                "qt_field_zegrid_coord_reuse_beta_help",
-                "Disk + memory: up to 8 GiB of temporary scratch, and at least "
-                "16 GiB must stay free. Applies to this run only; the control "
-                "resets to OFF at start-up/launch. ZeGrid only.",
-            )
-        )
-        coord_reuse_help.setWordWrap(True)
-        coord_reuse_help.setStyleSheet("color: #555555; font-size: 11px;")
-        layout.addRow(QLabel(""), coord_reuse_help)
-        self._zegrid_coord_reuse_beta_help = coord_reuse_help
-
-        # Explicit, unconditional default: a stale TRUE can never come from a
-        # config file (there is no key) nor from a previous widget state.
-        coord_reuse_check.setChecked(False)
+        # ZM-WCS-REUSE-R7: coordinate reuse is the engine's DEFAULT policy for
+        # the ZeGrid gauge, with a technical opt-out through the
+        # ZEMOSAIC_ZEGRID_WCS_REUSE environment variable. There is deliberately
+        # NO GUI control and NO persisted preference here.
 
         # ZM-GAUGE-SWAP-G2b: opt-in bounded gauge-swap credit. EXECUTION-ONLY:
         # it can never finance the stack/cache/assembly/export and never changes
@@ -3211,9 +3172,6 @@ class ZeMosaicQtMainWindow(QMainWindow):
             # ZM-ZEGRID-GAUGE-IMPORT-GUI: the ONE transport the worker kwargs
             # and the snapshot both consume. None = toggle OFF => no key sent.
             "zegrid_gauge_import": self._gauge_import_transport(),
-            # ZM-WCS-REUSE-R6: experimental ONE-RUN opt-in. None = OFF => no
-            # key sent; the payload is the boolean intent only.
-            "zegrid_coord_reuse_beta": self._coord_reuse_beta_transport(),
             "resume": (
                 self._zegrid_generic_resume_intent()
                 if self._selected_processing_mode() == "zegrid"
@@ -3742,49 +3700,6 @@ class ZeMosaicQtMainWindow(QMainWindow):
         if not gauge_path or not origin:
             return None
         return {"gauge_path": gauge_path, "origin_run_json": origin}
-
-    def _coord_reuse_beta_transport(self):
-        """The experimental opt-in payload, or ``None`` when the box is OFF.
-
-        ZM-WCS-REUSE-R6: transport ONLY the boolean intent. The 8 GiB cap and
-        the 16 GiB free-space margin are engine-owned constants; the GUI has
-        no way to widen them. Nothing is read from ``self.config`` here, so
-        the control can never become a sticky preference.
-        """
-        checkbox = getattr(self, "_zegrid_coord_reuse_beta_checkbox", None)
-        try:
-            checked = bool(checkbox is not None and checkbox.isChecked())
-        except Exception:
-            checked = False
-        if not checked:
-            return None
-        return {"opted_in": True}
-
-    def _consume_zegrid_coord_reuse_opt_in(self, consumed: bool) -> None:
-        """Reset the ONE-RUN experimental opt-in once its run was handed off."""
-        if not consumed:
-            return
-        checkbox = getattr(self, "_zegrid_coord_reuse_beta_checkbox", None)
-        if checkbox is None:
-            return
-        try:
-            checkbox.blockSignals(True)
-            checkbox.setChecked(False)
-        except Exception:
-            pass
-        finally:
-            try:
-                checkbox.blockSignals(False)
-            except Exception:
-                pass
-        try:
-            self._append_log(
-                "ZeGrid: experimental WCS reuse opt-in CONSUMED — it applies "
-                "to this run only; the control is reset to OFF.",
-                level="info",
-            )
-        except Exception:
-            pass
 
     def _validate_gauge_import_for_start(self):
         """Pre-launch pre-check only: empty / unreadable / directory paths."""
@@ -10524,20 +10439,6 @@ class ZeMosaicQtMainWindow(QMainWindow):
                 )
             except Exception:
                 pass
-        # ZM-WCS-REUSE-R6: the experimental opt-in crosses the boundary ONLY
-        # when the control is ON; OFF sends no key at all (historical path).
-        coord_reuse_beta = transport.get("zegrid_coord_reuse_beta")
-        if coord_reuse_beta is not None:
-            worker_kwargs["zegrid_coord_reuse_beta"] = dict(coord_reuse_beta)
-            try:
-                self._append_log(
-                    "ZeGrid: coord_reuse=experimental_opt_in — this run may "
-                    "reuse the gauge WCS coordinates (8 GiB scratch cap, "
-                    "16 GiB free-space margin; unqualified prototype).",
-                    level="info",
-                )
-            except Exception:
-                pass
         # ZM-GAUGE-SWAP-G2b: the EFFECTIVE gauge memory policy crosses the
         # boundary explicitly (SEAM_ONLY_KWARGS lesson) and is the SAME value
         # the run snapshot publishes. The engine's strict validator stays the
@@ -10619,11 +10520,6 @@ class ZeMosaicQtMainWindow(QMainWindow):
         snapshot["zegrid_gauge_memory_policy"] = (
             self._effective_gauge_memory_policy()
         )
-        coord_reuse_beta = self._coord_reuse_beta_transport()
-        if coord_reuse_beta is not None:
-            # Additive, only when the experiment is used: the manifest of a
-            # normal run never gains a coord_reuse key.
-            snapshot["zegrid_coord_reuse_beta"] = dict(coord_reuse_beta)
         gauge_import = self._gauge_import_transport()
         if gauge_import is not None:
             # Additive, only when the feature is used: a later reader of the
@@ -11280,13 +11176,6 @@ class ZeMosaicQtMainWindow(QMainWindow):
             self._append_log(f"{message} {exc}", level="error")
             QMessageBox.critical(self, self._tr("qt_error_prepare_worker_title", "Worker preparation failed"), str(exc))
             return
-
-        # ZM-WCS-REUSE-R6: the experimental opt-in is ONE-RUN scoped. The
-        # intent already crossed into ``worker_kwargs``; the visible control is
-        # reset NOW so no later run in this process can inherit it.
-        self._consume_zegrid_coord_reuse_opt_in(
-            "zegrid_coord_reuse_beta" in worker_kwargs
-        )
 
         self._eta_calc = ETACalculator(total_items=100)
         self._eta_seconds_smoothed = None

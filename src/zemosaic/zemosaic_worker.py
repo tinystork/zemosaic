@@ -31160,13 +31160,6 @@ def run_hierarchical_mosaic(
     # ZM-ZEGRID-GAUGE-IMPORT-GUI: explicit GUI/CLI transport of the verified
     # gauge-import option. ``None`` = absent (historical behaviour).
     zegrid_gauge_import: Any = None,
-    # ZM-WCS-REUSE-R6 (EXPERIMENTAL, DEFAULT OFF): explicit GUI transport of the
-    # ordinary-beta opt-in for the coordinate-reuse prototype. ``None`` = absent
-    # (historical behaviour: no request, no scratch, no diagnostic). The payload
-    # is the boolean intent only (``{"opted_in": True}``); the cap/margin are
-    # engine-owned. Declared HERE so the generic signature filter at the
-    # GUI -> worker seam can never silently drop it.
-    zegrid_coord_reuse_beta: Any = None,
     # ZM-ZEGRID-M6-QT-STOP-RESUME: spawn-safe cooperative stop endpoint created
     # by the caller with the SAME multiprocessing context as this worker's
     # queue/process. ZeGrid only; every other mode ignores it. It is NOT a
@@ -31529,9 +31522,6 @@ def run_hierarchical_mosaic(
                     # ZM-ZEGRID-GAUGE-IMPORT-GUI: explicit pass-through (never
                     # swallowed by a generic **kwargs filter).
                     zegrid_gauge_import=zegrid_gauge_import,
-                    # ZM-WCS-REUSE-R6: explicit pass-through (never swallowed
-                    # by a generic **kwargs filter).
-                    zegrid_coord_reuse_beta=zegrid_coord_reuse_beta,
                     zconfig=zconfig,
                     telemetry=_zg_telemetry,
                     deep_telemetry=_deep_telemetry,

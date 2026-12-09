@@ -191,7 +191,7 @@ def test_gpu_plan_is_refused_without_the_extra_opt_in(tmp_path):
     assert plan.gpu_experimental is False
 
     diag = zcr.diagnostic(plan, {}, scratch_removed=None)
-    assert diag["gpu"] == "not_qualified_prototype"
+    assert diag["gpu"] == "requested_not_admitted"
     assert diag["enabled"] is False
 
 
@@ -205,7 +205,7 @@ def test_gpu_plan_needs_both_the_opt_in_and_the_normal_disk_gates(tmp_path):
     assert plan.enabled is True
     assert plan.gpu_experimental is True
     assert zcr.diagnostic(plan, {}, scratch_removed=None)["gpu"] == (
-        "experimental_opt_in_unqualified"
+        "experimental_parity_unqualified"
     )
 
     # A non-GPU plan still reports the historical value.
@@ -213,7 +213,7 @@ def test_gpu_plan_needs_both_the_opt_in_and_the_normal_disk_gates(tmp_path):
         _request(root), entry_bytes=[zcr.entry_bytes_for((32, 32))]
     )
     assert zcr.diagnostic(cpu_plan, {}, scratch_removed=None)["gpu"] == (
-        "not_qualified_prototype"
+        "not_applicable"
     )
 
     # The opt-in NEVER widens a disk/budget refusal.
@@ -645,7 +645,7 @@ def test_gauge_gpu_requested_still_refuses_without_the_opt_in(tmp_path):
     block = diag["coord_reuse"]
     assert block["enabled"] is False
     assert block["reason"] == "gpu_requested_not_qualified"
-    assert block["gpu"] == "not_qualified_prototype"
+    assert block["gpu"] == "requested_not_admitted"
 
 
 def test_gauge_gpu_requested_with_opt_in_is_bitwise_and_bounded(tmp_path):
@@ -668,7 +668,7 @@ def test_gauge_gpu_requested_with_opt_in_is_bitwise_and_bounded(tmp_path):
     _assert_gauge_identical(baseline, got)
     block = diag["coord_reuse"]
     assert block["enabled"] is True
-    assert block["gpu"] == "experimental_opt_in_unqualified"
+    assert block["gpu"] == "experimental_parity_unqualified"
     assert block["hits"] >= 2
     assert block["entries_written"] == 3
     assert block["scratch_removed"] is True
