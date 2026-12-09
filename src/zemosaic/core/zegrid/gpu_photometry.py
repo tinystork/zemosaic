@@ -29,8 +29,8 @@ Parity of the interpolation is experimental/empirical; nothing here claims a
 qualified GPU photometry or a speed-up.
 
 Profiling (ZM-PHOTO-GPU-PROFILING-P3, always on, no flag to enable):
-    the owner writes a FIXED 16-word float64 aggregate of its own per-request
-    timings into a dedicated 144-byte shared segment (covered by the existing
+    the owner writes a FIXED 20-word float64 aggregate of its own per-request
+    timings into a dedicated 160-byte shared segment (covered by the existing
     owner protocol-object margin: no admission term changes), and the client
     records host-side per-call stage durations. These are
     DIAGNOSTICS ONLY: no value, route, admission decision or fallback changes
@@ -38,6 +38,24 @@ Profiling (ZM-PHOTO-GPU-PROFILING-P3, always on, no flag to enable):
     ``host_perf_counter`` for host wall, ``cuda_event`` for device time. Nothing
     here synchronizes a stream for measurement: the existing blocking D2H already
     orders the events used below.
+
+Pairs lease (ZM-PHOTO-GPU-COORDS-ONCE-P5):
+    a photometry pair is THREE channels of ONE coordinates array. The client now
+    holds one slot for the whole pair (a LEASE) and submits the three channels as
+    three separate requests; only the first request writes the coords region and
+    only the owner's first request per lease uploads them to the device. The
+    owner retains ``d_coords`` PER LEASED SLOT keyed by the lease id written in
+    the shared meta by the client, so retention is bounded by ``slots`` (<= K)
+    and priced as ``K*16*A_max`` in the VRAM bound: every admitted slot keeps one
+    array (K at K=1 too) and a replacement momentarily holds one more, which is
+    also why the bound does not assume freed pool blocks return to the driver.
+    The client exposes the pair as a GENERATOR of one fresh float64 plane per
+    channel, so the worker's live float64 plane count stays ONE (``8*A``, exactly
+    the priced ``staging_bytes``) instead of a ``(3, n_out)`` stack (``24*A``). Requests per pair stay 3
+    and every P3 counter keeps its meaning: only ``h2d_coords_s`` (and the new
+    ``coords_uploads``/``coords_reused`` counts) moves. A stale/malformed lease
+    or shape is REFUSED by the owner (state ERR + bounded reason) and the slot is
+    quarantined, so the pair falls back to the CPU on the same decoded CHW.
 """
 
 from __future__ import annotations
@@ -77,10 +95,12 @@ READY_TIMEOUT_S = 60.0
 
 #: Extra host bytes for the owner's protocol objects (queues/events/loop state)
 #: on top of the MEASURED baseline of an equivalent preflight process.
-#: The profiling counter segment (``OWNER_STATS_BYTES`` = 144 B, a fixed
-#: protocol object, not per slot) is COVERED by this margin: it is a real
-#: allocation, but 144 B of a 16 MiB protocol-object allowance, so it adds no
-#: admission term and cannot change K, ``shared_bytes`` or a reservation.
+#: The profiling counter segment (``OWNER_STATS_BYTES`` = 176 B, a fixed
+#: protocol object, not per slot) and the P5 lease meta column (+4 B per slot in
+#: the separate meta segment, <= 56 B for the workers cap) are COVERED by this
+#: margin: both are real allocations, but a few hundred bytes of a 16 MiB
+#: protocol-object allowance, so they add no admission term and cannot change K,
+#: ``shared_bytes`` or a reservation.
 OWNER_BASELINE_MARGIN_BYTES = 16 * 1024 * 1024
 #: Fixed device headroom for kernels/allocator/pool above the modelled live set.
 DEVICE_FIXED_OVERHEAD_BYTES = 64 * 1024 * 1024
@@ -94,14 +114,14 @@ SCOPE_LABEL = "pairs_interpolation_only"
 CLIENT_PARCEL_PARITY = PARITY_LABEL
 CLIENT_PARCEL_SCOPE = SCOPE_LABEL
 
-#: Owner profiling counters: one FIXED float64 array (18 words = 144 B),
+#: Owner profiling counters: one FIXED float64 array (22 words = 176 B),
 #: created once, written by the owner, read by the parent after the owner exits.
 #: Deliberately a bare counter array (no pickles, no new queue, no feeder thread)
 #: so it cannot grow with the number of requests.
-OWNER_STATS_WORDS = 18
+OWNER_STATS_WORDS = 22
 OWNER_STATS_BYTES = 8 * OWNER_STATS_WORDS
 #: Fixed-size counter flush period (requests). Keeps the numbers usable when the
-#: owner is terminated before its final write; one 144 B store per period.
+#: owner is terminated before its final write; one 176 B store per period.
 OWNER_STATS_FLUSH_EVERY = 8
 
 #: word index -> (name, kind). ``sum``/``max`` pairs are accumulated per request;
@@ -132,15 +152,40 @@ _OWNER_STATS_LAYOUT = (
     #: stays the count of SUCCESSFUL device reads, so a failed read can never
     #: look like a served-nothing request.
     ("device_time_errors", "count"),
+    #: P5: coords H2D uploads actually performed by the owner, and requests that
+    #: reused the coords retained for their lease. ``coords_uploads`` must equal
+    #: the number of PAIRS served; ``h2d_coords_s`` keeps its "host wall around
+    #: cp.asarray(coords)" meaning and is ~0 for every reuse request.
+    ("coords_uploads", "count"),
+    ("coords_reused", "count"),
+    #: P5: the LIVE retention of the lease cache at the last served request
+    #: (gauge words, not sums): how many slot entries and how many device bytes
+    #: the owner actually holds. Lets a real run confirm the admission model
+    #: instead of trusting it.
+    ("coords_cache_slots", "gauge"),
+    ("coords_cache_bytes", "gauge"),
 )
 assert len(_OWNER_STATS_LAYOUT) == OWNER_STATS_WORDS
 
 # shared-meta columns (int32)
 _M_STATE, _M_GEN, _M_SH, _M_SW, _M_A, _M_ERR = 0, 1, 2, 3, 4, 5
-_META_LEN = 6
+#: P5 pair-lease column (int32): ``-lease`` = "upload the coords for this lease",
+#: ``+lease`` = "reuse the coords you retained for this lease". ``0`` is never a
+#: valid lease word: the owner refuses it instead of guessing.
+_M_LEASE = 6
+_META_LEN = 7
 _META_BYTES = 4
 
+#: Owner -> client error codes written in ``_M_ERR`` when the request is refused
+#: (the state is ``_ST_ERR`` in that case). ``0`` keeps its historical meaning
+#: "no specific code / generic owner error".
+_ERR_NONE, _ERR_COORDS = 0, 1
+
 _ST_EMPTY, _ST_REQ, _ST_DONE, _ST_ERR = 0, 1, 2, 3
+
+#: The photometry pair the coords lease is defined for (one coords array, 3
+#: channel planes). Any other channel count is refused, never reinterpreted.
+_PAIR_CHANNELS = 3
 
 # control words (int32)
 _C_CIRCUIT, _C_OWNER_ERRORS = 0, 1
@@ -164,6 +209,15 @@ BOUNDED_REASONS = frozenset({
     "owner_timeout",
     "generation_mismatch",
     "owner_error",
+    #: P5: the pair is not the 3-channel shape this lease protocol describes.
+    "unsupported_channels",
+    #: P5: the owner refused a stale/malformed lease or a shape that does not
+    #: match the coords it retained (fail-closed, never a served result).
+    "coords_missing",
+    #: P5: a client-side allocation (stack/coords/result) hit MemoryError before
+    #: any slot was taken (or the lease was quarantined); the pair falls back to
+    #: the CPU on the same decoded CHW.
+    "out_of_memory",
 })
 
 
@@ -278,6 +332,14 @@ def read_owner_stats(view) -> dict:
             "attached": "explicit sentinel: the owner mapped its segments",
             "device_time_errors": "event reads that raised; those requests keep "
                                   "their host timings but contribute no device time",
+            "coords_uploads": "requests whose coords were uploaded to the device "
+                              "(one per leased pair since P5)",
+            "coords_reused": "requests that reused the coords retained for their "
+                             "lease slot; their h2d_coords_s is ~0 by design",
+            "coords_cache_slots": "LIVE lease-cache entries held by the owner at "
+                                 "the last served request (gauge, not a sum)",
+            "coords_cache_bytes": "LIVE device bytes held by the lease cache at "
+                                 "the last served request (gauge, not a sum)",
         },
         "requests_done": done,
         "requests_failed": int(values.get("requests_failed", 0.0)),
@@ -303,6 +365,10 @@ def read_owner_stats(view) -> dict:
                        "max": values.get("req_host_max_s")},
         "attach_s": values.get("attach_s"),
         "device_time_available": bool(timed > 0),
+        "coords_uploads": int(values.get("coords_uploads", 0.0)),
+        "coords_reused": int(values.get("coords_reused", 0.0)),
+        "coords_cache_slots": int(values.get("coords_cache_slots", 0.0)),
+        "coords_cache_bytes": int(values.get("coords_cache_bytes", 0.0)),
     }
     return out
 
@@ -387,7 +453,8 @@ def plan_requirements(task_shapes) -> dict:
     if n == 0:
         return {"tasks": 0, "slot_bytes": 0, "max_src_px": 0, "max_area_px": 0,
                 "staging_bytes": 0, "owner_temp_bytes": 0,
-                "device_live_bytes": 0, "channels": 0}
+                "device_live_bytes": 0, "channels": 0,
+                "coords_retained_per_slot_bytes": 0}
     # one request = one channel (f64 source + f64 coords + f64 output)
     slot_bytes = 8 * max_src + 16 * max_area + 8 * max_area
     # the worker keeps its own copy of the returned plane
@@ -406,6 +473,11 @@ def plan_requirements(task_shapes) -> dict:
         "owner_temp_bytes": int(owner_temp_bytes),
         "device_live_bytes": int(device_live),
         "channels": int(max_c),
+        # ZM-PHOTO-GPU-COORDS-ONCE-P5: the owner may retain ONE f64 coords array
+        # (2 x A_max) per LEASED slot. That is DEVICE-only retention: it is NOT
+        # part of ``slot_bytes`` (SHM), staging or any host term, and it is
+        # priced against free VRAM once K is known.
+        "coords_retained_per_slot_bytes": int(16 * max_area),
     }
 
 
@@ -510,6 +582,107 @@ def preflight_owner(ctx, *, timeout_s: float = PREFLIGHT_TIMEOUT_S) -> dict:
     return payload
 
 
+# ---------------------------------------------------------------- coords lease
+class _CoordsLeaseError(RuntimeError):
+    """A refused coords lease (fail-closed: the request is never served)."""
+
+    def __init__(self, code: int = 1):
+        super().__init__("coords_lease")
+        self.code = int(code)
+
+
+class _OwnerCoordsLease:
+    """Owner-side coords retention, ONE device array per LEASED slot.
+
+    Deliberately tiny and free of CuPy: the retention POLICY (which lease may
+    reuse which buffer, and when a request must be refused) is pure Python and
+    unit-testable, while ``resolve``'s ``upload`` callable is the only thing that
+    touches the device. The cache is keyed by SLOT INDEX and validated by the
+    lease id + the coords length, so:
+
+    * retention is bounded by ``slots`` (<= K): at most one array per slot and no
+      digest/content cache anywhere;
+    * a ``+lease`` request is served ONLY when this slot already holds coords for
+      exactly that lease id and that ``a``;
+    * a ``-lease`` (first channel of a pair) always uploads, which is the only
+      way an entry is created, so a new pair can never read another pair's data;
+    * any mismatch drops the stale entry and raises: the caller answers
+      ``_ST_ERR`` + ``coords_missing`` and the client quarantines the slot.
+    """
+
+    def __init__(self, *, slots: int, max_area_px: int, max_src_px: int):
+        self.slots = int(slots)
+        self.max_area = int(max_area_px)
+        self.max_src = int(max_src_px)
+        self._by_slot: dict[int, tuple[int, int, Any]] = {}
+        self.uploads = 0
+        self.reused = 0
+
+    # -- diagnostics -----------------------------------------------------
+    def retained_bytes(self) -> int:
+        """Device bytes the cache actually holds now (``16*A`` per entry).
+
+        EXACT for the retained arrays: each entry stores its own ``a``, which may
+        be smaller than ``A_max`` for a short pair. The ADMISSION bound is
+        deliberately priced at ``K * 16*A_max`` (worst case, one array per
+        admitted slot) plus one in-flight array already in ``device_live_bytes``,
+        so a live gauge below the admitted charge is expected and honest.
+        """
+        return int(sum(16 * int(entry[1]) for entry in self._by_slot.values()))
+
+    def retained_slots(self) -> int:
+        return int(len(self._by_slot))
+
+    # -- the protocol ----------------------------------------------------
+    def resolve(self, *, slot: int, lease_word: int, a: int, sh: int, sw: int,
+                upload):
+        """Return ``(d_coords, uploaded)`` or raise :class:`_CoordsLeaseError`.
+
+        ``upload`` is called AT MOST ONCE and only for the first channel of a
+        lease; a reuse never touches the coords region at all.
+        """
+        if not isinstance(slot, int) or slot < 0 or slot >= self.slots:
+            raise _CoordsLeaseError(_ERR_COORDS)
+        a = int(a)
+        sh = int(sh)
+        sw = int(sw)
+        if a < 0 or a > self.max_area:
+            raise _CoordsLeaseError(_ERR_COORDS)
+        if sh <= 0 or sw <= 0 or sh * sw > self.max_src:
+            raise _CoordsLeaseError(_ERR_COORDS)
+        raw = int(lease_word)
+        if raw == 0:
+            # Malformed/absent lease: never infer "reuse" from a zero column.
+            raise _CoordsLeaseError(_ERR_COORDS)
+        lease, upload_required = abs(raw), raw < 0
+        cached = self._by_slot.get(slot)
+        if upload_required:
+            if len(self._by_slot) >= self.slots and slot not in self._by_slot:
+                # Cannot happen with slot-exclusive ownership; refuse rather
+                # than grow the retention beyond the admitted bound.
+                raise _CoordsLeaseError(_ERR_COORDS)
+            # Drop THIS slot's previous entry BEFORE allocating the new one: the
+            # stale array must not outlive a failed upload, and the slot's
+            # retention is "one array" from this point on. The DEVICE peak is
+            # still one array ABOVE the retained set while the new one is being
+            # uploaded (and CuPy's pool keeps the freed block rather than
+            # returning it to the driver), which is why the VRAM bound charges
+            # ``K * 16*A_max`` on top of the in-flight array priced by
+            # ``device_live_bytes`` -- never ``(K-1)``.
+            self._by_slot.pop(slot, None)
+            d_coords = upload()
+            self._by_slot[slot] = (lease, a, d_coords)
+            self.uploads += 1
+            return d_coords, True
+        if cached is None or cached[0] != lease or cached[1] != a:
+            # Stale lease or changed shape: drop whatever this slot held (it
+            # belongs to another pair) and refuse instead of serving it.
+            self._by_slot.pop(slot, None)
+            raise _CoordsLeaseError(_ERR_COORDS)
+        self.reused += 1
+        return cached[2], False
+
+
 # ---------------------------------------------------------------- client
 class _Client:
     """Worker/parent-side handle to the shared slots (never imports CuPy)."""
@@ -598,22 +771,22 @@ class _Client:
         self._shm = []
 
     # -- the interpolation ----------------------------------------------
-    def map_channel(self, src, coords, order=3, mode="constant", cval=0.0,
-                    prefilter=True):
-        # Host-wall marks only. Every mark is a pure observation of the stage
-        # that already exists; the interpolation path itself is unchanged.
-        _t_call0 = time.perf_counter()
-        if self.circuit_open():
-            raise GpuPhotometryUnavailable("circuit_open")
-        src_arr = np.ascontiguousarray(src, dtype=np.float64)
-        coords_arr = np.ascontiguousarray(coords, dtype=np.float64)
-        if coords_arr.ndim != 2 or coords_arr.shape[0] != 2:
-            raise GpuPhotometryUnavailable("bad_coords")
-        n_src = int(src_arr.size)
-        n_out = int(coords_arr.shape[1])
-        if n_src > self.max_src or n_out > self.max_area:
-            raise GpuPhotometryUnavailable("request_too_large")
-        _t_prep = time.perf_counter()
+    def _next_lease(self) -> int:
+        """A fresh non-zero lease id (int32-safe: the sign carries the flag).
+
+        The counter is PER CLIENT (per worker) and that is deliberate and safe:
+        the first channel of every lease carries the NEGATIVE word, which forces
+        an upload regardless of the id, and a slot is held exclusively for the
+        whole lease, so a positive word can only match the entry the owning
+        worker just created in that slot. Ids from two workers may collide; they
+        can never cause a stale reuse. Do NOT "fix" this into a global counter.
+        """
+        self._lease_seq = (int(getattr(self, "_lease_seq", 0)) + 1) & 0x3FFFFFFF
+        if self._lease_seq == 0:
+            self._lease_seq = 1
+        return int(self._lease_seq)
+
+    def _acquire_slot(self) -> int:
         try:
             slot = self.free_q.get(timeout=SLOT_TIMEOUT_S)
         except _queue.Empty:
@@ -622,17 +795,67 @@ class _Client:
         if not isinstance(slot, int) or slot < 0 or slot >= self.slots:
             self._open_circuit()
             raise GpuPhotometryUnavailable("slot_invalid")
-        _t_slot = time.perf_counter()
+        return int(slot)
 
+    def _release_slot(self, slot: int) -> None:
+        """Return a SERVED slot to the pool. Never called after a failure."""
+        try:
+            self.ev_done[slot].clear()
+            self.meta[slot, _M_STATE] = _ST_EMPTY
+        except Exception:  # noqa: BLE001 - a torn-down segment must not raise here
+            # A slot whose lease state we could not re-initialise must NOT be
+            # handed to another worker: treat it as lost and open the circuit.
+            self._open_circuit()
+            return
+        try:
+            self.free_q.put(slot)
+        except Exception:  # noqa: BLE001 - losing a slot must not be silent
+            self._open_circuit()
+
+    def _run_request(self, *, slot: int, src_arr: np.ndarray, coords_arr,
+                     n_out: int, lease_word: int, t_ref: float,
+                     t_prep: float, t_stage0: float,
+                     out_plane: np.ndarray | None = None) -> np.ndarray:
+        """Stage ONE request on an ALREADY-LEASED slot; return the result plane.
+
+        ``coords_arr is None`` asks the owner to REUSE the coords it retained for
+        this lease: the coords region is then neither written nor uploaded. The
+        slot is NOT returned to the pool here — the caller owns the lease and
+        releases it only after the last channel was served.
+
+        EVERY failure between submit and return (wait, validation, a
+        ``MemoryError`` while copying the plane out, the stats record, any future
+        step) goes through :meth:`_quarantine` before re-raising, so a slot is
+        never silently lost: it is either returned by the caller after a served
+        lease or quarantined with the circuit open.
+        """
+        try:
+            return self._run_request_unguarded(
+                slot=slot, src_arr=src_arr, coords_arr=coords_arr,
+                n_out=n_out, lease_word=lease_word, t_ref=t_ref,
+                t_prep=t_prep, t_stage0=t_stage0, out_plane=out_plane,
+            )
+        except BaseException:
+            # Quarantine is idempotent; the failing step may already have done it.
+            self._quarantine(slot, "request")
+            raise
+
+    def _run_request_unguarded(self, *, slot: int, src_arr: np.ndarray,
+                               coords_arr, n_out: int, lease_word: int,
+                               t_ref: float, t_prep: float, t_stage0: float,
+                               out_plane: np.ndarray | None = None) -> np.ndarray:
+        n_src = int(src_arr.size)
         gen = int(self.meta[slot, _M_GEN]) + 1
         try:
             self.meta[slot, _M_GEN] = gen
             self.meta[slot, _M_SH] = int(src_arr.shape[0])
             self.meta[slot, _M_SW] = int(src_arr.shape[1])
-            self.meta[slot, _M_A] = n_out
-            self.meta[slot, _M_ERR] = 0
+            self.meta[slot, _M_A] = int(n_out)
+            self.meta[slot, _M_ERR] = _ERR_NONE
+            self.meta[slot, _M_LEASE] = int(lease_word)
             self.src[slot, :n_src] = src_arr.reshape(-1)
-            self.coords[slot, :, :n_out] = coords_arr
+            if coords_arr is not None:
+                self.coords[slot, :, :n_out] = coords_arr
             self.meta[slot, _M_STATE] = _ST_REQ
             self.ev_done[slot].clear()
             self.ev_req[slot].set()
@@ -651,36 +874,177 @@ class _Client:
             self._quarantine(slot, "generation")
             raise GpuPhotometryUnavailable("generation_mismatch")
         if int(self.meta[slot, _M_STATE]) != _ST_DONE:
+            # Bounded owner refusal: a stale/malformed lease or a shape that does
+            # not match the retained coords is reported as coords_missing, never
+            # as a served result.
+            refused_coords = int(self.meta[slot, _M_ERR]) == _ERR_COORDS
             self._quarantine(slot, "owner_error")
+            if refused_coords:
+                raise GpuPhotometryUnavailable("coords_missing")
             raise GpuPhotometryUnavailable("owner_error")
         # The generation/status validation above is its own (tiny) stage so
         # ``copy_s`` below means the result copy and nothing else.
         _t_validated = time.perf_counter()
 
-        values = self.out[slot, :n_out].copy()
-        self.ev_done[slot].clear()
-        self.meta[slot, _M_STATE] = _ST_EMPTY
-        try:
-            self.free_q.put(slot)
-        except Exception:  # noqa: BLE001 - losing a slot must not be silent
-            self._open_circuit()
+        if out_plane is None:
+            values = self.out[slot, :n_out].copy()
+        else:
+            # Copy straight into the caller's preallocated row: the lease then
+            # needs ONE result allocation for the three channels (no np.stack
+            # copy of the same bytes).
+            np.copyto(out_plane, self.out[slot, :n_out])
+            values = out_plane
         _t_end = time.perf_counter()
         self._record_call({
             # host wall, worker process; the WAIT overlaps ALL owner-side work
             # (H2D + kernel + D2H), so it is not kernel time.
-            "prep_s": _t_prep - _t_call0,
-            "slot_wait_s": _t_slot - _t_prep,
-            "stage_s": _t_stage - _t_slot,
+            "prep_s": t_prep - t_ref,
+            "slot_wait_s": t_stage0 - t_prep,
+            "stage_s": _t_stage - t_stage0,
             "wait_s": _t_wait - _t_stage,
             "validate_s": _t_validated - _t_wait,
             "copy_s": _t_end - _t_validated,
-            "total_s": _t_end - _t_call0,
+            "total_s": _t_end - t_ref,
             "src_px": n_src,
-            "out_px": n_out,
+            "out_px": int(n_out),
             "slot": int(slot),
+            # P5 diagnostics (not aggregated): did this request write/upload the
+            # coords, and under which lease?
+            "coords_upload": bool(coords_arr is not None),
+            "lease": int(lease_word),
             "clock": "host_perf_counter",
         })
         return values
+
+    def map_channel(self, src, coords, order=3, mode="constant", cval=0.0,
+                    prefilter=True):
+        """LEGACY single-channel seam (one slot, one request, coords uploaded).
+
+        Kept for callers/tests that interpolate one plane at a time; the pair
+        product path uses :meth:`map_channels`. Each call announces a NEW lease
+        with the "upload" sign, so the owner can never serve coords retained for
+        a previous pair.
+        """
+        # Host-wall marks only. Every mark is a pure observation of the stage
+        # that already exists; the interpolation path itself is unchanged.
+        _t_call0 = time.perf_counter()
+        if self.circuit_open():
+            raise GpuPhotometryUnavailable("circuit_open")
+        src_arr = np.ascontiguousarray(src, dtype=np.float64)
+        coords_arr = np.ascontiguousarray(coords, dtype=np.float64)
+        if coords_arr.ndim != 2 or coords_arr.shape[0] != 2:
+            raise GpuPhotometryUnavailable("bad_coords")
+        n_src = int(src_arr.size)
+        n_out = int(coords_arr.shape[1])
+        if n_src > self.max_src or n_out > self.max_area:
+            raise GpuPhotometryUnavailable("request_too_large")
+        _t_prep = time.perf_counter()
+        slot = self._acquire_slot()
+        _t_slot = time.perf_counter()
+        values = self._run_request(
+            slot=slot, src_arr=src_arr, coords_arr=coords_arr, n_out=n_out,
+            lease_word=-self._next_lease(), t_ref=_t_call0,
+            t_prep=_t_prep, t_stage0=_t_slot,
+        )
+        self._release_slot(slot)
+        return values
+
+    def map_channels(self, chw, coords, order=1, mode="constant",
+                     cval=np.nan):
+        """Serve the THREE channels of one photometry pair under ONE lease.
+
+        ZM-PHOTO-GPU-COORDS-ONCE-P5: the pair is the natural unit of the coords
+        array, so one slot is leased for all three requests and the coordinates
+        are written/uploaded exactly once (first channel, negative lease word).
+        Channels 2-3 reuse both the SHM coords region and the owner's device
+        array.
+
+        This is a GENERATOR, and that is the whole point of the shape: it YIELDS
+        one FRESH ``(n_out,)`` float64 plane per channel, so the product applies
+        its own reset/geom/float32 work and then advances while the worker holds
+        at most ONE plane (``8*A``, the priced ``staging_bytes``). The earlier
+        revision returned a ``(3, n_out)`` array, i.e. ``24*A`` bytes held across
+        all three post-process passes and NOT charged by host admission.
+
+        Lifecycle contract with :func:`zemosaic.core.zegrid.execution.
+        reproject_cropped_fast`: the consumer must close this generator (the
+        product does it in a ``finally``). Completion releases the slot; ANY
+        other exit -- an adapter error, a ``MemoryError``, a per-channel product
+        failure, a short consumption -- quarantine the slot and open the circuit,
+        so a slot is never silently lost and a later pair takes the bounded CPU
+        fallback.
+
+        ``order``/``mode``/``cval`` are accepted for signature compatibility with
+        the channel seam and are DOCUMENTED AS IGNORED: the owner hard-codes
+        ``order=1, mode="constant", cval=NaN`` (the only interpolation the product
+        ever asks for, exactly as ``map_channel`` already did before P5).
+        """
+        _t_call0 = time.perf_counter()
+        if self.circuit_open():
+            raise GpuPhotometryUnavailable("circuit_open")
+        try:
+            stack = np.ascontiguousarray(chw, dtype=np.float64)
+            coords_arr = np.ascontiguousarray(coords, dtype=np.float64)
+        except MemoryError:
+            raise GpuPhotometryUnavailable("out_of_memory") from None
+        if stack.ndim != 3:
+            raise GpuPhotometryUnavailable("unsupported_channels")
+        if int(stack.shape[0]) != _PAIR_CHANNELS:
+            # Only the 3-channel photometry pair has ONE coords array; anything
+            # else would change what the product's channel loop means.
+            raise GpuPhotometryUnavailable("unsupported_channels")
+        if coords_arr.ndim != 2 or coords_arr.shape[0] != 2:
+            raise GpuPhotometryUnavailable("bad_coords")
+        n_out = int(coords_arr.shape[1])
+        n_src = int(stack.shape[1]) * int(stack.shape[2])
+        if n_src > self.max_src or n_out > self.max_area:
+            raise GpuPhotometryUnavailable("request_too_large")
+        _t_prep = time.perf_counter()
+        slot = self._acquire_slot()
+        _t_slot = time.perf_counter()
+        lease = self._next_lease()
+        #: planes actually handed to the consumer. The consumer NEVER resumes us
+        #: past the last yield (it closes us instead), so completion is "every
+        #: channel was served", counted BEFORE the yield -- not "the for loop
+        #: ended", which only happens if someone keeps pulling.
+        served = 0
+        try:
+            for ch in range(_PAIR_CHANNELS):
+                if ch == 0:
+                    _t_ch = _t_call0
+                    t_prep, t_stage0 = _t_prep, _t_slot
+                else:
+                    _t_ch = time.perf_counter()
+                    t_prep = t_stage0 = _t_ch
+                # ONE plane at a time: 8*A, never 3*8*A.
+                try:
+                    plane = np.empty(n_out, dtype=np.float64)
+                except MemoryError:
+                    raise GpuPhotometryUnavailable("out_of_memory") from None
+                self._run_request(
+                    slot=slot,
+                    src_arr=stack[ch],
+                    coords_arr=coords_arr if ch == 0 else None,
+                    n_out=n_out,
+                    lease_word=(-lease if ch == 0 else lease),
+                    t_ref=_t_ch,
+                    t_prep=t_prep,
+                    t_stage0=t_stage0,
+                    out_plane=plane,
+                )
+                served += 1
+                yield plane
+                # The consumer has copied/consumed it: drop OUR reference so the
+                # next plane is allocated while this one is already dead.
+                plane = None
+        finally:
+            if served == _PAIR_CHANNELS:
+                self._release_slot(slot)
+            else:
+                # Adapter error, MemoryError, GeneratorExit (early close) or a
+                # short consumption: the slot may hold a served request whose
+                # lease never completed, so it is NOT reusable.
+                self._quarantine(slot, "lease_incomplete")
 
 
 _CLIENT: _Client | None = None
@@ -726,10 +1090,21 @@ def reproject_via_client(chw, cropped_wcs, patch_wcs, patch_shape_hw,
             _drain()  # drop stale samples from a previously aborted call
         except Exception:  # noqa: BLE001
             pass
-    out = zxe.reproject_cropped_fast(
-        chw, cropped_wcs, patch_wcs, patch_shape_hw, map_fn=client.map_channel,
-        timings=timings,
-    )
+    # P5: use the PAIR seam when the client offers it (one coords upload for the
+    # three channels). A client that only implements the historical single-
+    # channel ``map_channel`` keeps working unchanged (legacy per-channel seam).
+    stack_fn = getattr(client, "map_channels", None)
+    if callable(stack_fn):
+        out = zxe.reproject_cropped_fast(
+            chw, cropped_wcs, patch_wcs, patch_shape_hw,
+            map_fn=client.map_channel, timings=timings,
+            map_stack_fn=stack_fn,
+        )
+    else:
+        out = zxe.reproject_cropped_fast(
+            chw, cropped_wcs, patch_wcs, patch_shape_hw,
+            map_fn=client.map_channel, timings=timings,
+        )
     if timings is not None and _drain is not None:
         try:
             timings["client_channels"] = list(_drain())
@@ -852,6 +1227,13 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
         ev_done = list(payload["ev_done"])
         req_q = payload["req_q"]
         stop = payload["stop"]
+        # P5: coords retained PER LEASED SLOT (bounded by ``slots``; no digest or
+        # content cache). Dropped wholesale when this loop exits.
+        coords_lease = _OwnerCoordsLease(
+            slots=int(payload["slots"]),
+            max_area_px=int(payload["max_area_px"]),
+            max_src_px=int(payload["max_src_px"]),
+        )
 
         while not stop.is_set():
             try:
@@ -872,10 +1254,25 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
                 sh = int(meta[slot, _M_SH])
                 sw = int(meta[slot, _M_SW])
                 a = int(meta[slot, _M_A])
+                lease_word = int(meta[slot, _M_LEASE])
                 _t_req0 = time.perf_counter()
                 d_src = cp.asarray(src_buf[slot, : sh * sw].reshape(sh, sw))
                 _t_h2d_src = time.perf_counter()
-                d_coords = cp.asarray(coords_buf[slot, :, :a])
+                try:
+                    d_coords, _coords_uploaded = coords_lease.resolve(
+                        slot=slot,
+                        lease_word=lease_word,
+                        a=a,
+                        sh=sh,
+                        sw=sw,
+                        upload=lambda: cp.asarray(coords_buf[slot, :, :a]),
+                    )
+                except _CoordsLeaseError as _lease_exc:
+                    # FAIL CLOSED: publish the bounded reason for THIS slot and
+                    # let the generic handler mark _ST_ERR; the client maps
+                    # _ERR_COORDS to ``coords_missing`` and quarantines the slot.
+                    meta[slot, _M_ERR] = int(_lease_exc.code)
+                    raise
                 _t_h2d_coords = time.perf_counter()
                 if ev0 is not None:
                     ev0.record()
@@ -912,6 +1309,17 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
                         stats["h2d_src_max_s"] = max(stats["h2d_src_max_s"], _hs)
                         stats["h2d_coords_sum_s"] += _hc
                         stats["h2d_coords_max_s"] = max(stats["h2d_coords_max_s"], _hc)
+                        if _coords_uploaded:
+                            stats["coords_uploads"] += 1.0
+                        else:
+                            stats["coords_reused"] += 1.0
+                        # LIVE retention (gauge): the cache the owner really
+                        # holds right now, so the admitted K*16*A model can be
+                        # checked against reality instead of trusted.
+                        stats["coords_cache_slots"] = float(
+                            coords_lease.retained_slots())
+                        stats["coords_cache_bytes"] = float(
+                            coords_lease.retained_bytes())
                         stats["d2h_sync_sum_s"] += _ds
                         stats["d2h_sync_max_s"] = max(stats["d2h_sync_max_s"], _ds)
                         stats["req_host_sum_s"] += _rt
@@ -1043,6 +1451,19 @@ class GpuOwnerHandle:
     #: (baseline + one slot/staging + D2H temp + coexisting). 0 when unknown.
     candidate_shared_bytes: int = 0
     device_bound_bytes: int = 0
+    #: P5: the VRAM bound WITHOUT the coords lease retention (the historical
+    #: term). ``device_bound_bytes == device_bound_base_bytes + coords_retained``.
+    device_bound_base_bytes: int = 0
+    #: P5: ``K*16*A_max`` ADDITIONAL device bytes charged for the lease
+    #: retention (on top of the one in-flight coords array already priced by
+    #: ``device_live_bytes``). Never zero for an admitted pool: K=1 keeps one
+    #: array for the whole run and two momentarily during a replacement.
+    coords_retained_bytes: int = 0
+    #: P5: K BEFORE the VRAM refund (diagnostic: shows a deterministic refund).
+    slots_before_vram_refund: int = 0
+    #: P5: the K actually admitted after the refund. ``0`` on a refusal that
+    #: happened before K was known (never a fabricated value).
+    admitted_slots: int = 0
     vram_free_bytes: int | None = None
     owner_pid: int | None = None
     owner_identity: dict = field(default_factory=dict)
@@ -1091,6 +1512,10 @@ class GpuOwnerHandle:
             "coexisting_bytes": int(self.coexisting_bytes),
             "candidate_shared_bytes": int(self.candidate_shared_bytes),
             "device_bound_bytes": int(self.device_bound_bytes),
+            "device_bound_base_bytes": int(self.device_bound_base_bytes),
+            "coords_retained_bytes": int(self.coords_retained_bytes),
+            "slots_before_vram_refund": int(self.slots_before_vram_refund),
+            "admitted_slots": int(self.admitted_slots),
             "vram_free_bytes": self.vram_free_bytes,
             "workers": int(self.workers),
             "preflight": {
@@ -1107,7 +1532,7 @@ class GpuOwnerHandle:
                 "clock_device": "cuda_event",
                 "segment_bytes": int(OWNER_STATS_BYTES),
                 "overhead": (
-                    "one fixed 144 B shared counter array for the whole run; "
+                    "one fixed 176 B shared counter array for the whole run; "
                     "3 CUDA event records + 2 elapsed_time per request and ZERO "
                     "added synchronizations (the existing blocking D2H orders "
                     "them); no per-request log line"
@@ -1199,6 +1624,44 @@ def plan_slots(*, baseline_bytes, slot_bytes, staging_bytes, owner_temp_bytes,
         if candidate + _topk_sum(reservations, k) <= int(budget_bytes):
             return k, candidate
     return 0, 0
+
+
+def plan_vram_refund(*, chosen, vram_free, device_bound_base,
+                     per_slot_coords_bytes,
+                     headroom_bytes=VRAM_HEADROOM_BYTES) -> tuple[int, int, int]:
+    """Lower K until the LEASE retention fits the device; deterministic.
+
+    Retention is ``K * 16*A_max``, NOT ``(K-1)``: every admitted slot keeps one
+    coords array for as long as the pool lives (the entry survives between
+    leases and is only replaced when that slot is leased again), and during a
+    replacement the NEW array is allocated while the old block may still be held
+    by CuPy's memory pool -- so the device peak is one array above the retained
+    set. ``device_live_bytes`` already prices exactly ONE coords array (the
+    in-flight ``d_coords``); the additive term is therefore the retained set of
+    at most ``K`` arrays, which is ``K * 16*A_max`` at every K, including K=1.
+
+    ``chosen`` comes from the host budget (:func:`plan_slots`); this ONLY refunds
+    device over-commit, it never raises K and never lowers the headroom.
+
+    Returns ``(K, retained_bytes, device_bound_bytes)``. ``K == 0`` means even one
+    slot (base + one retained array) does not fit, which is the caller's
+    ``vram_insufficient`` refusal (CPU fallback, never an over-commit).
+    """
+    k = int(chosen)
+    base = int(device_bound_base)
+    per_slot = max(0, int(per_slot_coords_bytes))
+    if k <= 0:
+        return 0, 0, base
+    if vram_free is None:
+        return 0, 0, base
+    free = int(vram_free)
+    while k > 0:
+        retained = k * per_slot
+        bound = base + retained
+        if free >= bound + int(headroom_bytes):
+            return k, retained, bound
+        k -= 1
+    return 0, 0, base
 
 
 def _topk_sum(values, k: int) -> int:
@@ -1312,12 +1775,17 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
     if device.get("current_device_after") not in (0, None):
         return _refuse("selected_device_not_executable", preflight=pre)
 
-    # ---- VRAM bound ----
+    # ---- VRAM bound (base: no lease retention yet, K is not known) ----
     vram_free = device.get("vram_free_bytes")
-    device_bound = int(req["device_live_bytes"]) * DEVICE_LIVE_FACTOR + DEVICE_FIXED_OVERHEAD_BYTES
-    if vram_free is None or int(vram_free) < device_bound + VRAM_HEADROOM_BYTES:
+    device_bound_base = (
+        int(req["device_live_bytes"]) * DEVICE_LIVE_FACTOR
+        + DEVICE_FIXED_OVERHEAD_BYTES
+    )
+    if vram_free is None or int(vram_free) < device_bound_base + VRAM_HEADROOM_BYTES:
         return _refuse("vram_insufficient", preflight=pre,
-                       device_bound_bytes=int(device_bound), vram_free_bytes=vram_free)
+                       device_bound_bytes=int(device_bound_base),
+                       device_bound_base_bytes=int(device_bound_base),
+                       vram_free_bytes=vram_free)
 
     # ---- host budget: TRUE measured peak + slots + staging + owner temp ----
     baseline_peak = pre.get("baseline_peak_bytes")
@@ -1349,7 +1817,64 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
         return _refuse("pairs_budget_insufficient", preflight=pre,
                        owner_baseline_bytes=baseline,
                        candidate_shared_bytes=int(candidate_k1),
-                       device_bound_bytes=int(device_bound), vram_free_bytes=vram_free)
+                       device_bound_bytes=int(device_bound_base),
+                       device_bound_base_bytes=int(device_bound_base),
+                       vram_free_bytes=vram_free)
+
+    # ---- P5: the coords lease retains K*16*A_max of DEVICE memory ----
+    # Every admitted slot keeps one coords array (plus one more in flight during a
+    # replacement), so the ADDITIVE term is K arrays, not K-1: at K=1 the pool
+    # still holds one array. A base bound that does not also fit that one array
+    # is refused (CPU fallback), never over-committed.
+    per_slot_coords = int(req.get("coords_retained_per_slot_bytes") or 0)
+    slots_before_refund = int(chosen)
+    _lease_terms: dict = {
+        "device_bound_base_bytes": int(device_bound_base),
+        "slots_before_vram_refund": int(slots_before_refund),
+        "admitted_slots": 0,
+        "coords_retained_bytes": 0,
+        "device_bound_bytes": int(device_bound_base),
+    }
+    refunded_k, coords_retained, device_bound = plan_vram_refund(
+        chosen=int(chosen),
+        vram_free=vram_free,
+        device_bound_base=int(device_bound_base),
+        per_slot_coords_bytes=per_slot_coords,
+    )
+    if refunded_k <= 0:
+        return _refuse("vram_insufficient", preflight=pre,
+                       owner_baseline_bytes=baseline,
+                       device_bound_bytes=int(device_bound),
+                       device_bound_base_bytes=int(device_bound_base),
+                       coords_retained_bytes=0,
+                       slots_before_vram_refund=int(chosen),
+                       vram_free_bytes=vram_free)
+    if refunded_k != int(chosen):
+        # HOST reservation must describe the FINAL K, not the pre-refund one.
+        # Monotone in K, so this recomputation returns exactly ``refunded_k``.
+        recomputed_k, shared = plan_slots(
+            baseline_bytes=baseline,
+            slot_bytes=int(req["slot_bytes"]),
+            staging_bytes=int(req["staging_bytes"]),
+            owner_temp_bytes=owner_temp,
+            workers=int(refunded_k),
+            budget_bytes=int(budget_bytes),
+            reservations=reservations,
+            coexisting_bytes=int(_coexisting),
+        )
+        if recomputed_k != int(refunded_k):
+            return _refuse("pairs_budget_insufficient", preflight=pre,
+                           owner_baseline_bytes=baseline,
+                           device_bound_bytes=int(device_bound),
+                           device_bound_base_bytes=int(device_bound_base),
+                           coords_retained_bytes=int(coords_retained),
+                           vram_free_bytes=vram_free)
+    chosen = int(refunded_k)
+    _lease_terms.update({
+        "admitted_slots": int(chosen),
+        "coords_retained_bytes": int(coords_retained),
+        "device_bound_bytes": int(device_bound),
+    })
 
     marks["admission_s"] = time.perf_counter()
     # ---- allocate the parent-owned slots (single cleanup funnel) ----
@@ -1419,7 +1944,7 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
             else f"shm_primitives_unavailable:{type(exc).__name__}"
         )
         _cleanup_created(created)
-        return _refuse(reason, preflight=pre)
+        return _refuse(reason, preflight=pre, **_lease_terms)
 
     ready_payload = None
     try:
@@ -1451,6 +1976,7 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
             owner_startup=(
                 dict(_failed_startup) if isinstance(_failed_startup, dict) else {}
             ),
+            **_lease_terms,
         )
         handle._proc = created["proc"]
         handle._queues = list(created["queues"])
@@ -1477,6 +2003,10 @@ def activate(*, requested, eligible_device, expected_uuid, expected_pci,
         owner_baseline_bytes=int(baseline),
         coexisting_bytes=int(_coexisting),
         device_bound_bytes=int(device_bound),
+        device_bound_base_bytes=int(device_bound_base),
+        coords_retained_bytes=int(coords_retained),
+        slots_before_vram_refund=int(slots_before_refund),
+        admitted_slots=int(slots),
         vram_free_bytes=int(vram_free) if vram_free is not None else None,
         owner_pid=identity.get("pid"),
         owner_identity=identity,

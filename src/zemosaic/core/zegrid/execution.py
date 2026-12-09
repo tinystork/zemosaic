@@ -403,6 +403,7 @@ def reproject_cropped_fast(
     window=None,
     map_fn=None,
     timings: dict | None = None,
+    map_stack_fn=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fast bilinear reprojection (bit-exact to ``reproject_interp`` on plain TAN).
 
@@ -423,7 +424,9 @@ def reproject_cropped_fast(
 
         src_f64_s     ascontiguousarray(CHW -> float64) + window validation
         wcs_coords_s  geometric_coords (pixel_to_pixel + clip + reset mask)
-        map_s         the per-channel interpolation CALLS only (summed)
+        map_s         the per-channel interpolation CALLS only (summed); with a
+                      ``map_stack_fn`` seam each per-plane adapter call (the
+                      ``next`` that stages/waits/copies one channel) is timed
         post_s        reset-NaN / reshape / channel-0 footprint / float32 cast /
                       final invalid mask (summed)
         total_s       the whole call
@@ -435,6 +438,28 @@ def reproject_cropped_fast(
     staging, IPC submit, the wait and the result copy. ``timings=None`` reads no
     clock at all, so the default path is work-identical. No value below is
     altered by the instrumentation: every timer is a pure observation.
+
+    ``map_stack_fn`` (ZM-PHOTO-GPU-COORDS-ONCE-P5, default ``None``) is a SECOND,
+    ADDITIVE seam used ONLY by the experimental GPU adapter: it is called ONCE
+    per pair with ``(src, coords, order=1, mode="constant", cval=np.nan)`` and
+    must return an ITERATOR that yields exactly ``C`` FRESH one-dimensional
+    float64 planes (``(n_out,)`` each), plane ``ch`` being bit-identical to
+    ``map_fn(src[ch], coords, ...)``. Each yielded array is owned by this
+    function and MAY BE MUTATED in place (the reset-NaN write below does exactly
+    that), so an adapter must never hand back a buffer it still owns.
+
+    The planes are consumed ONE AT A TIME and this loop drops its reference
+    before asking for the next one, so the worker never holds more than ONE
+    float64 plane (``8*A``, the priced ``staging_bytes``) instead of a
+    ``(C, n_out)`` stack (``C*8*A``). The iterator is ALWAYS closed in a
+    ``finally``: an early exit (error in the per-channel product work, a short
+    adapter) must let the adapter release or quarantine whatever it holds.
+
+    Every other step stays the product's own code: reset-NaN, reshape, channel-0
+    footprint/geom, the float32 cast and the final invalid mask are applied per
+    channel exactly as on the ``map_fn`` path. When both seams are given, the
+    iterator wins; ``map_stack_fn=None`` makes this function byte-identical to
+    the historical one.
     """
     _prof = timings is not None
     _t_call0 = time.perf_counter() if _prof else 0.0
@@ -456,22 +481,63 @@ def reproject_cropped_fast(
     _map = _scipy_map_coordinates if map_fn is None else map_fn
     _map_s = 0.0
     _post_s = 0.0
-    for ch in range(c):
-        _tm = time.perf_counter() if _prof else 0.0
-        values = _map(
-            src[ch], coords, order=1, mode="constant", cval=np.nan
-        )
-        if _prof:
-            _tm1 = time.perf_counter()
-            _map_s += _tm1 - _tm
-        values[reset] = np.nan
-        values = values.reshape(h, w)
-        if ch == 0:
-            footprint = (~np.isnan(values)).astype(float)
-            geom = footprint > 0.0
-        out[..., ch] = np.asarray(values, dtype=np.float32)
-        if _prof:
-            _post_s += time.perf_counter() - _tm1
+    planes = None
+    n_out = int(coords.shape[1])
+    if map_stack_fn is not None:
+        # ONE adapter call for the whole pair (the GPU adapter uploads the coords
+        # once and then serves one plane per channel). The generator body starts
+        # on the first ``next`` below, so its cost is timed there.
+        planes = map_stack_fn(src, coords, order=1, mode="constant", cval=np.nan)
+        if not hasattr(planes, "__next__"):
+            raise ValueError("map_stack_fn must return an iterator of planes")
+    try:
+        for ch in range(c):
+            if planes is None:
+                _tm = time.perf_counter() if _prof else 0.0
+                values = _map(
+                    src[ch], coords, order=1, mode="constant", cval=np.nan
+                )
+                if _prof:
+                    _tm1 = time.perf_counter()
+                    _map_s += _tm1 - _tm
+            else:
+                _tm = time.perf_counter() if _prof else 0.0
+                try:
+                    values = next(planes)
+                except StopIteration:
+                    raise ValueError(
+                        "map_stack_fn yielded too few planes"
+                    ) from None
+                if _prof:
+                    _tm1 = time.perf_counter()
+                    _map_s += _tm1 - _tm
+                # Contract: a FRESH 1-D float64 plane we may mutate in place.
+                if not isinstance(values, np.ndarray) or values.dtype != np.float64:
+                    raise ValueError("map_stack_fn must yield float64 ndarrays")
+                if values.shape != (n_out,):
+                    raise ValueError("map_stack_fn yielded the wrong shape")
+            values[reset] = np.nan
+            values = values.reshape(h, w)
+            if ch == 0:
+                footprint = (~np.isnan(values)).astype(float)
+                geom = footprint > 0.0
+            out[..., ch] = np.asarray(values, dtype=np.float32)
+            if _prof:
+                _post_s += time.perf_counter() - _tm1
+            if planes is not None:
+                # Drop BOTH references to this plane (the reshaped view here, the
+                # adapter's own in its resume path) BEFORE the next plane is
+                # allocated: that is what keeps the worker's live float64 plane
+                # count at ONE and the priced staging_bytes honest.
+                del values
+    finally:
+        if planes is not None:
+            _close = getattr(planes, "close", None)
+            if callable(_close):
+                try:
+                    _close()
+                except BaseException:  # noqa: BLE001 - never mask the real error
+                    pass
     out[~geom] = _INVALID
     if _prof:
         _t_end = time.perf_counter()
@@ -490,6 +556,11 @@ def reproject_cropped_fast(
                 "scipy" if map_fn is None
                 else "gpu_client"
                 if hasattr(getattr(map_fn, "__self__", None), "pop_call_stats")
+                else "custom_map_fn"
+            ) if map_stack_fn is None else (
+                "gpu_client"
+                if hasattr(getattr(map_stack_fn, "__self__", None),
+                           "pop_call_stats")
                 else "custom_map_fn"
             ),
             "clock": "host_perf_counter",
@@ -578,6 +649,7 @@ def reproject_cropped(
     window=None,
     emit=None,
     timings: dict | None = None,
+    map_stack_fn=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Reproject a cropped ``(C,H,W)`` source to the exact patch shape.
 
@@ -603,6 +675,12 @@ def reproject_cropped(
     is left EMPTY on purpose (that path has no sub-phase marks), so a consumer
     must treat missing keys as "unavailable", never as zero. Purely
     observational: no value changes.
+
+    ``map_stack_fn`` (ZM-PHOTO-GPU-COORDS-ONCE-P5, default ``None``) is forwarded
+    to :func:`reproject_cropped_fast` ONLY on the fast branch, so a pair lease can
+    interpolate all channels under one coordinates transfer. On the
+    ``reproject_interp`` fallback it is ignored (that path is the historical
+    science and never takes an adapter).
     """
     c = cropped_chw.shape[0]
     y0, y1, x0, x1 = _window_rect(patch_shape_hw, window)
@@ -615,7 +693,7 @@ def reproject_cropped(
         try:
             out, geom = reproject_cropped_fast(
                 cropped_chw, cropped_wcs, patch_wcs, patch_shape_hw, window,
-                timings=timings,
+                timings=timings, map_stack_fn=map_stack_fn,
             )
             _REPROJECT_STATS.record_fast(time.perf_counter() - t0)
             return out, geom
