@@ -56,6 +56,33 @@ Pairs lease (ZM-PHOTO-GPU-COORDS-ONCE-P5):
     ``coords_uploads``/``coords_reused`` counts) moves. A stale/malformed lease
     or shape is REFUSED by the owner (state ERR + bounded reason) and the slot is
     quarantined, so the pair falls back to the CPU on the same decoded CHW.
+
+VRAM telemetry (ZM-PHOTO-GPU-VRAM-TELEMETRY-P6, always on, diagnostics only):
+    the owner takes a SPARSE sample of ``memGetInfo`` free/total and of the
+    DEFAULT CuPy memory pool (``used_bytes``/``total_bytes``, so
+    ``cache = total - used``) at startup, once after the first served request,
+    then every ``OWNER_VRAM_SAMPLE_EVERY`` requests, plus one at shutdown. The
+    sample is taken while the request's device arrays are still referenced, i.e.
+    at the highest-live instant of that request, and it only READS allocator and
+    driver counters: no stream synchronization is added, no device allocation,
+    no per-request log line. Extremes are therefore SAMPLED low/high water
+    marks, never global peaks, and they are labelled as such everywhere.
+
+    The purpose is discrimination, not policy: pool ``used`` rising means the
+    owner really holds more live device arrays, pool ``total`` rising with
+    ``used`` flat means CuPy is retaining reservations (cache), and driver free
+    falling with BOTH pool counters flat means the pressure appeared after the
+    owner's startup outside its pool (its own workspace or another process).
+    Nothing here changes a value, a route, an admission decision or the
+    GPU/CPU fallback; a probe that fails is recorded as a bounded failure with
+    its reason and can never be mistaken for a real zero.
+
+    Two baselines are recorded on purpose (review-0 F1): ``*_startup_bytes`` is
+    the owner's OWN startup sample (CUDA context and pool already created, no
+    request served) and is the baseline of the non-pool arithmetic, so the
+    owner's own context is never reported as "growth"; the admission-time free
+    VRAM of the handle is kept as a SEPARATE, explicitly labelled quantity
+    because it predates the owner and therefore includes that context.
 """
 
 from __future__ import annotations
@@ -84,6 +111,11 @@ __all__ = [
     "BOUNDED_REASONS",
     "CLIENT_PARCEL_PARITY",
     "CLIENT_PARCEL_SCOPE",
+    "probe_device_vram",
+    "record_vram_sample",
+    "summarize_vram_pressure",
+    "vram_sample_due",
+    "OWNER_VRAM_SAMPLE_EVERY",
 ]
 
 # ---------------------------------------------------------------- constants
@@ -95,12 +127,12 @@ READY_TIMEOUT_S = 60.0
 
 #: Extra host bytes for the owner's protocol objects (queues/events/loop state)
 #: on top of the MEASURED baseline of an equivalent preflight process.
-#: The profiling counter segment (``OWNER_STATS_BYTES`` = 176 B, a fixed
-#: protocol object, not per slot) and the P5 lease meta column (+4 B per slot in
-#: the separate meta segment, <= 56 B for the workers cap) are COVERED by this
-#: margin: both are real allocations, but a few hundred bytes of a 16 MiB
-#: protocol-object allowance, so they add no admission term and cannot change K,
-#: ``shared_bytes`` or a reservation.
+#: The profiling/telemetry counter segment (``OWNER_STATS_BYTES``, a fixed
+#: protocol object well under 512 B, not per slot) and the P5 lease meta column
+#: (+4 B per slot in the separate meta segment, <= 56 B for the workers cap) are
+#: COVERED by this margin: both are real allocations, but a few hundred bytes of
+#: a 16 MiB protocol-object allowance, so they add no admission term and cannot
+#: change K, ``shared_bytes`` or a reservation.
 OWNER_BASELINE_MARGIN_BYTES = 16 * 1024 * 1024
 #: Fixed device headroom for kernels/allocator/pool above the modelled live set.
 DEVICE_FIXED_OVERHEAD_BYTES = 64 * 1024 * 1024
@@ -114,15 +146,34 @@ SCOPE_LABEL = "pairs_interpolation_only"
 CLIENT_PARCEL_PARITY = PARITY_LABEL
 CLIENT_PARCEL_SCOPE = SCOPE_LABEL
 
-#: Owner profiling counters: one FIXED float64 array (22 words = 176 B),
-#: created once, written by the owner, read by the parent after the owner exits.
-#: Deliberately a bare counter array (no pickles, no new queue, no feeder thread)
-#: so it cannot grow with the number of requests.
-OWNER_STATS_WORDS = 22
+#: Owner profiling counters + VRAM gauges: one FIXED float64 array (41 words =
+#: 328 B), created once, written by the owner, read by the parent (live and
+#: after the owner exits). Deliberately a bare counter array (no pickles, no new
+#: queue, no feeder thread) so it cannot grow with the number of requests.
+OWNER_STATS_WORDS = 41
 OWNER_STATS_BYTES = 8 * OWNER_STATS_WORDS
 #: Fixed-size counter flush period (requests). Keeps the numbers usable when the
-#: owner is terminated before its final write; one 176 B store per period.
+#: owner is terminated before its final write; one bounded store per period.
 OWNER_STATS_FLUSH_EVERY = 8
+
+#: ZM-PHOTO-GPU-VRAM-TELEMETRY-P6: SPARSE device/pool sampling cadence (requests).
+#: One sample after the first served request, then every N requests, plus one at
+#: startup and one at shutdown. At 64 the whole NGC7023 gauge (526 pairs = 1578
+#: requests) yields ~27 samples: enough to see a trend, bounded enough that the
+#: driver/allocator counter reads cannot matter for a phase that takes minutes,
+#: and NOT a per-request observation.
+OWNER_VRAM_SAMPLE_EVERY = 64
+
+#: Review-0 F1: the non-pool figure is only SIGNALLED above this absolute floor
+#: AND above ``VRAM_NON_POOL_SIGNAL_SHARE`` of the observed post-startup free drop
+#: (scale-free, so a large pool cannot deaden the hint and a small drop cannot
+#: trigger it). The number itself is always published; only the hint is gated.
+VRAM_NON_POOL_SIGNAL_MIN_BYTES = 64 * 1024 * 1024
+VRAM_NON_POOL_SIGNAL_SHARE = 0.25
+#: Review-0 L1: a pool that reserves more than it hands out is NORMAL for this
+#: workload (one transient coords array per lease), so the observation is a
+#: neutral hint and is not reported at all below this floor.
+VRAM_POOL_CACHE_HINT_MIN_BYTES = 64 * 1024 * 1024
 
 #: word index -> (name, kind). ``sum``/``max`` pairs are accumulated per request;
 #: ``attach_s`` is a single startup duration.
@@ -164,8 +215,90 @@ _OWNER_STATS_LAYOUT = (
     #: instead of trusting it.
     ("coords_cache_slots", "gauge"),
     ("coords_cache_bytes", "gauge"),
+    # ------------------------------------------------------------------ P6
+    # VRAM telemetry. SPARSE gauges (see ``OWNER_VRAM_SAMPLE_EVERY``): the
+    # cadence in requests, how many samples produced a usable number, how many
+    # attempts hit at least one failed probe, the bounded probe-failure mask
+    # (see ``_VRAM_ERROR_BITS``) and the request index of the last attempt.
+    # A failing probe is COUNTED WITH ITS REASON and never turned into a zero:
+    # an unknown byte count stays -1.0 in the segment (see
+    # ``_VRAM_UNKNOWN_WORDS``) and reads back as ``None``.
+    ("vram_cadence", "gauge"),
+    ("vram_samples", "count"),
+    ("vram_sample_errors", "count"),
+    ("vram_probe_error_mask", "gauge"),
+    ("vram_last_sample_request", "gauge"),
+    # driver view (memGetInfo): first/last/min free, last total
+    ("vram_free_first_bytes", "gauge"),
+    ("vram_free_last_bytes", "gauge"),
+    ("vram_free_min_bytes", "gauge"),
+    ("vram_total_bytes", "gauge"),
+    # THIS owner's default CuPy pool: live bytes (used) and blocks it RESERVED
+    # from the driver (total); cache = total - used, derived on read.
+    ("vram_pool_used_first_bytes", "gauge"),
+    ("vram_pool_used_last_bytes", "gauge"),
+    ("vram_pool_used_max_bytes", "gauge"),
+    ("vram_pool_total_first_bytes", "gauge"),
+    ("vram_pool_total_last_bytes", "gauge"),
+    ("vram_pool_total_max_bytes", "gauge"),
+    # POST-OWNER-STARTUP baseline pair: written ONLY by the startup sample, i.e.
+    # after this owner's CUDA context and pool exist and before any request.
+    # The non-pool arithmetic is computed from THIS pair, so the owner's own
+    # context is never reported as "growth" (review-0 F1).
+    ("vram_free_startup_bytes", "gauge"),
+    ("vram_pool_total_startup_bytes", "gauge"),
+    # The pool reservation measured AT THE INSTANT that produced ``free_min``,
+    # so the free drop and the reservation growth are a MATCHED pair instead of
+    # two extrema from different samples. -1.0 when that instant lacked a pool
+    # number (never a stale value from another sample).
+    ("vram_pool_total_at_free_min_bytes", "gauge"),
+    # 1.0 when the MOST RECENT sample carried BOTH pool counters. The ``*_last``
+    # pool words are independent gauges (each advances only when its probe
+    # answers), so their difference is a MATCHED cache only while this is 1.0;
+    # rework-2 requires that difference to be withheld otherwise.
+    ("vram_pool_pair_last", "gauge"),
 )
 assert len(_OWNER_STATS_LAYOUT) == OWNER_STATS_WORDS
+
+#: Gauge words whose "not measured yet" state needs its own SENTINEL: ``0`` is a
+#: legitimate value for every one of them (an empty pool, a genuine 0 free), so
+#: the segment starts at -1.0 and :func:`read_owner_stats` maps -1.0 to ``None``.
+#: A zeroed (never written) segment therefore cannot be read as "0 bytes used".
+_VRAM_UNKNOWN_WORDS = frozenset({
+    "vram_last_sample_request",
+    "vram_free_first_bytes",
+    "vram_free_last_bytes",
+    "vram_free_min_bytes",
+    "vram_total_bytes",
+    "vram_pool_used_first_bytes",
+    "vram_pool_used_last_bytes",
+    "vram_pool_used_max_bytes",
+    "vram_pool_total_first_bytes",
+    "vram_pool_total_last_bytes",
+    "vram_pool_total_max_bytes",
+    "vram_free_startup_bytes",
+    "vram_pool_total_startup_bytes",
+    "vram_pool_total_at_free_min_bytes",
+})
+
+#: Bounded probe-failure reasons (bit per reason) published as one mask word, so
+#: "which probe failed" survives without an unbounded list of strings. Unknown
+#: reasons collapse to ``unexpected``: a hostile/exception-typed message can
+#: never explode the manifest cardinality.
+_VRAM_ERROR_BITS = {
+    "memgetinfo": 1,
+    "pool_unavailable": 2,
+    "pool_used": 4,
+    "pool_total": 8,
+    "unexpected": 16,
+}
+_VRAM_ERROR_NAMES = (
+    ("memgetinfo", 1),
+    ("pool_unavailable", 2),
+    ("pool_used", 4),
+    ("pool_total", 8),
+    ("unexpected", 16),
+)
 
 # shared-meta columns (int32)
 _M_STATE, _M_GEN, _M_SH, _M_SW, _M_A, _M_ERR = 0, 1, 2, 3, 4, 5
@@ -234,17 +367,241 @@ def bounded_reason(exc: BaseException) -> str:
 
 
 def _owner_stats_words() -> dict:
-    """A zeroed owner-stats dict in layout order."""
-    return {name: 0.0 for name, _kind in _OWNER_STATS_LAYOUT}
+    """A zeroed owner-stats dict in layout order.
+
+    VRAM byte gauges start at the -1.0 "never measured" sentinel (never 0: see
+    ``_VRAM_UNKNOWN_WORDS``) so an unwritten segment cannot fake an empty pool.
+    """
+    return {
+        name: (-1.0 if name in _VRAM_UNKNOWN_WORDS else 0.0)
+        for name, _kind in _OWNER_STATS_LAYOUT
+    }
 
 
 def _write_owner_stats(view, stats: dict) -> None:
-    """Copy ``stats`` into the shared float64 view (best-effort, never raises)."""
+    """Copy ``stats`` into the shared float64 view (best-effort, never raises).
+
+    A ``None`` value must NOT become a fake zero: for the VRAM gauges it is
+    written as the ``-1.0`` "never measured" sentinel, exactly what the reader
+    maps back to ``None`` (review-0 L2). Non-VRAM words keep their historical
+    ``0.0`` fallback so no existing counter changes meaning.
+    """
     for idx, (name, _kind) in enumerate(_OWNER_STATS_LAYOUT):
         try:
-            view[idx] = float(stats.get(name, 0.0) or 0.0)
+            value = stats.get(name)
+            if value is None:
+                view[idx] = (
+                    -1.0 if name in _VRAM_UNKNOWN_WORDS else 0.0
+                )
+            else:
+                view[idx] = float(value)
         except Exception:  # noqa: BLE001 - diagnostics never break the owner
             return
+
+
+# ---------------------------------------------------------------- VRAM gauges
+def _known_bytes(value) -> int | None:
+    """Read a shared gauge: negative/absent means "never measured", not 0."""
+    if value is None:
+        return None
+    try:
+        as_float = float(value)
+    except (TypeError, ValueError):
+        return None
+    if as_float < 0.0:
+        return None
+    return int(as_float)
+
+
+def probe_device_vram(cp) -> dict:
+    """ONE sparse sample of driver free/total + this owner's default CuPy pool.
+
+    Read-only and allocation-free on the device: ``cudaMemGetInfo`` and the
+    pool's accounting counters. Nothing here synchronizes a stream (no event, no
+    ``synchronize``, no copy), so the caller may take it inline without ordering
+    the request. Never raises: a probe that fails is reported as ``None`` plus a
+    bounded reason token, because an unavailable byte count must never be
+    presented as 0.
+
+    Semantics (same as ``gpu_memory.device_memory_snapshot``, kept local so the
+    owner performs no extra pinned-pool probe and imports no extra module):
+
+    * ``free``/``total`` are the DRIVER's view for the current device;
+    * ``pool_used`` is what THIS owner's default pool currently hands out;
+    * ``pool_total`` is what that pool RESERVED from the driver, so
+      ``cache = pool_total - pool_used`` is retention, already counted as used
+      by ``memGetInfo`` (the two must never be added together).
+    """
+    out: dict = {
+        "free_bytes": None,
+        "total_bytes": None,
+        "pool_used_bytes": None,
+        "pool_total_bytes": None,
+        "errors": [],
+    }
+    try:
+        free_bytes, total_bytes = cp.cuda.runtime.memGetInfo()
+        out["free_bytes"] = int(free_bytes)
+        out["total_bytes"] = int(total_bytes)
+    except Exception:  # noqa: BLE001 - telemetry never raises
+        out["errors"].append("memgetinfo")
+    pool = None
+    try:
+        pool = cp.get_default_memory_pool()
+    except Exception:  # noqa: BLE001 - backend without a default pool
+        out["errors"].append("pool_unavailable")
+    if pool is not None:
+        # Read the two counters INDEPENDENTLY: one failing must not discard the
+        # other, and neither may be replaced by a fabricated 0.
+        try:
+            value = pool.used_bytes()
+            if value is not None:
+                out["pool_used_bytes"] = int(value)
+        except Exception:  # noqa: BLE001
+            out["errors"].append("pool_used")
+        try:
+            value = pool.total_bytes()
+            if value is not None:
+                out["pool_total_bytes"] = int(value)
+        except Exception:  # noqa: BLE001
+            out["errors"].append("pool_total")
+    out["ok"] = any(
+        out[k] is not None
+        for k in ("free_bytes", "total_bytes", "pool_used_bytes",
+                  "pool_total_bytes")
+    )
+    return out
+
+
+def _merge_vram_sample(stats: dict, sample: dict, requests_done: int) -> None:
+    """Fold ONE sample into the counter dict (bounded, fail-open).
+
+    ``vram_samples`` counts attempts that produced at least one usable number and
+    ``vram_sample_errors`` attempts that hit at least one failed probe; a PARTIAL
+    sample is counted in both, which is the honest reading (something was
+    measured, something was not). Extremes are SAMPLED low/high water marks.
+
+    Two baselines are recorded deliberately (review-0 F1):
+
+    * ``*_startup_bytes`` — written ONLY by the startup sample (``requests_done
+      == 0``), i.e. with this owner's CUDA context and pool already created and
+      no request served. This is the baseline the non-pool arithmetic uses, so
+      the owner's own context cannot be mistaken for external growth;
+    * ``*_first_bytes`` — the first SUCCESSFUL value, whenever it came.
+
+    ``vram_pool_total_at_free_min_bytes`` is the pool reservation measured at the
+    very sample that produced ``free_min``, so free drop and reservation growth
+    stay a MATCHED pair. It is cleared to the sentinel if that sample had no pool
+    number, so a stale value from another instant can never be paired.
+
+    Never raises: a telemetry bug must not touch serving.
+    """
+    try:
+        sample = sample if isinstance(sample, dict) else {}
+        errors = [e for e in (sample.get("errors") or ())
+                  if e in _VRAM_ERROR_BITS]
+        usable = any(
+            sample.get(k) is not None
+            for k in ("free_bytes", "total_bytes", "pool_used_bytes",
+                      "pool_total_bytes")
+        )
+        if usable:
+            stats["vram_samples"] = float(stats.get("vram_samples", 0.0)) + 1.0
+        if errors or not usable:
+            stats["vram_sample_errors"] = (
+                float(stats.get("vram_sample_errors", 0.0)) + 1.0
+            )
+            mask = int(float(stats.get("vram_probe_error_mask", 0.0) or 0.0))
+            for reason in (errors or ["unexpected"]):
+                mask |= _VRAM_ERROR_BITS.get(reason, _VRAM_ERROR_BITS["unexpected"])
+            stats["vram_probe_error_mask"] = float(mask)
+        done = int(requests_done)
+        stats["vram_last_sample_request"] = float(done)
+
+        def _opt(key):
+            value = sample.get(key)
+            return None if value is None else int(value)
+
+        free = _opt("free_bytes")
+        total = _opt("total_bytes")
+        used = _opt("pool_used_bytes")
+        reserved = _opt("pool_total_bytes")
+        # rework-2: the ``*_last`` pool words are INDEPENDENT gauges, so a later
+        # partial sample can leave them from two different instants. Remember
+        # whether THIS sample answered both, and publish the cache only then.
+        stats["vram_pool_pair_last"] = (
+            1.0 if (used is not None and reserved is not None) else 0.0
+        )
+
+        if free is not None:
+            if _known_bytes(stats.get("vram_free_first_bytes")) is None:
+                stats["vram_free_first_bytes"] = float(free)
+            stats["vram_free_last_bytes"] = float(free)
+            low = _known_bytes(stats.get("vram_free_min_bytes"))
+            if low is None or free < low:
+                stats["vram_free_min_bytes"] = float(free)
+                # MATCHED pair: the reservation at THIS instant, or the sentinel
+                # (never a value borrowed from another sample).
+                stats["vram_pool_total_at_free_min_bytes"] = (
+                    float(reserved) if reserved is not None else -1.0
+                )
+        if total is not None:
+            stats["vram_total_bytes"] = float(total)
+        if used is not None:
+            if _known_bytes(stats.get("vram_pool_used_first_bytes")) is None:
+                stats["vram_pool_used_first_bytes"] = float(used)
+            stats["vram_pool_used_last_bytes"] = float(used)
+            high = _known_bytes(stats.get("vram_pool_used_max_bytes"))
+            if high is None or used > high:
+                stats["vram_pool_used_max_bytes"] = float(used)
+        if reserved is not None:
+            if _known_bytes(stats.get("vram_pool_total_first_bytes")) is None:
+                stats["vram_pool_total_first_bytes"] = float(reserved)
+            stats["vram_pool_total_last_bytes"] = float(reserved)
+            high = _known_bytes(stats.get("vram_pool_total_max_bytes"))
+            if high is None or reserved > high:
+                stats["vram_pool_total_max_bytes"] = float(reserved)
+        # POST-OWNER-STARTUP baseline: only the startup sample (no request yet).
+        if done == 0:
+            if free is not None:
+                stats["vram_free_startup_bytes"] = float(free)
+            if reserved is not None:
+                stats["vram_pool_total_startup_bytes"] = float(reserved)
+    except Exception:  # noqa: BLE001 - telemetry never breaks the owner
+        return
+
+
+def record_vram_sample(cp, stats: dict, requests_done: int) -> dict:
+    """Probe + merge ONE sparse sample; returns the raw sample (never raises)."""
+    try:
+        sample = probe_device_vram(cp)
+    except Exception:  # noqa: BLE001 - probe_device_vram already guards
+        sample = {"free_bytes": None, "total_bytes": None,
+                  "pool_used_bytes": None, "pool_total_bytes": None,
+                  "errors": ["unexpected"], "ok": False}
+    try:
+        _merge_vram_sample(stats, sample, requests_done)
+    except Exception:  # noqa: BLE001
+        pass
+    return sample
+
+
+def vram_sample_due(requests_done: int, attempts: int,
+                    every: int = OWNER_VRAM_SAMPLE_EVERY) -> bool:
+    """Pure cadence rule: the FIRST served request, then every ``every``.
+
+    ``attempts`` counts the previous REQUEST-TIME samples (the startup sample is
+    not part of this cadence), so a persistently failing probe is retried at the
+    same cadence instead of on every request: the number of attempts is bounded
+    by ``requests_done / every + 1`` whatever the probe does.
+    """
+    done = int(requests_done)
+    step = max(1, int(every))
+    if done <= 0:
+        return False
+    if int(attempts) <= 0:
+        return True
+    return done % step == 0
 
 
 def _event_delta_ms(cp, start, end) -> float | None:
@@ -277,6 +634,191 @@ def _event_delta_ms(cp, start, end) -> float | None:
     return None
 
 
+def _stats_values(view, *, attempts: int = 2) -> dict | None:
+    """Read every layout word into a dict; ``None`` when the segment is absent.
+
+    The segment is written by the owner in one pass while the parent may read it
+    live. A single read can therefore mix words from two flushes (review-0 L3).
+    The read is repeated (``attempts`` times, 2 by default) and accepted only when
+    two consecutive passes agree on ``requests_done`` AND ``vram_samples`` — a
+    best-effort self-consistency check whose only consequence is cosmetic (a
+    sighting line). The outcome is published as ``_read_consistent``; the extra
+    cost is one vector read at the 2-3 sightings per run.
+    """
+    if view is None:
+        return None
+    last = None
+    for _ in range(max(1, int(attempts))):
+        values = {}
+        try:
+            for idx, (name, _kind) in enumerate(_OWNER_STATS_LAYOUT):
+                values[name] = float(view[idx])
+        except Exception:  # noqa: BLE001
+            return None
+        if last is not None and (
+            values.get("requests_done") == last.get("requests_done")
+            and values.get("vram_samples") == last.get("vram_samples")
+        ):
+            values["_read_consistent"] = True
+            return values
+        last = values
+    last["_read_consistent"] = False
+    return last
+
+
+def _vram_error_reasons(mask: int) -> list[str]:
+    """Decode the bounded probe-failure mask (unknown bits collapse to a token)."""
+    bits = int(mask)
+    reasons = [name for name, bit in _VRAM_ERROR_NAMES if bits & bit]
+    if bits & ~0b11111:
+        reasons.append("unexpected")
+    return reasons
+
+
+def _pool_last_pair_matched(values: dict, known: bool) -> bool:
+    """True only when the LAST sample answered BOTH pool counters.
+
+    The ``*_last`` pool words advance independently, so their difference is a
+    matched cache only while the most recent sample carried both (rework-2).
+    """
+    if not known:
+        return False
+    try:
+        return float(values.get("vram_pool_pair_last", 0.0) or 0.0) >= 0.5
+    except (TypeError, ValueError):
+        return False
+
+
+def _vram_block(values: dict) -> dict:
+    """The VRAM telemetry block, labelled as SAMPLED (never a global peak).
+
+    ``available`` is False (and every byte count ``None``) when the owner never
+    sampled, so an unwritten/zeroed segment can never be read as "0 bytes used".
+    """
+    samples = int(float(values.get("vram_samples", 0.0) or 0.0))
+    errors = int(float(values.get("vram_sample_errors", 0.0) or 0.0))
+    cadence = int(float(values.get("vram_cadence", 0.0) or 0.0))
+    if cadence <= 0:
+        cadence = int(OWNER_VRAM_SAMPLE_EVERY)
+    known = samples > 0 or errors > 0
+    #: A readable but NEVER WRITTEN segment is all zeros: without a single
+    #: recorded attempt there is no measurement at all, so every byte count is
+    #: ``None`` (a zeroed segment must not read as "0 bytes used").
+    def _g(name):
+        return _known_bytes(values.get(name)) if known else None
+
+    free_first = _g("vram_free_first_bytes")
+    free_last = _g("vram_free_last_bytes")
+    free_min = _g("vram_free_min_bytes")
+    free_startup = _g("vram_free_startup_bytes")
+    total = _g("vram_total_bytes")
+    used_first = _g("vram_pool_used_first_bytes")
+    used_last = _g("vram_pool_used_last_bytes")
+    used_max = _g("vram_pool_used_max_bytes")
+    reserved_first = _g("vram_pool_total_first_bytes")
+    reserved_last = _g("vram_pool_total_last_bytes")
+    reserved_max = _g("vram_pool_total_max_bytes")
+    reserved_startup = _g("vram_pool_total_startup_bytes")
+    reserved_at_min = _g("vram_pool_total_at_free_min_bytes")
+    cached_last = (
+        int(reserved_last) - int(used_last)
+        if (reserved_last is not None and used_last is not None
+            and _pool_last_pair_matched(values, known)) else None
+    )
+    cached_last = max(0, cached_last) if cached_last is not None else None
+    last_request = _g("vram_last_sample_request")
+    _has_numbers = free_first is not None or used_first is not None
+    return {
+        "available": bool(known and _has_numbers),
+        "reason": (
+            None if (known and _has_numbers)
+            else ("vram_no_usable_sample" if known else "vram_not_sampled")
+        ),
+        "source": "owner_shared_counters",
+        "sampling": "sparse_gauge_sampled_not_peak",
+        "cadence_requests": int(cadence),
+        "samples": int(samples),
+        "sample_errors": int(errors),
+        "error_reasons": _vram_error_reasons(
+            int(float(values.get("vram_probe_error_mask", 0.0) or 0.0))
+        ),
+        "last_sample_request": last_request,
+        # driver view (memGetInfo) — other processes included, pool included
+        "free_first_bytes": free_first,
+        "free_last_bytes": free_last,
+        "free_min_sampled_bytes": free_min,
+        # POST-OWNER-STARTUP baseline (context + pool already created, no request)
+        "free_startup_bytes": free_startup,
+        "total_bytes": total,
+        # THIS owner's default CuPy pool
+        "pool_used_first_bytes": used_first,
+        "pool_used_last_bytes": used_last,
+        "pool_used_max_sampled_bytes": used_max,
+        "pool_total_first_bytes": reserved_first,
+        "pool_total_last_bytes": reserved_last,
+        "pool_total_max_sampled_bytes": reserved_max,
+        "pool_total_startup_bytes": reserved_startup,
+        "pool_total_at_free_min_bytes": reserved_at_min,
+        "pool_cached_last_bytes": cached_last,
+        #: rework-2: are the ``*_last`` pool words from the SAME sample? The cache
+        #: difference is published only when they are.
+        "last_pool_pair": (
+            ("same_sample" if _pool_last_pair_matched(values, known)
+             else "mixed_or_incomplete") if known else None
+        ),
+        #: which baseline the non-pool arithmetic can use (never invented)
+        "baseline_source": (
+            "owner_startup"
+            if (free_startup is not None and reserved_startup is not None)
+            else ("startup_incomplete" if known else None)
+        ),
+        #: best-effort self-consistency of a LIVE read (cosmetic only):
+        #: ``consistent`` / ``possibly_torn`` when the read went through
+        #: :func:`_stats_values`, ``None`` for a plain dict (unknown, not claimed)
+        "read_consistency": (
+            "consistent" if values.get("_read_consistent") is True
+            else ("possibly_torn" if values.get("_read_consistent") is False
+                  else None)
+        ),
+        "labels": {
+            "free_min_sampled_bytes": "LOWEST free seen at a SAMPLE: not a "
+                                     "guaranteed global minimum",
+            "pool_used_max_sampled_bytes": "HIGHEST default-pool used at a "
+                                           "SAMPLE: not a global peak",
+            "pool_total_max_sampled_bytes": "HIGHEST default-pool reserved at "
+                                            "a SAMPLE: not a global peak",
+            "free_startup_bytes": "free VRAM at the owner's OWN STARTUP "
+                                  "sample: its CUDA context and pool already "
+                                  "existed, no request served",
+            "pool_total_startup_bytes": "default-pool reserved at that same "
+                                        "startup sample (baseline of the "
+                                        "non-pool arithmetic)",
+            "pool_total_at_free_min_bytes": "pool reserved at the SAME sample "
+                                            "that produced free_min: a "
+                                            "matched pair, not two unmatched "
+                                            "extrema",
+            "free_last_bytes": "LAST free value read, from the last sample that "
+                               "answered the driver probe (not necessarily "
+                               "the same sample as the pool last values)",
+            "pool_used_last_bytes": "LAST value read by THIS probe only: may "
+                                    "come from a different sample than the "
+                                    "other last gauges (see last_pool_pair)",
+            "pool_total_last_bytes": "LAST value read by THIS probe only: may "
+                                     "come from a different sample than the "
+                                     "other last gauges (see last_pool_pair)",
+            "pool_cached_last_bytes": "pool_total_last - pool_used_last, "
+                                      "published ONLY when both were read in "
+                                      "the SAME sample (else None); blocks "
+                                      "CuPy holds and has NOT returned to the "
+                                      "driver (already counted as used by "
+                                      "memGetInfo: never add the two)",
+            "sampling": "samples are taken at the highest-live instant of a "
+                        "served request and only READ allocator/driver "
+                        "counters: no stream synchronization was added",
+        },
+    }
+
+
 def read_owner_stats(view) -> dict:
     """Read the shared counters into a labelled, JSON-safe diagnostics dict.
 
@@ -293,11 +835,8 @@ def read_owner_stats(view) -> dict:
     }
     if view is None:
         return unavailable
-    values = {}
-    try:
-        for idx, (name, _kind) in enumerate(_OWNER_STATS_LAYOUT):
-            values[name] = float(view[idx])
-    except Exception:  # noqa: BLE001
+    values = _stats_values(view)
+    if values is None:
         return unavailable
     timed = int(values.get("timed_requests", 0.0))
     done = int(values.get("requests_done", 0.0))
@@ -369,8 +908,201 @@ def read_owner_stats(view) -> dict:
         "coords_reused": int(values.get("coords_reused", 0.0)),
         "coords_cache_slots": int(values.get("coords_cache_slots", 0.0)),
         "coords_cache_bytes": int(values.get("coords_cache_bytes", 0.0)),
+        #: P6: SPARSE VRAM gauges (sampled low/high water, never global peaks).
+        #: ``available=False`` (and every byte count None) when never sampled.
+        "vram": _vram_block(values),
     }
     return out
+
+
+def summarize_vram_pressure(vram, *, vram_free_at_admission=None,
+                            device_bound_bytes=None,
+                            headroom_bytes=VRAM_HEADROOM_BYTES) -> dict:
+    """Compare the ADMITTED bound + required headroom with SPARSE observations.
+
+    Two quantities are deliberately kept SEPARATE (review-0 F1):
+
+    * ``free_drop_since_admission_sampled_bytes`` starts BEFORE this owner
+      existed (the M1 probe), so it INCLUDES the owner's own CUDA context —
+      hundreds of MiB on Windows. It answers "how much free VRAM did the run
+      consume in total", never "what did someone else take".
+    * ``non_pool_device_growth_sampled_bytes`` is measured from the owner's OWN
+      STARTUP sample (``free_startup``/``pool_total_startup``: context and pool
+      already created, no request served), and pairs the free drop with the pool
+      reservation growth observed AT THE SAME INSTANT as ``free_min``. The
+      owner's startup context is therefore NOT counted as growth; what remains is
+      device memory that appeared after startup and that its pool does not
+      account for (owner workspace outside the pool, OR another process). It is
+      approximate and can be slightly negative. There is NO last-sample
+      fallback: the ``*_last`` words are independent gauges and may come from
+      different samples, so a pair derived from them would be a fabrication
+      (rework-2) — when the free-min instant has no pool number the figure is
+      ``None``.
+
+    Pure arithmetic on sampled gauges: every derived number is labelled sampled
+    and may be ``None`` when an input is unavailable (never a fabricated 0). It
+    adds NO policy, NO eviction and NO decision; the ``signals`` are bounded
+    hints, each with a label in ``signal_labels``.
+    """
+    vram = vram if isinstance(vram, dict) else {}
+    available = bool(vram.get("available"))
+    free_startup = vram.get("free_startup_bytes")
+    reserved_startup = vram.get("pool_total_startup_bytes")
+    free_first = vram.get("free_first_bytes")
+    free_min = vram.get("free_min_sampled_bytes")
+    free_last = vram.get("free_last_bytes")
+    used_first = vram.get("pool_used_first_bytes")
+    used_last = vram.get("pool_used_last_bytes")
+    used_max = vram.get("pool_used_max_sampled_bytes")
+    reserved_first = vram.get("pool_total_first_bytes")
+    reserved_last = vram.get("pool_total_last_bytes")
+    reserved_max = vram.get("pool_total_max_sampled_bytes")
+    reserved_at_min = vram.get("pool_total_at_free_min_bytes")
+    cached_last = vram.get("pool_cached_last_bytes")
+    headroom = int(headroom_bytes)
+    bound = int(device_bound_bytes) if device_bound_bytes is not None else None
+    admit_free = (
+        int(vram_free_at_admission)
+        if vram_free_at_admission is not None else None
+    )
+
+    # ---- baseline: the owner's OWN STARTUP sample (matched pair) ----
+    baseline_ready = free_startup is not None and reserved_startup is not None
+    post_startup_drop = (
+        free_startup - free_min
+        if (baseline_ready and free_min is not None) else None
+    )
+    pool_growth_at_min = (
+        reserved_at_min - reserved_startup
+        if (baseline_ready and reserved_at_min is not None) else None
+    )
+    non_pool_growth = (
+        post_startup_drop - pool_growth_at_min
+        if (post_startup_drop is not None and pool_growth_at_min is not None)
+        else None
+    )
+    # rework-2: NO last-sample fallback. ``free_last`` and ``pool_total_last``
+    # are independent gauges and may come from different samples, so a "last
+    # pair" derived from them would be a fabrication. The only matched pair is
+    # the free-min instant above (``pool_total_at_free_min_bytes``), which is
+    # cleared to the sentinel whenever that sample lacked a pool number.
+    # admission -> sampled low water: a DIFFERENT quantity (includes the owner's
+    # own context, which did not exist when it was measured)
+    free_drop_since_admission = (
+        admit_free - free_min
+        if (admit_free is not None and free_min is not None) else None
+    )
+
+    def _ratio(num, den):
+        if num is None or not den:
+            return None
+        return round(float(num) / float(den), 3)
+
+    signals: list[str] = []
+    if available:
+        if bound is not None and reserved_max is not None and reserved_max > bound:
+            signals.append("pool_reserved_above_admitted_bound")
+        if free_min is not None and free_min < headroom:
+            signals.append("sampled_free_below_required_headroom")
+        if (used_first is not None and used_last is not None
+                and used_first > 0 and used_last > used_first * 1.2):
+            signals.append("owner_live_bytes_increasing")
+        # NEUTRAL observation, not a pathology: this workload keeps one large
+        # transient coords array per lease, so reserved >> used is normal.
+        if (reserved_max is not None and used_max is not None
+                and reserved_max >= VRAM_POOL_CACHE_HINT_MIN_BYTES
+                and reserved_max > 2 * max(0, used_max)):
+            signals.append("pool_cache_dominant_sampled")
+        # Observed post-startup growth OUTSIDE the pool (matched pair only).
+        # Scale-free rule: above an absolute floor AND a share of the observed
+        # post-startup drop, so a large pool cannot deaden it and a small drop
+        # cannot trigger it. No number, no hint.
+        if non_pool_growth is not None and (
+            non_pool_growth > VRAM_NON_POOL_SIGNAL_MIN_BYTES
+            and (
+                post_startup_drop is None or post_startup_drop <= 0
+                or non_pool_growth
+                > VRAM_NON_POOL_SIGNAL_SHARE * post_startup_drop
+            )
+        ):
+            signals.append("non_pool_device_growth_sampled")
+
+    return {
+        "available": available,
+        "reason": vram.get("reason"),
+        "basis": "sparse_samples_not_global_peaks",
+        "cadence_requests": vram.get("cadence_requests"),
+        "samples": vram.get("samples"),
+        "sample_errors": vram.get("sample_errors"),
+        "read_consistency": vram.get("read_consistency"),
+        "baseline_source": (
+            "owner_startup" if baseline_ready
+            else ("startup_incomplete" if available else None)
+        ),
+        "admitted_bound_bytes": bound,
+        "required_headroom_bytes": headroom,
+        "admission_free_bytes": admit_free,
+        # ---- admission-time baseline (INCLUDES the owner's own context) ----
+        "free_drop_since_admission_sampled_bytes": free_drop_since_admission,
+        # ---- owner-startup baseline (the honest non-pool arithmetic) ----
+        "free_startup_sampled_bytes": free_startup,
+        "pool_total_startup_sampled_bytes": reserved_startup,
+        "free_first_sampled_bytes": free_first,
+        "free_min_sampled_bytes": free_min,
+        "free_last_sampled_bytes": free_last,
+        "pool_used_first_sampled_bytes": used_first,
+        "pool_used_last_sampled_bytes": used_last,
+        "pool_used_max_sampled_bytes": used_max,
+        "pool_total_first_sampled_bytes": reserved_first,
+        "pool_total_last_sampled_bytes": reserved_last,
+        "pool_total_max_sampled_bytes": reserved_max,
+        "pool_total_at_free_min_sampled_bytes": reserved_at_min,
+        "pool_cached_last_bytes": cached_last,
+        "post_startup_free_drop_sampled_bytes": post_startup_drop,
+        "post_startup_pool_growth_sampled_bytes": pool_growth_at_min,
+        "non_pool_device_growth_sampled_bytes": non_pool_growth,
+        "last_pool_pair": vram.get("last_pool_pair"),
+        "free_above_headroom_sampled_bytes": (
+            free_min - headroom if free_min is not None else None
+        ),
+        "pool_reserved_vs_bound_ratio_sampled": _ratio(reserved_max, bound),
+        "pool_used_vs_bound_ratio_sampled": _ratio(used_max, bound),
+        "signals": signals,
+        "signal_labels": {
+            "pool_reserved_above_admitted_bound":
+                "the pool reserved more than the admitted device bound model",
+            "sampled_free_below_required_headroom":
+                "sampled driver free fell under the 256 MiB headroom the "
+                "admission test requires",
+            "owner_live_bytes_increasing":
+                "FACTUAL: pool used grew more than 20% between the first and "
+                "last sample (the amounts are published); not a verdict on "
+                "its own — read it together with the reserved/cached figures",
+            "pool_cache_dominant_sampled":
+                "NEUTRAL: the pool reserves >2x what it hands out, which is "
+                "expected for a transient per-lease coords array; not a leak "
+                "by itself (only material together with live growth)",
+            "non_pool_device_growth_sampled":
+                "device memory appeared AFTER the owner's startup that its pool "
+                "does not account for: possibly the owner's own workspace "
+                "outside the pool, OR another process. Approximate matched "
+                "sample; not a proven external cause",
+        },
+        "notes": [
+            "signals are BOUNDED HINTS computed from sparse sampled gauges; they "
+            "are diagnostics, never an admission input and never a policy",
+            "non_pool_device_growth is measured from the owner's OWN startup "
+            "sample with the pool reservation taken at the free-min instant, so "
+            "the owner's CUDA context is NOT counted as growth",
+            "no last-sample fallback is published: the last free / last pool "
+            "words are independent gauges and their pairing is unknown",
+            "free_drop_since_admission is a DIFFERENT quantity: it starts "
+            "before the owner existed and therefore includes its context",
+            "memGetInfo free already includes everything this owner reserves, so "
+            "free and pool counters must be compared, never summed",
+            "no gc/free_all_blocks/eviction was run to produce these numbers",
+        ],
+    }
 
 
 class GpuPhotometryUnavailable(RuntimeError):
@@ -1123,9 +1855,15 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
     stats = _owner_stats_words()
     stats_view = None
     _segments_closed = False
+    _cp = None
+    #: request-time VRAM sampling state (owner-local, bounded): ``attempts`` only
+    #: counts the cadence samples, never the startup/terminal ones, and
+    #: ``terminal`` keeps the shutdown sample to exactly one.
+    _vram_state = {"attempts": 0, "terminal": False}
     try:
         _t_start = time.perf_counter()
         import cupy as cp  # noqa: PLC0415
+        _cp = cp
         from cupyx.scipy.ndimage import map_coordinates as gmap  # noqa: PLC0415
 
         _t_import = time.perf_counter()
@@ -1205,6 +1943,11 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
             # ATTACH SENTINEL: written with the header, so a parent that reads
             # zeros knows the child never got here (not "served nothing").
             stats["attached"] = 1.0
+            stats["vram_cadence"] = float(OWNER_VRAM_SAMPLE_EVERY)
+            # ZM-PHOTO-GPU-VRAM-TELEMETRY-P6: the STARTUP sample is the baseline
+            # of the run (context + pool already created, no request served yet).
+            # Diagnostics only: a failing probe is counted, never served.
+            record_vram_sample(cp, stats, 0)
             _write_owner_stats(stats_view, stats)
 
         # CUDA events for device-side attribution: created ONLY when counters are
@@ -1324,6 +2067,17 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
                         stats["d2h_sync_max_s"] = max(stats["d2h_sync_max_s"], _ds)
                         stats["req_host_sum_s"] += _rt
                         stats["req_host_max_s"] = max(stats["req_host_max_s"], _rt)
+                        # P6: SPARSE VRAM sample, at the highest-live instant of
+                        # THIS request (d_src/d_coords/values are still
+                        # referenced here), then flushed with the block below.
+                        # Cadence-bounded and wrapped: it can never serve.
+                        if _stats_seg is not None and vram_sample_due(
+                            int(stats["requests_done"]), _vram_state["attempts"]
+                        ):
+                            _vram_state["attempts"] += 1
+                            record_vram_sample(
+                                cp, stats, int(stats["requests_done"])
+                            )
                         _pending_flush += 1
                         if _pending_flush >= OWNER_STATS_FLUSH_EVERY:
                             _pending_flush = 0
@@ -1371,6 +2125,13 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
         # use-after-free, so no counter write may ever follow close().
         if stats_view is not None:
             try:
+                # P6: TERMINAL sample so a run that ends normally still records
+                # the final pool state (the cadence may have stopped mid-period).
+                if _cp is not None and not _vram_state["terminal"]:
+                    _vram_state["terminal"] = True
+                    record_vram_sample(
+                        _cp, stats, int(stats.get("requests_done", 0.0) or 0.0)
+                    )
                 _write_owner_stats(stats_view, stats)
             except Exception:  # noqa: BLE001
                 pass
@@ -1392,6 +2153,11 @@ def _owner_main(payload: dict, expected: dict, conn) -> None:  # pragma: no cove
         # reads this segment after joining, before unlinking it.
         try:
             if stats_view is not None and not _segments_closed:
+                if _cp is not None and not _vram_state["terminal"]:
+                    _vram_state["terminal"] = True
+                    record_vram_sample(
+                        _cp, stats, int(stats.get("requests_done", 0.0) or 0.0)
+                    )
                 _write_owner_stats(stats_view, stats)
         except Exception:  # noqa: BLE001
             pass
@@ -1531,11 +2297,22 @@ class GpuOwnerHandle:
                 "clock_host": "host_perf_counter",
                 "clock_device": "cuda_event",
                 "segment_bytes": int(OWNER_STATS_BYTES),
+                "vram_sampling": {
+                    "schema": "zegrid-owner-vram-telemetry-p6",
+                    "cadence_requests": int(OWNER_VRAM_SAMPLE_EVERY),
+                    "label": "sparse_gauge_sampled_not_peak",
+                    "probes": ["memGetInfo_free_total",
+                               "default_pool_used_total"],
+                    "synchronizations_added": 0,
+                },
                 "overhead": (
-                    "one fixed 176 B shared counter array for the whole run; "
-                    "3 CUDA event records + 2 elapsed_time per request and ZERO "
-                    "added synchronizations (the existing blocking D2H orders "
-                    "them); no per-request log line"
+                    "one fixed bounded shared counter array for the whole run "
+                    f"(OWNER_STATS_BYTES = {OWNER_STATS_BYTES} B); 3 CUDA event "
+                    "records + 2 elapsed_time per request; ONE sparse "
+                    "allocator/driver counter read every "
+                    "OWNER_VRAM_SAMPLE_EVERY requests (+2 around the run) and "
+                    "ZERO added synchronizations (the existing blocking D2H "
+                    "orders the events); no per-request log line"
                 ),
             },
         }

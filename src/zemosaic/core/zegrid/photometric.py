@@ -971,6 +971,139 @@ def _render_gpu_profile_line(prof) -> str | None:
     )
 
 
+def _fmt_mib(value) -> str:
+    """Bytes as MiB with one decimal, or ``na`` (never a fabricated 0)."""
+    try:
+        if value is None:
+            return "na"
+        return f"{float(value) / (1024.0 * 1024.0):.1f}"
+    except Exception:  # noqa: BLE001
+        return "na"
+
+
+def _fmt_ratio(value) -> str:
+    """A unitless ratio with three decimals, or ``na``."""
+    try:
+        if value is None:
+            return "na"
+        return f"{float(value):.3f}"
+    except Exception:  # noqa: BLE001
+        return "na"
+
+
+#: ZM-PHOTO-GPU-VRAM-TELEMETRY-P6: MAX parent-side sightings of the owner VRAM
+#: gauges per gauge phase, whatever the number of pairs. Two plus the final line
+#: is a CONSTANT amount of logging (never per-pair) and is enough for a run that
+#: is terminated mid-gauge to leave a trend behind.
+_GPU_VRAM_LOG_LINES = 2
+
+
+def _render_gpu_vram_line(owner_profile, observed=None) -> str | None:
+    """ONE durable VRAM telemetry line (``None`` when the owner never sampled).
+
+    Reads only what the owner's sparse samples recorded. Every extreme is
+    labelled SAMPLED: these are low/high water marks at the sampling instants,
+    never global peaks, and the line says so. Diagnostics only.
+    """
+    if not isinstance(owner_profile, dict):
+        return None
+    vram = owner_profile.get("vram")
+    if not isinstance(vram, dict) or not vram.get("available"):
+        return None
+    obs = observed if isinstance(observed, dict) else {}
+    signals = obs.get("signals") or []
+    last_req = vram.get("last_sample_request")
+    return (
+        "[ZEGRID][VRAM] gpu_owner "
+        f"samples={int(vram.get('samples') or 0)}"
+        f" err={int(vram.get('sample_errors') or 0)}"
+        f" every={int(vram.get('cadence_requests') or 0)}req "
+        f"last_at_req={int(last_req) if last_req is not None else 'na'} "
+        f"| free_MiB(first={_fmt_mib(vram.get('free_first_bytes'))} "
+        f"min={_fmt_mib(vram.get('free_min_sampled_bytes'))} "
+        f"last={_fmt_mib(vram.get('free_last_bytes'))} "
+        f"total={_fmt_mib(vram.get('total_bytes'))}) "
+        f"| pool_MiB(used_first={_fmt_mib(vram.get('pool_used_first_bytes'))} "
+        f"used_last={_fmt_mib(vram.get('pool_used_last_bytes'))} "
+        f"used_max={_fmt_mib(vram.get('pool_used_max_sampled_bytes'))} "
+        f"reserved_first={_fmt_mib(vram.get('pool_total_first_bytes'))} "
+        f"reserved_last={_fmt_mib(vram.get('pool_total_last_bytes'))} "
+        f"reserved_max={_fmt_mib(vram.get('pool_total_max_sampled_bytes'))} "
+        f"cached_last={_fmt_mib(vram.get('pool_cached_last_bytes'))} "
+        f"pair={vram.get('last_pool_pair') or 'na'}) "
+        f"| coords(slots={int(owner_profile.get('coords_cache_slots') or 0)} "
+        f"MiB={_fmt_mib(owner_profile.get('coords_cache_bytes'))}) "
+        f"requests={int(owner_profile.get('requests_done') or 0)} "
+        f"| since_startup(base={obs.get('baseline_source') or 'na'} "
+        f"free_drop_MiB={_fmt_mib(obs.get('post_startup_free_drop_sampled_bytes'))} "
+        f"pool_growth_MiB={_fmt_mib(obs.get('post_startup_pool_growth_sampled_bytes'))} "
+        f"non_pool_growth_MiB={_fmt_mib(obs.get('non_pool_device_growth_sampled_bytes'))}) "
+        f"since_admission_free_drop_MiB="
+        f"{_fmt_mib(obs.get('free_drop_since_admission_sampled_bytes'))} "
+        f"(includes owner context) "
+        f"| bound_MiB={_fmt_mib(obs.get('admitted_bound_bytes'))} "
+        f"headroom_req_MiB={_fmt_mib(obs.get('required_headroom_bytes'))} "
+        f"free_above_headroom_MiB={_fmt_mib(obs.get('free_above_headroom_sampled_bytes'))} "
+        f"reserved_vs_bound={_fmt_ratio(obs.get('pool_reserved_vs_bound_ratio_sampled'))} "
+        f"signals={','.join(str(s) for s in signals) if signals else 'none'} "
+        "| cache = reserved-used, same-sample only (free already counts it); "
+        "non-pool growth includes owner workspace/other processes, not a proven "
+        "cause; gauges SAMPLED, NOT global peaks; no added sync"
+    )
+
+
+def _wrap_sparse_vram_progress(progress, handle, emit):
+    """Wrap a pairs progress callback with at most ``_GPU_VRAM_LOG_LINES`` sightings.
+
+    ``progress(done, total)`` is called by the pairs executor; this wrapper keeps
+    its exact behaviour and adds a BOUNDED number of WARN sightings of the
+    owner's live counters (read from the parent's own segment mapping: no IPC,
+    no device call, no synchronization). WARN because these must survive a run
+    that is killed during the gauge, the same durability rule the
+    ``[ZEGRID][PROFILE]`` line follows.
+    """
+    state = {"emitted": 0, "next_at": None}
+
+    def _wrapped(done, total) -> None:
+        try:
+            progress(done, total)
+        except Exception:  # noqa: BLE001 - progress is best-effort
+            pass
+        try:
+            if state["emitted"] >= _GPU_VRAM_LOG_LINES:
+                return
+            total_n = max(1, int(total or 0))
+            step = max(1, total_n // (_GPU_VRAM_LOG_LINES + 1))
+            if state["next_at"] is None:
+                state["next_at"] = step
+            if int(done) < state["next_at"]:
+                return
+            state["emitted"] += 1
+            state["next_at"] += step
+            owner = handle.owner_profile() if handle is not None else None
+            if not isinstance(owner, dict):
+                return
+            observed = None
+            try:
+                from . import gpu_photometry as _zgphot_p6
+
+                observed = _zgphot_p6.summarize_vram_pressure(
+                    owner.get("vram"),
+                    vram_free_at_admission=getattr(handle, "vram_free_bytes", None),
+                    device_bound_bytes=getattr(handle, "device_bound_bytes", None),
+                    headroom_bytes=_zgphot_p6.VRAM_HEADROOM_BYTES,
+                )
+            except Exception:  # noqa: BLE001 - a derived block is optional
+                observed = None
+            line = _render_gpu_vram_line(owner, observed)
+            if line:
+                emit(line, "WARN")
+        except Exception:  # noqa: BLE001 - telemetry never breaks the pairs pass
+            return
+
+    return _wrapped
+
+
 def _bbox_area(bbox) -> int:
     """Pixel area of a canvas bbox ``(y0, y1, x0, x1)``."""
     y0, y1, x0, x1 = bbox
@@ -3308,6 +3441,26 @@ def compute_global_gauge(
             except Exception:
                 pass
 
+        # ZM-PHOTO-GPU-VRAM-TELEMETRY-P6: at most _GPU_VRAM_LOG_LINES sparse
+        # sightings of the owner's live VRAM gauges while pairs are served, so a
+        # run TERMINATED mid-gauge still leaves numbers behind. Constant amount
+        # of logging (never per pair), read from the parent's own mapping of the
+        # shared counters: no IPC, no device call, no synchronization. Gated on
+        # an ACTIVE owner and on an existing progress hook; the historical
+        # CPU/refused paths keep their exact log.
+        if (
+            _gpu_handle is not None
+            and _gpu_handle.enabled
+            and emit is not None
+            and pair_progress is not None
+        ):
+            try:
+                pair_progress = _wrap_sparse_vram_progress(
+                    pair_progress, _gpu_handle, emit
+                )
+            except Exception:  # noqa: BLE001 - telemetry is never fatal
+                pass
+
         _reserved_dispatch = bool(pair_tasks) and (
             _adaptive_admitted
             or (
@@ -3490,6 +3643,26 @@ def compute_global_gauge(
                 pairs_meta.get("seconds"),
                 int(n - 1),
             )
+            # ZM-PHOTO-GPU-VRAM-TELEMETRY-P6: interpret the SPARSE owner gauges
+            # against the admitted device bound and the free VRAM measured at
+            # admission. Pure arithmetic on samples (bounded hints, never a
+            # policy and never an admission input); published in the manifest so
+            # a refused/terminated run can be explained afterwards.
+            try:
+                from . import gpu_photometry as _zgphot_p6
+
+                _owner_vram = (
+                    (_owner_prof or {}).get("vram")
+                    if isinstance(_owner_prof, dict) else None
+                )
+                _gpu_diag["vram_observed"] = _zgphot_p6.summarize_vram_pressure(
+                    _owner_vram,
+                    vram_free_at_admission=_gpu_diag.get("vram_free_bytes"),
+                    device_bound_bytes=_gpu_diag.get("device_bound_bytes"),
+                    headroom_bytes=_zgphot_p6.VRAM_HEADROOM_BYTES,
+                )
+            except Exception:  # noqa: BLE001 - telemetry is never fatal
+                pass
         if _gpu_requested and emit is not None:
             try:
                 _prof_block = _gpu_diag["profiling"]
@@ -3502,6 +3675,22 @@ def compute_global_gauge(
                     # meaning "look at this".
                     _served = int((_prof_block.get("pairs") or {}).get("gpu") or 0)
                     emit(_pline, "WARN" if _served > 0 else "INFO")
+            except Exception:  # noqa: BLE001 - never break the CPU path
+                pass
+            # ZM-PHOTO-GPU-VRAM-TELEMETRY-P6: the DURABLE VRAM line, emitted right
+            # after the gauge pairs phase (the point where NGC7023 was stopped):
+            # WARN when the owner really served pairs so the numbers survive a
+            # terminated run that keeps only warnings.
+            try:
+                _vline = _render_gpu_vram_line(
+                    _owner_prof, _gpu_diag.get("vram_observed")
+                )
+                if _vline:
+                    _vserved = int(
+                        (_gpu_diag.get("profiling") or {}).get("pairs", {}).get(
+                            "gpu") or 0
+                    )
+                    emit(_vline, "WARN" if _vserved > 0 else "INFO")
             except Exception:  # noqa: BLE001 - never break the CPU path
                 pass
 
