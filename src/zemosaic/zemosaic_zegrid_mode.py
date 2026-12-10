@@ -24712,6 +24712,16 @@ def _run_single(
         _coord_reuse_decision = None
         if _resume_gauge is None:
             _coord_reuse_decision = gauge_diagnostics.get("coord_reuse")
+        # R8: a DISK refusal of the optional cache is visible as a WARN (the
+        # run continues on the historical path and the science is unchanged).
+        # Every other state keeps the single bounded INFO line.
+        _coord_reuse_lvl = "INFO"
+        if (
+            _coord_reuse_decision is not None
+            and not _coord_reuse_decision.get("enabled")
+            and _coord_reuse_decision.get("refusal_domain") == "disk"
+        ):
+            _coord_reuse_lvl = "WARN"
         _emit(
             _coord_reuse_decision_line(
                 _coord_reuse_decision,
@@ -24722,6 +24732,7 @@ def _run_single(
                     else "gauge_did_not_publish_diagnostic"
                 ),
             ),
+            lvl=_coord_reuse_lvl,
             callback=progress_callback,
         )
 
@@ -36554,11 +36565,16 @@ def _coord_reuse_decision_line(diag, policy=None, *, not_applicable_reason=None)
     ]
     if not diag.get("enabled"):
         parts.append(f"reason={diag.get('reason')}")
+        # R8: "disk" (optional scratch refused by the volume/free-space
+        # admission) is explicitly distinct from "gpu" (experimental GPU route
+        # not admitted) and from any GPU->CPU fallback, which is NOT implied.
+        parts.append(f"domain={diag.get('refusal_domain')}")
     parts.extend(
         [
             f"budget={int(diag.get('budget_bytes') or 0)} B",
             f"worst_case={int(diag.get('planned_worst_case_bytes') or 0)} B",
             f"margin={int(diag.get('free_space_margin_bytes') or 0)} B",
+            f"free_at_plan={diag.get('free_bytes_at_plan')}",
             f"fs={diag.get('scratch_fs')}",
             f"entries={int(diag.get('entries_written') or 0)}"
             f"/{int(diag.get('planned_entries') or 0)}",

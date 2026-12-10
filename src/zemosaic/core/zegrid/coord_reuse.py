@@ -21,7 +21,10 @@ What it is NOT
 * No science change: a hit returns the BYTE-IDENTICAL ``(coords, reset)`` the
   product would have computed; a miss/reject computes exactly as before and
   the value used is the freshly computed one. The store is ALWAYS advisory.
-* No admission change: nothing here relaxes a gauge/RAM/disk admission decision.
+* No gauge admission change: nothing here relaxes a gauge, RAM or VRAM
+  admission decision. The scratch has its OWN fail-closed disk admission
+  (R8), and a refusal there never forces a GPU->CPU fallback: the gauge keeps
+  its independent GPU/RAM admission and simply recomputes the coordinates.
 
 Default policy (R7)
 -------------------
@@ -48,8 +51,10 @@ Fail-closed invariants
    ``execution.fast_path_eligible`` and the window is key material).
 3. Disk is accounted AGGREGATELY across all writing processes through one
    exclusively locked ledger file (reserved + committed + in-flight temp),
-   never per-PID. A reservation that does not fit is refused, and the caller
-   then simply keeps the value it already computed.
+   never per-PID. The ledger budget IS the admitted worst case of THIS run
+   (R8) -- never a fixed number and never "all available space". A reservation
+   that does not fit is refused, and the caller then simply keeps the value it
+   already computed.
 4. Publication is atomic (write temp in the same directory → ``os.replace``).
    A reader validates magic, protocol, identity, run token, exact file length
    and the payload SHA-256; ANY failure is a counted rejection and the caller
@@ -93,6 +98,32 @@ without it keeps the R2/R3 ``gpu_requested_not_qualified`` refusal. This is
 still a source-level experiment labelled ``experimental_parity_unqualified``:
 it is NOT a GPU qualification, and a fake/CPU client is not a substitute for a
 real-device run.
+
+Dynamic disk admission (ZM-WCS-DYNAMIC-DISK-R8)
+-----------------------------------------------
+The arbitrary 8 GiB aggregate cap of R7 is GONE. PLAN now
+
+1. computes the EXACT worst-case payload for every planned frame entry -- one
+   per frame, including the frame that later becomes the reference, with its
+   page-sized header (``entry_bytes_for``). Nothing is double-counted and no
+   arbitrary slack is added: the ledger document (<=64 KiB), the owner marker
+   and the directory entries live inside the residual free-space margin;
+2. qualifies the scratch LOCATION (local fixed NTFS on Windows, whitelisted
+   local POSIX filesystem) exactly as before;
+3. measures the free bytes of THAT volume (``scratch_free_bytes``: Win32
+   ``GetDiskFreeSpaceExW`` on the resolved volume, ``statvfs`` of the resolved
+   mountpoint on POSIX), refusing ``free_space_unknown`` when it cannot be
+   measured; and
+4. admits only when ``worst_case + residual margin <= observed free``, and then
+   sets the ledger budget to the EXACT admitted worst case -- so an admitted
+   run can write what it declared and nothing more.
+
+Any refusal (unknown free space, insufficient free space, unqualified volume,
+unmeasurable volume) leaves the historical coordinate recomputation in place
+and is reported with a bounded ``reason`` whose ``refusal_domain`` says
+``disk`` -- visibly distinct from the experimental GPU-route refusal
+(``refusal_domain == "gpu"``) and from the independent GPU/RAM admission of the
+gauge, which is never forced to CPU by a cache refusal.
 """
 
 from __future__ import annotations
@@ -202,6 +233,20 @@ _DRIVE_TYPE_REASONS = {
     5: "cdrom_volume",
     6: "ramdisk_volume",
 }
+
+#: R8: every bounded reason that means "the optional scratch was refused for a
+#: DISK reason". Reported as ``refusal_domain="disk"`` so a manifest never
+#: confuses a disk refusal with the independent GPU route/admission.
+_DISK_REFUSAL_REASONS = frozenset({
+    # free space / volume measurement
+    "insufficient_free_space", "free_space_unknown", "scratch_unavailable",
+    # local-volume qualification
+    "filesystem_unknown", "filesystem_not_qualified", "network_filesystem",
+    "network_path", "network_volume", "removable_volume", "cdrom_volume",
+    "ramdisk_volume", "unknown_drive_type", "no_root_directory",
+    "volume_info_unavailable", "volume_path_unavailable", "volume_probe_error",
+    "ctypes_unavailable", "device_path", "path_unresolvable",
+})
 
 
 def platform_backend() -> str:
@@ -370,17 +415,126 @@ def scratch_location_qualified(path, *, mounts=None, windows_probe=None):
 
 
 # ---------------------------------------------------------------------------
+# Free space on the QUALIFIED volume (R8)
+# ---------------------------------------------------------------------------
+
+def _windows_volume_root(path: str):
+    """The volume that really contains ``path`` (Win32), or ``None``.
+
+    ``GetVolumePathNameW`` resolves a path inside a mounted folder to its
+    actual volume, so a directory mount cannot hide a different disk behind a
+    local drive letter. Source-level tests inject the probe; a failure returns
+    ``None`` (unknown -> fail closed upstream).
+    """
+    try:
+        import ctypes
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        p = os.path.abspath(path)
+        if p.startswith("\\\\") or p.startswith("//"):
+            return None
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        buf = ctypes.create_unicode_buffer(32768)
+        if not kernel32.GetVolumePathNameW(p, buf, len(buf)):
+            return None
+        return buf.value or None
+    except Exception:  # noqa: BLE001 - unmeasurable -> unknown
+        return None
+
+
+def _windows_free_bytes(volume: str):
+    """Bytes available to the CALLER on ``volume`` (NTFS quotas respected)."""
+    try:
+        import ctypes
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        avail = ctypes.c_ulonglong(0)
+        total = ctypes.c_ulonglong(0)
+        free = ctypes.c_ulonglong(0)
+        ok = kernel32.GetDiskFreeSpaceExW(
+            ctypes.c_wchar_p(str(volume)),
+            ctypes.byref(avail),
+            ctypes.byref(total),
+            ctypes.byref(free),
+        )
+        if not ok:
+            return None
+        return int(avail.value)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def scratch_free_bytes(path, *, mounts=None, volume_root=None,
+                       platform_name=None):
+    """Free bytes on the volume that really holds ``path`` -- or ``None``.
+
+    Order of evidence, all on the SAME volume the scratch lives on:
+
+    * Windows: ``GetDiskFreeSpaceExW`` of the resolved volume root (injectable
+      ``volume_root`` probe, and ``platform_name="nt"`` for source-level
+      tests on another OS), then ``shutil.disk_usage`` of the existing ancestor
+      as a fallback;
+    * POSIX: ``statvfs`` of the qualified MOUNTPOINT (``f_bavail`` available to
+      an unprivileged writer, not ``f_bfree``), then ``shutil.disk_usage``.
+
+    ``None`` is a real answer: an unmeasurable volume is refused by PLAN, never
+    assumed large. Measuring the mountpoint (not a parent directory) keeps a
+    bind-mounted or nested-volume scratch honest.
+    """
+    name = os.name if platform_name is None else str(platform_name)
+    try:
+        base = os.path.realpath(_existing_ancestor(path))
+    except Exception:  # noqa: BLE001
+        return None
+    if name == "nt":
+        probe = _windows_volume_root if volume_root is None else volume_root
+        try:
+            volume = probe(base)
+        except Exception:  # noqa: BLE001
+            volume = None
+        if volume:
+            free = _windows_free_bytes(volume)
+            if free is not None:
+                return max(0, int(free))
+    else:
+        try:
+            _fstype, mountpoint = _posix_fstype_for(base, mounts)
+        except Exception:  # noqa: BLE001
+            mountpoint = None
+        target = mountpoint or base
+        try:
+            st = os.statvfs(target)
+            unit = int(getattr(st, "f_frsize", 0) or 0) or int(st.f_bsize)
+            return max(0, int(st.f_bavail) * int(unit))
+        except Exception:  # noqa: BLE001 - fall through to disk_usage
+            pass
+    try:
+        return max(0, int(shutil.disk_usage(base).free))
+    except Exception:  # noqa: BLE001 - unknown free space is a refusal
+        return None
+
+
+# ---------------------------------------------------------------------------
 # PLAN
 # ---------------------------------------------------------------------------
 
 class CoordReuseRequest:
     """Caller-supplied prototype request (PLAN input). DEFAULT: disabled.
 
-    ``max_scratch_bytes`` is the AGGREGATE cap for the whole run. The plan
-    admits only when the exact worst case (one entry per frame, including the
-    frame that later becomes the reference) fits that cap AND the free-space
-    margin. There is no partial admission: a prototype that cannot be bounded
-    is not started.
+    R8 (dynamic disk admission): there is NO fixed aggregate cap. The plan
+    computes the exact worst case of THIS run (every frame entry, including the
+    future reference), measures the free space of the qualified scratch volume
+    and sets the ledger budget to the exact admitted worst case.
+
+    ``max_scratch_bytes`` is an OPTIONAL caller-declared hard ceiling (``None``
+    means "no extra ceiling": the measured free space and the residual margin
+    are the only bound). It can only REFUSE -- it never raises the budget above
+    the exact worst case. It exists for legacy/explicit callers and tests, not
+    as a product knob: the GUI has no control and no environment variable
+    carries a budget.
     """
 
     __slots__ = (
@@ -402,7 +556,7 @@ class CoordReuseRequest:
         self,
         *,
         enabled: bool = False,
-        max_scratch_bytes: int = 0,
+        max_scratch_bytes: int | None = None,
         free_space_margin_bytes: int = 1 << 30,
         scratch_root: str | None = None,
         entry_overhead_bytes: int = 4096,
@@ -412,7 +566,9 @@ class CoordReuseRequest:
         policy_env_var: str | None = None,
     ) -> None:
         self.enabled = bool(enabled)
-        self.max_scratch_bytes = int(max_scratch_bytes)
+        self.max_scratch_bytes = (
+            None if max_scratch_bytes is None else int(max_scratch_bytes)
+        )
         self.free_space_margin_bytes = int(free_space_margin_bytes)
         self.scratch_root = None if scratch_root is None else str(scratch_root)
         self.entry_overhead_bytes = int(entry_overhead_bytes)
@@ -442,6 +598,9 @@ class CoordReusePlan:
         "enabled", "reason", "protocol", "budget_bytes", "required_bytes",
         "entry_max_bytes", "free_space_margin_bytes", "scratch_root",
         "planned_entries", "free_bytes_at_plan", "platform", "scratch_fs",
+        # R8: "dynamic" (budget == exact worst case, the product policy) or
+        # "capped" (an explicit legacy ceiling also applied). Diagnostics only.
+        "budget_mode",
         # True ONLY when the caller explicitly opted the GPU route in AND the
         # plan admitted. Diagnostics use it to distinguish "refused prototype"
         # from "experimental GPU route admitted (still unqualified)".
@@ -465,23 +624,36 @@ def plan_coord_reuse(
     bounded_pairs: bool = True,
     free_bytes: int | None = None,
 ) -> CoordReusePlan:
-    """Fail-closed PLAN for the prototype.
+    """Fail-closed, DYNAMIC PLAN for the prototype (R8).
 
-    ``entry_bytes`` is the EXACT per-frame payload size the caller expects
+    ``entry_bytes`` is the EXACT per-entry payload size the caller expects
     (``16*n + n + overhead`` for ``n = out_h*out_w``), one value per frame that
     would be written. The worst case deliberately includes the frame that will
     later be selected as the reference, because the reference is unknown before
     the counts phase.
 
+    The ledger budget is the EXACT admitted worst case (``required_bytes``),
+    never a fixed cap and never the volume's free space. Admission requires
+    ``required_bytes + free_space_margin_bytes <= free`` on the QUALIFIED
+    volume; ``free_bytes`` is an explicit test/caller seam, otherwise the
+    volume is measured (``scratch_free_bytes``).
+
     Returns a plan with ``enabled=False`` and a bounded ``reason`` on ANY
     doubt; the caller then runs the historical path with no scratch at all.
     """
     entries = [int(v) for v in entry_bytes]
-    required = int(sum(entries)) + _HEADER_BLOCK * max(1, len(entries))
+    # EXACT worst case: one header block + coords + mask per planned entry
+    # (``entry_bytes_for``) -- nothing double-counted, nothing invented. The
+    # ledger document (<=64 KiB), the owner marker and the directory entries are
+    # absorbed by the residual free-space margin below, and the store re-checks
+    # that margin before every write.
+    required = int(sum(entries))
     max_entry = int(max(entries)) if entries else 0
     platform = platform_backend()
+    cap = None if request is None else request.max_scratch_bytes
 
-    def _refuse(reason: str, budget: int = 0, scratch_fs=None) -> CoordReusePlan:
+    def _refuse(reason: str, budget: int = 0, scratch_fs=None,
+                measured_free=None) -> CoordReusePlan:
         return CoordReusePlan(
             enabled=False,
             reason=reason,
@@ -494,9 +666,10 @@ def plan_coord_reuse(
             ),
             scratch_root=None if request is None else request.scratch_root,
             planned_entries=len(entries),
-            free_bytes_at_plan=None if free_bytes is None else int(free_bytes),
+            free_bytes_at_plan=None if measured_free is None else int(measured_free),
             platform=platform,
             scratch_fs=scratch_fs,
+            budget_mode="dynamic" if cap is None else "capped",
             gpu_experimental=False,
         )
 
@@ -525,30 +698,33 @@ def plan_coord_reuse(
         return _refuse("bounded_pairs_required")
     if not entries:
         return _refuse("no_entries")
-    budget = int(request.max_scratch_bytes)
-    if budget <= 0:
-        return _refuse("budget_not_declared")
     margin = int(request.free_space_margin_bytes)
     if margin < 0:
         return _refuse("invalid_margin")
-    if budget < required:
-        return _refuse("budget_below_worst_case", budget, scratch_fs)
+    if cap is not None and int(cap) < required:
+        # Optional legacy ceiling: it can only refuse, never inflate the budget.
+        return _refuse("budget_below_worst_case", int(cap), scratch_fs)
     if free_bytes is None:
-        try:
-            free_bytes = int(
-                shutil.disk_usage(
-                    _existing_ancestor(request.scratch_root)
-                ).free
-            )
-        except Exception:  # noqa: BLE001 - unknown free space is a refusal
-            return _refuse("free_space_unknown", budget, scratch_fs)
-    if int(free_bytes) - budget < margin:
-        return _refuse("insufficient_free_space", budget, scratch_fs)
+        free_bytes = scratch_free_bytes(request.scratch_root)
+        if free_bytes is None:
+            # Unknown free space is a refusal (fail closed), never an assumption.
+            return _refuse("free_space_unknown", required, scratch_fs)
+    free_bytes = int(free_bytes)
+    need = required + margin
+    if free_bytes < need:
+        return _refuse(
+            "insufficient_free_space", required, scratch_fs,
+            measured_free=free_bytes,
+        )
     return CoordReusePlan(
         enabled=True,
         reason=None,
         protocol=PROTOCOL,
-        budget_bytes=budget,
+        # The ledger budget IS the declared need: an admitted run can write its
+        # worst case and nothing more, whatever the volume has spare. An
+        # explicit legacy ceiling (capped mode, never the product policy) keeps
+        # its historical meaning: the caller declared that bound itself.
+        budget_bytes=int(required) if cap is None else int(cap),
         required_bytes=int(required),
         entry_max_bytes=int(max_entry),
         free_space_margin_bytes=margin,
@@ -557,6 +733,7 @@ def plan_coord_reuse(
         free_bytes_at_plan=int(free_bytes),
         platform=platform,
         scratch_fs=scratch_fs,
+        budget_mode="dynamic" if cap is None else "capped",
         gpu_experimental=bool(gpu_requested),
     )
 
@@ -1407,6 +1584,11 @@ class _Store:
         self.entry_max = int(payload["entry_max"])
         self.role = str(role)
         self._ledger = _Ledger(str(payload["ledger"]), self.budget, self.token)
+        #: R8: a hard disk failure (ENOSPC, or a volume we can no longer
+        #: measure) stops ALL further writes of this run. The scratch is
+        #: advisory: stopping early keeps the already-published, fully
+        #: validated entries usable and never hammers a full/failing disk.
+        self._write_failed = False
 
     # -- role --------------------------------------------------------------
     def set_role(self, role: str) -> None:
@@ -1436,6 +1618,11 @@ class _Store:
     def store(self, key: str | None, coords: np.ndarray, reset: np.ndarray) -> None:
         """Publish one entry. NEVER raises; never affects the caller's value."""
         if not self.writes:
+            return
+        if self._write_failed:
+            # A previous write proved the volume is full/unusable: degrade for
+            # the REST of the run without touching the disk again.
+            self._skip("free_space")
             return
         if key is None:
             self._skip("identity_incomplete")
@@ -1478,12 +1665,15 @@ class _Store:
             published = False
             tmp = None
             try:
-                free = int(shutil.disk_usage(self.scratch).free)
+                # R8: measure the QUALIFIED scratch volume, not an arbitrary
+                # parent. Unknown free space is a refusal to write, never an
+                # assumption.
+                free = scratch_free_bytes(self.scratch)
                 inflight = self._ledger.in_flight()
                 if inflight is None:
                     self._skip("ledger")
                     return
-                if free - inflight < self.margin:
+                if free is None or free - inflight < self.margin:
                     self._skip("free_space")
                     return
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1509,6 +1699,16 @@ class _Store:
                 _publish(tmp, path)
                 tmp = None
                 published = True
+            except OSError as exc:
+                # ENOSPC (or a volume that vanished) stops the writer for the
+                # remainder of the run; the temp file is removed below, so no
+                # partial entry is ever visible or reusable.
+                self._ledger.degrade()
+                if getattr(exc, "errno", None) == errno.ENOSPC:
+                    self._write_failed = True
+                    self._skip("free_space")
+                else:
+                    self._skip("io_error")
             except Exception:  # noqa: BLE001 - advisory store, never fatal
                 self._ledger.degrade()
                 self._skip("io_error")
@@ -1946,6 +2146,31 @@ def _quiet_unlink(path: str) -> None:
         pass
 
 
+def _refusal_domain(reason) -> str | None:
+    """Classify a bounded refusal reason for users/diagnostics.
+
+    ``disk`` covers the scratch-volume admission (unknown/unmeasurable/
+    insufficient free space, unqualified volume); ``gpu`` the experimental GPU
+    route; ``request`` a malformed/undersized caller request; ``platform`` a
+    missing lock transport; ``policy`` a run-scope policy refusal. This is how
+    a manifest distinguishes "the disk refused the optional cache" from "the
+    GPU route was not admitted" -- the gauge's own GPU/RAM admission is never
+    affected by either.
+    """
+    if not reason:
+        return None
+    name = str(reason)
+    if name in _DISK_REFUSAL_REASONS:
+        return "disk"
+    if name == "gpu_requested_not_qualified":
+        return "gpu"
+    if name == "platform_not_qualified":
+        return "platform"
+    if name == "mount_segregated_two_passes":
+        return "policy"
+    return "request"
+
+
 def diagnostic(plan: CoordReusePlan | None, snap: dict, *, scratch_removed,
                request=None) -> dict:
     """Bounded, fixed-shape diagnostic block (safe to publish in a manifest).
@@ -1961,6 +2186,7 @@ def diagnostic(plan: CoordReusePlan | None, snap: dict, *, scratch_removed,
         else _WindowsFileLock.name if backend == _BACKEND_NT
         else None
     )
+    reason = None if plan is None else plan.reason
     out = {
         "prototype": True,
         "protocol": PROTOCOL,
@@ -1969,12 +2195,24 @@ def diagnostic(plan: CoordReusePlan | None, snap: dict, *, scratch_removed,
         "lock_backend": lock_name,
         "scratch_fs": None if plan is None else plan.scratch_fs,
         "enabled": bool(plan is not None and plan.enabled),
-        "reason": None if plan is None else plan.reason,
+        "reason": reason,
+        # R8: "disk" vs "gpu" vs "request"/"platform"/"policy" (None when
+        # admitted) -- a disk refusal must never look like a GPU fallback.
+        "refusal_domain": _refusal_domain(reason),
+        "budget_mode": "dynamic" if plan is None else plan.budget_mode,
         "planned_entries": 0 if plan is None else int(plan.planned_entries),
         "planned_worst_case_bytes": 0 if plan is None else int(plan.required_bytes),
         "budget_bytes": 0 if plan is None else int(plan.budget_bytes),
         "entry_max_bytes": 0 if plan is None else int(plan.entry_max_bytes),
         "free_space_margin_bytes": 0 if plan is None else int(plan.free_space_margin_bytes),
+        "free_bytes_at_plan": (
+            None if plan is None or plan.free_bytes_at_plan is None
+            else int(plan.free_bytes_at_plan)
+        ),
+        "admission_need_bytes": (
+            0 if plan is None
+            else int(plan.required_bytes) + int(plan.free_space_margin_bytes)
+        ),
         "committed_peak_bytes": int(snap.get("peak_committed", 0)),
         "reserved_peak_bytes": int(snap.get("peak_reserved", 0)),
         "entries_written": int(snap.get("writes", 0)),
@@ -2013,13 +2251,13 @@ def diagnostic(plan: CoordReusePlan | None, snap: dict, *, scratch_removed,
 
 
 # ---------------------------------------------------------------------------
-# R7 DEFAULT POLICY — fixed engine-owned numbers, env opt-out only
+# R7/R8 DEFAULT POLICY — env opt-out only, DYNAMIC disk budget
 # ---------------------------------------------------------------------------
-#: Aggregate scratch cap for the whole run. NOT a user setting: the GUI has no
-#: control and the environment has no budget knob; this module owns the numbers.
-DEFAULT_MAX_SCRATCH_BYTES = 8 * (1 << 30)
-#: Free space that must remain on the scratch volume AFTER the cap is applied.
-#: A volume that cannot prove it is refused and the historical path runs.
+#: Free space that must remain on the scratch volume AFTER the exact worst case
+#: is applied. NOT a user setting: the GUI has no control and the environment
+#: has no budget knob. A volume that cannot prove it has this residual free is
+#: refused and the historical path runs. (R8 removed the old fixed 8 GiB
+#: aggregate cap: the budget is now the exact worst case of the run.)
 DEFAULT_FREE_SPACE_MARGIN_BYTES = 16 * (1 << 30)
 
 
@@ -2081,14 +2319,20 @@ def resolve_reuse_policy(environ=None) -> ReusePolicy:
 
 
 def default_request(policy: ReusePolicy | None = None):
-    """The FIXED :class:`CoordReuseRequest` implied by ``policy`` (or ``None``).
+    """The :class:`CoordReuseRequest` implied by ``policy`` (or ``None``).
 
     Returns ``None`` when the policy is OFF, so the caller passes no request to
     the gauge and the historical no-scratch path runs byte for byte. The scratch
     root stays ``None``: the R3 PLAN resolves it to the platform temporary root
     and re-qualifies the volume (local fixed NTFS on Windows). A user path is
-    never invented here. The extra GPU opt-in remains part of the request, but
-    the diagnostics label it experimental parity, never a qualification.
+    never invented here.
+
+    R8: the request carries NO fixed budget (``max_scratch_bytes=None``). The
+    PLAN derives the exact worst case of this run from the planned frame
+    entries and measures the qualified volume, so an M45-scale run is admitted
+    when the disk really has room and a small run never reserves 8 GiB. The
+    extra GPU opt-in remains part of the request, but the diagnostics label it
+    experimental parity, never a qualification.
     """
     if policy is None:
         policy = resolve_reuse_policy()
@@ -2096,7 +2340,7 @@ def default_request(policy: ReusePolicy | None = None):
         return None
     return CoordReuseRequest(
         enabled=True,
-        max_scratch_bytes=int(DEFAULT_MAX_SCRATCH_BYTES),
+        max_scratch_bytes=None,  # R8: dynamic, exact worst case, no fixed cap
         free_space_margin_bytes=int(DEFAULT_FREE_SPACE_MARGIN_BYTES),
         scratch_root=None,
         experimental_gpu_reuse=True,

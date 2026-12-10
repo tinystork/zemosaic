@@ -11,8 +11,9 @@ prototype (R2–R6) after it became the DEFAULT policy:
 
 and that
 
-* with no environment variable the fixed 8 GiB / 16 GiB request is built and
-  reaches the real gauge; the manifest publishes the decision;
+* with no environment variable the DYNAMIC request is built (no fixed cap: the
+  budget is the exact worst case of the run) and reaches the real gauge; the
+  manifest publishes the decision;
 * ``ZEMOSAIC_ZEGRID_WCS_REUSE=0`` restores the historical path byte for byte:
   no request, no scratch, no ``coord_reuse`` diagnostic, identical science;
 * a malformed value fails CLOSED to the historical path and is reported
@@ -220,7 +221,7 @@ def _coord_diag(out: Path):
 # 1. Policy contract
 # ---------------------------------------------------------------------------
 
-def test_default_policy_is_on_and_fixed():
+def test_default_policy_is_on_and_dynamic():
     policy = zcr.resolve_reuse_policy({})
     assert policy.enabled is True
     assert policy.source == "default"
@@ -228,13 +229,15 @@ def test_default_policy_is_on_and_fixed():
     request = zcr.default_request(policy)
     assert isinstance(request, zcr.CoordReuseRequest)
     assert request.enabled is True
-    assert request.max_scratch_bytes == 8 * GIB
+    # R8: NO fixed aggregate cap. The PLAN derives the budget from this run.
+    assert request.max_scratch_bytes is None
     assert request.free_space_margin_bytes == 16 * GIB
     assert request.scratch_root is None  # R3 PLAN resolves + re-qualifies it
     assert request.experimental_gpu_reuse is True
     assert request.entry_overhead_bytes == 4096
     assert request.policy_source == "default"
     assert request.policy_env_var == "ZEMOSAIC_ZEGRID_WCS_REUSE"
+    assert not hasattr(zcr, "DEFAULT_MAX_SCRATCH_BYTES")
 
 
 def test_default_request_keeps_gpu_parity_unqualified(scratch_home):
@@ -278,9 +281,10 @@ def test_env_tokens_and_fail_closed_contract():
 def test_decision_line_labels_default_policy_not_qualification():
     diag = {
         "enabled": True,
-        "budget_bytes": 8 * GIB,
+        "budget_bytes": 1024,
         "planned_worst_case_bytes": 1024,
         "free_space_margin_bytes": 16 * GIB,
+        "free_bytes_at_plan": 40 * GIB,
         "scratch_fs": "ext4",
         "entries_written": 3,
         "planned_entries": 4,
@@ -293,11 +297,17 @@ def test_decision_line_labels_default_policy_not_qualification():
     line = zz._coord_reuse_decision_line(diag, {"source": "default"})
     assert "ADMITTED" in line
     assert "default-on policy default" in line
+    assert f"free_at_plan={40 * GIB}" in line
     assert "qualif" not in line.lower()
-    refused = dict(diag, enabled=False, reason="insufficient_free_space")
+    refused = dict(
+        diag, enabled=False, reason="insufficient_free_space",
+        refusal_domain="disk",
+    )
     line = zz._coord_reuse_decision_line(refused, {"source": "env"})
     assert "REFUSED" in line
     assert "reason=insufficient_free_space" in line
+    # R8: a disk refusal is labelled, and never reads as a GPU fallback.
+    assert "domain=disk" in line
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +373,8 @@ def test_real_run_default_on_and_env_opt_out(
     )
     request = captured_on["coord_reuse"]
     assert isinstance(request, zcr.CoordReuseRequest)
-    assert request.max_scratch_bytes == 8 * GIB
+    # R8: dynamic budget -- no fixed cap anywhere in the product request.
+    assert request.max_scratch_bytes is None
     assert request.free_space_margin_bytes == 16 * GIB
     assert request.scratch_root is None
     assert request.experimental_gpu_reuse is True
@@ -374,8 +385,14 @@ def test_real_run_default_on_and_env_opt_out(
     assert diag["policy_source"] == "default"
     assert diag["policy_env_var"] == "ZEMOSAIC_ZEGRID_WCS_REUSE"
     assert diag["policy_default_enabled"] is True
-    assert diag["budget_bytes"] == 8 * GIB
+    assert diag["budget_mode"] == "dynamic"
+    # The ledger budget IS the exact worst case of this run, not 8 GiB and not
+    # the volume's free space.
+    assert diag["budget_bytes"] == diag["planned_worst_case_bytes"]
+    assert 0 < diag["budget_bytes"] < 8 * GIB
     assert diag["free_space_margin_bytes"] == 16 * GIB
+    assert diag["free_bytes_at_plan"] is not None
+    assert diag["refusal_domain"] is None
     # This host has a qualified local filesystem and enough free space: the
     # default path must really admit, write and reuse, not merely "not crash".
     assert diag["enabled"] is True, diag
@@ -435,10 +452,15 @@ def test_malformed_env_value_fails_closed_visibly(
     assert "ZEMOSAIC_ZEGRID_WCS_REUSE" in joined
 
 
-def test_real_run_refuses_when_worst_case_exceeds_the_cap(
+def test_real_run_refuses_when_the_volume_has_no_room(
     tmp_path, monkeypatch, scratch_home
 ):
-    """Fail-closed: an unprovable bound is refused visibly, science unchanged."""
+    """Fail-closed: a full/unmeasurable volume is refused visibly, science unchanged.
+
+    R8: the refusal is a DISK admission refusal on the exact worst case of this
+    run, not a fixed 8 GiB cap. The gauge keeps its own GPU/RAM admission: a
+    cache refusal never forces a GPU->CPU fallback by itself.
+    """
     monkeypatch.setattr(zz, "available_memory_bytes", lambda: 800 * MIB)
     window, _app, _cfg = _new_window(tmp_path, monkeypatch)
     corpus = _corpus(tmp_path)
@@ -456,10 +478,9 @@ def test_real_run_refuses_when_worst_case_exceeds_the_cap(
     )
     ref_science = _science_bytes(ref_out)
 
-    # Default policy ON, but the engine-owned cap is reduced so the worst case
-    # provably cannot fit. No scratch, visible refusal, historical science.
+    # Default policy ON, but the qualified volume reports zero free bytes.
     monkeypatch.delenv("ZEMOSAIC_ZEGRID_WCS_REUSE")
-    monkeypatch.setattr(zcr, "DEFAULT_MAX_SCRATCH_BYTES", 1)
+    monkeypatch.setattr(zcr, "scratch_free_bytes", lambda *a, **k: 0)
     on_out = tmp_path / "on_run"
     captured: dict = {}
     _run_via_real_worker(
@@ -472,16 +493,60 @@ def test_real_run_refuses_when_worst_case_exceeds_the_cap(
     )
 
     assert isinstance(captured["coord_reuse"], zcr.CoordReuseRequest)
-    assert captured["coord_reuse"].max_scratch_bytes == 1
+    assert captured["coord_reuse"].max_scratch_bytes is None
     diag = _coord_diag(on_out)
     assert diag is not None
     assert diag["enabled"] is False
-    assert diag["reason"] == "budget_below_worst_case"
+    assert diag["reason"] == "insufficient_free_space"
+    assert diag["refusal_domain"] == "disk"
+    assert diag["budget_mode"] == "dynamic"
+    assert diag["free_bytes_at_plan"] == 0
+    assert diag["planned_worst_case_bytes"] > 0
     assert diag["entries_written"] == 0
     # A refused PLAN never calls ``begin``: no session existed to remove.
     assert diag["scratch_removed"] is False
     assert _scratch_dirs(scratch_home) == []
     assert _science_bytes(on_out) == ref_science
+
+
+def test_real_run_refuses_when_free_space_is_unknown(
+    tmp_path, monkeypatch, scratch_home
+):
+    """Unknown free space is a refusal, never an assumption (R8)."""
+    monkeypatch.setattr(zz, "available_memory_bytes", lambda: 800 * MIB)
+    window, _app, _cfg = _new_window(tmp_path, monkeypatch)
+    corpus = _corpus(tmp_path)
+
+    monkeypatch.setenv("ZEMOSAIC_ZEGRID_WCS_REUSE", "0")
+    ref_out = tmp_path / "ref_run"
+    _run_via_real_worker(
+        monkeypatch,
+        dict(window._build_worker_invocation(skip_filter_ui=True)[1]),
+        corpus,
+        ref_out,
+        ref_out / "zegrid-durable",
+        {},
+    )
+    ref_science = _science_bytes(ref_out)
+
+    monkeypatch.delenv("ZEMOSAIC_ZEGRID_WCS_REUSE")
+    monkeypatch.setattr(zcr, "scratch_free_bytes", lambda *a, **k: None)
+    out = tmp_path / "unknown_run"
+    _run_via_real_worker(
+        monkeypatch,
+        dict(window._build_worker_invocation(skip_filter_ui=True)[1]),
+        corpus,
+        out,
+        out / "zegrid-durable",
+        {},
+    )
+    diag = _coord_diag(out)
+    assert diag["enabled"] is False
+    assert diag["reason"] == "free_space_unknown"
+    assert diag["refusal_domain"] == "disk"
+    assert diag["free_bytes_at_plan"] is None
+    assert _scratch_dirs(scratch_home) == []
+    assert _science_bytes(out) == ref_science
 
 
 def test_mount_segregated_refusal_is_visible_and_safe():
