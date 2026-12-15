@@ -123,6 +123,7 @@ from zemosaic.core.canonical_stacking import (
 from zemosaic.core.canonical_streaming import (
     FixedNormalization,
     compute_fixed_normalization,
+    compute_provider_valid_counts,
 )
 from zemosaic.core.zegrid import coord_reuse as _zcr
 from zemosaic.core.zegrid import execution as zxe
@@ -5721,22 +5722,19 @@ def _gauge_instrumentation(
 # ZM-CELL-PHOTOMETRY-R34B — per-Cell self-anchored gauge
 # ---------------------------------------------------------------------------
 
-def _provider_valid_counts(provider) -> np.ndarray:
+def _provider_valid_counts(provider, *, workers: int = 1) -> np.ndarray:
     """Per-frame valid support counts over the provider's OWN domain.
 
     Reuses the FROZEN ``prepare_canonical_inputs`` (one 1-frame batch per frame, the
     exact count basis ``canonical_streaming._phase1`` uses), so the per-Cell
     reference selection is computed on the same footing as the global gauge.
+    The provider is read once, sequentially, by this calling thread; ``workers``
+    only parallelizes the pure count arithmetic on already-read frames.
     """
-    n = provider.n_frames
-    counts = np.zeros(n, dtype=np.int64)
-    for i in range(n):
-        raw, sup = provider.get_raw_frame(i)
-        counts[i] = int(prepare_canonical_inputs([raw], [sup]).frame_valid_counts[0])
-    return counts
+    return compute_provider_valid_counts(provider, workers=workers)
 
 
-def compute_cell_gauge(provider, request) -> "CellGaugeResult":
+def compute_cell_gauge(provider, request, *, workers: int = 1) -> "CellGaugeResult":
     """Compute ONE Cell's SELF-ANCHORED photometric gauge (R34B, opt-in per_cell).
 
     Unlike ``subset_fixed_normalization`` (which subsets the R11 global gauge and
@@ -5769,7 +5767,7 @@ def compute_cell_gauge(provider, request) -> "CellGaugeResult":
     ``FixedNormalization`` with at least one active frame (else it raises loudly,
     it does not fabricate).
     """
-    counts = _provider_valid_counts(provider)
+    counts = _provider_valid_counts(provider, workers=workers)
     total = int(counts.sum())
     frame_ids = tuple(getattr(provider, "frame_ids", ())) or None
     if total <= 0:
@@ -5789,7 +5787,11 @@ def compute_cell_gauge(provider, request) -> "CellGaugeResult":
 
     # FROZEN estimator, reused verbatim: reference = greatest valid support
     # (tie -> lowest sorted index), per-frame offsets against that local reference.
-    gauge = compute_fixed_normalization(provider, request)
+    # The SAME already-computed counts are consumed by phase 1 (no duplicate
+    # valid-count pass), and ``workers`` bounds the per-frame CPU parallelism.
+    gauge = compute_fixed_normalization(
+        provider, request, workers=workers, valid_counts=counts
+    )
     active = int(np.count_nonzero(gauge.weight_active))
     if active <= 0:
         # Positive support but nothing survives weighting: fail loudly, never

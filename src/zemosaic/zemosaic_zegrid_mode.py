@@ -108,6 +108,7 @@ from .io_quarantine import (
 )
 from .core.canonical_streaming import (
     InMemoryCanonicalProvider,
+    resolve_gauge_workers,
     run_canonical_stack_streaming,
     subset_fixed_normalization,
 )
@@ -7044,7 +7045,10 @@ def _init_stack_worker(descs, canvas, science_config, global_gauge, global_frame
     _install_worker_deep_telemetry(deep_telemetry_spec)
 
 
-def _resolve_cell_normalization(mode, global_gauge, global_frame_ids, provider, science_config):
+def _resolve_cell_normalization(
+    mode, global_gauge, global_frame_ids, provider, science_config,
+    *, gauge_workers=None,
+):
     """Return ``(fixed, status, detail)`` for ONE Cell (ZM-CELL-PHOTOMETRY-R34B).
 
     ``fixed`` is the :class:`FixedNormalization` to apply (``None`` when the Cell
@@ -7064,7 +7068,8 @@ def _resolve_cell_normalization(mode, global_gauge, global_frame_ids, provider, 
     resolved = zphot.resolve_cell_gauge_mode(mode)
     if resolved == zphot.CELL_GAUGE_MODE_PER_CELL:
         request = zstream.build_streaming_request(science_config, provider.n_frames)
-        cres = zphot.compute_cell_gauge(provider, request)
+        workers = 1 if gauge_workers is None else max(1, int(gauge_workers))
+        cres = zphot.compute_cell_gauge(provider, request, workers=workers)
         if cres.status != zphot.CELL_GAUGE_STATUS_OK:
             return None, cres.status, cres.detail
         return cres.gauge, cres.status, None
@@ -8347,6 +8352,14 @@ def _prepare_stack_cell(task, *, cache_workers=None, recovery_attempt=0):
     zxe.reset_reproject_path_stats()
     t0 = time.perf_counter()
     source_context = None
+    # ZM-CACHE-PRODUCER-HOST-RECOVERY: a bounded retry of THIS Cell may
+    # declare a STRICTLY smaller cache worker set. ``None`` keeps the
+    # historical global exactly as initialized by ``_init_stack_worker``.
+    _cache_workers_effective = (
+        int(_STACK_CACHE_WORKERS)
+        if cache_workers is None
+        else max(1, int(cache_workers))
+    )
     if source_requested:
         planned = _plan_cell_source_frames(_STACK_DESCS, _STACK_CANVAS, patch, mem)
         if not planned:
@@ -8362,14 +8375,6 @@ def _prepare_stack_cell(task, *, cache_workers=None, recovery_attempt=0):
             "input_strategy": _CELL_INPUT_WINDOWED,
         }
     else:
-        # ZM-CACHE-PRODUCER-HOST-RECOVERY: a bounded retry of THIS Cell may
-        # declare a STRICTLY smaller cache worker set. ``None`` keeps the
-        # historical global exactly as initialized by ``_init_stack_worker``.
-        _cache_workers_effective = (
-            int(_STACK_CACHE_WORKERS)
-            if cache_workers is None
-            else max(1, int(cache_workers))
-        )
         manifest = _build_one_cell_cache(
             _STACK_DESCS, _STACK_CANVAS, cell, patch, mem, cache_dir,
             workers=int(_cache_workers_effective),
@@ -8405,18 +8410,31 @@ def _prepare_stack_cell(task, *, cache_workers=None, recovery_attempt=0):
     cell_gauge_mode = zphot.resolve_cell_gauge_mode(
         getattr(_STACK_CONFIG, "cell_gauge_mode", None)
     )
+    # Bounded, adaptive CPU parallelism for the per-cell photometric gauge:
+    # reuse the already-planned per-cell worker budget (so K in-flight cells
+    # cannot oversubscribe) and hard-cap by host CPUs. Only an effective
+    # per_cell mode has gauge workers; global/auto-unresolved modes report 0.
+    if cell_gauge_mode == zphot.CELL_GAUGE_MODE_PER_CELL:
+        _gauge_workers_effective = int(
+            resolve_gauge_workers(_cache_workers_effective)
+        )
+    else:
+        _gauge_workers_effective = 0
     cell_provider = (
         _make_cell_provider(cache_dir, storage_profile, source_context=source_context)
         if source_context is not None
         else _make_cell_provider(cache_dir, storage_profile)
     )
     _gauge_storage = None
+    _gauge_t0 = time.perf_counter()
     try:
         cell_frame_ids = list(cell_provider.frame_ids)
         cell_fixed, gauge_status, gauge_detail = _resolve_cell_normalization(
             cell_gauge_mode, _STACK_GAUGE, _STACK_GLOBAL_FRAME_IDS,
             cell_provider, _STACK_CONFIG,
+            gauge_workers=_gauge_workers_effective,
         )
+        _gauge_compute_s = time.perf_counter() - _gauge_t0
         _gauge_storage = {
             "provider": type(cell_provider).__name__,
             "storage_domain": getattr(
@@ -8426,6 +8444,8 @@ def _prepare_stack_cell(task, *, cache_workers=None, recovery_attempt=0):
             "bytes_read": getattr(cell_provider, "bytes_read", None),
             "open_count": getattr(cell_provider, "open_count", None),
             "open_failures": getattr(cell_provider, "open_failures", None),
+            "gauge_workers": int(_gauge_workers_effective),
+            "gauge_compute_s": round(float(_gauge_compute_s), 6),
         }
     finally:
         cell_provider.close()
@@ -8451,6 +8471,8 @@ def _prepare_stack_cell(task, *, cache_workers=None, recovery_attempt=0):
                 "patch_shape_hw": _patch_shape_hw,
                 "cell_gauge_mode": cell_gauge_mode,
                 "gauge_status": gauge_status, "gauge_detail": gauge_detail,
+                "gauge_workers": int(_gauge_workers_effective),
+                "gauge_compute_s": round(float(_gauge_compute_s), 6),
             },
         }}
 
@@ -8472,6 +8494,8 @@ def _prepare_stack_cell(task, *, cache_workers=None, recovery_attempt=0):
         "gauge_status": gauge_status,
         "gauge_detail": gauge_detail,
         "gauge_storage": _gauge_storage,
+        "gauge_workers": int(_gauge_workers_effective),
+        "gauge_compute_s": round(float(_gauge_compute_s), 6),
         **({"source_context": source_context} if source_context is not None else {}),
         **(
             {"storage_profile": storage_profile}
@@ -8893,6 +8917,14 @@ def _consume_stack_cell(prepared, *, tile_size=None):
             "patch_bounds": patch_bounds,
             "patch_shape_hw": patch_shape_hw,
             "cell_gauge_mode": cell_gauge_mode,
+            **(
+                {
+                    "gauge_workers": int(prepared["gauge_workers"]),
+                    "gauge_compute_s": float(prepared["gauge_compute_s"]),
+                }
+                if "gauge_workers" in prepared
+                else {}
+            ),
             "backend_used": _record_backend,
             "reference_frame_id": sres.reference_frame_id,
             "reference_frame_role": prov["reference_frame_role"],
@@ -10523,6 +10555,76 @@ def _r55_coherent_worker_count(
     )
     hard_ceiling = max(1, budget // footprint) if budget > 0 else 1
     return max(1, min(selected, hard_ceiling))
+
+
+#: ZM-PER-CELL-GAUGE-PARALLEL working-set accounting (host RAM, per frame unit
+#: = one worst-patch RGB float32 plane + its bool support plane). The serial
+#: cell normalization already held one reference plus one frame; each bounded
+#: per-frame gauge worker adds its input frame plus the prepare/normalize/float64
+#: transient working set (conservative 8 frame units, matching the measured
+#: bounded parallel RSS growth). Sequential workers == 1 remains a valid bound.
+_CELL_NORM_WORKER_FRAME_UNITS = 8
+
+
+def _cell_gauge_mode_uses_workers(mode) -> bool:
+    """True only when the effective cell gauge mode runs per-cell gauge workers.
+
+    ``None`` resolves to the default ``auto`` token; an unresolved/auto or
+    explicit ``global`` mode runs ``subset_fixed_normalization`` only and pays
+    NO per-cell gauge worker workspace. Only an explicit effective ``per_cell``
+    mode has parallel per-cell gauge workers to price.
+    """
+    try:
+        token = zphot.resolve_cell_gauge_mode(mode)
+    except ValueError:
+        return False
+    return token == zphot.CELL_GAUGE_MODE_PER_CELL
+
+
+def _cell_norm_workspace_bytes(
+    worst_patch_px: int, channels: int, workers: int
+) -> int:
+    """Conservative per-cell normalization working-set bytes."""
+    px = max(0, int(worst_patch_px))
+    c = max(1, int(channels))
+    w = max(1, int(workers))
+    return (
+        1 + int(_CELL_NORM_WORKER_FRAME_UNITS) * w
+    ) * px * (c * 4 + 1)
+
+
+def _producer_owner_bytes(
+    worst_patch_px: int,
+    channels: int,
+    cache_workers: int,
+    *,
+    cell_gauge_mode=None,
+) -> int:
+    """ONE producer-owner RAM expression shared by PLAN/ADMIT/RUN/retry.
+
+    ``max(cache_per_cell_bytes for the actual cache worker count,
+    per-cell normalization workspace for the CPU-clamped gauge worker count)``.
+    The per-cell workspace is priced ONLY when the effective cell gauge mode is
+    ``per_cell``; global/auto-unresolved/auto-resolved-global modes run no
+    per-cell gauge workers and pay the cache owner only. Cache-worker pricing
+    retains the actual cache worker count; only the gauge workspace uses the
+    runtime CPU-clamped worker count (:func:`resolve_gauge_workers`).
+    """
+    px = max(0, int(worst_patch_px))
+    ch = max(1, int(channels))
+    cache_w = max(1, int(cache_workers))
+    cache_owner = int(
+        rcontract.cache_per_cell_bytes(
+            int(rcontract.PROCESS_BASELINE_BYTES),
+            int(cache_w),
+            int(zpar.cache_footprint_bytes(px)),
+        )
+    )
+    if not _cell_gauge_mode_uses_workers(cell_gauge_mode):
+        return int(cache_owner)
+    gauge_w = int(resolve_gauge_workers(cache_w))
+    norm_workspace = int(_cell_norm_workspace_bytes(px, ch, gauge_w))
+    return int(max(int(cache_owner), int(norm_workspace)))
 
 
 def _r55_worker_ladder(start: int) -> tuple[int, ...]:
@@ -13950,6 +14052,7 @@ def _r55_active_facts(
     cache_workers=None,
     gauge_restored=False,
     restored_gauge_resident_bytes=None,
+    cell_gauge_mode=None,
 ) -> dict:
     """Derive the integer facts the accepted scheduler needs (no probe).
 
@@ -14328,19 +14431,18 @@ def _r55_active_facts(
         # workers and cell normalization run SEQUENTIALLY on the producer, so we
         # take their MAX (never the sum); the initial global gauge is a separate
         # pre-pipeline phase and is NOT added here.
+        # ONE producer-owner expression shared by PLAN/ADMIT/RUN/retry.
+        # Per-cell gauge workspace is priced only in the effective per_cell
+        # mode; global/auto-unresolved modes pay the cache owner only.
+        "cell_gauge_mode": str(
+            zphot.resolve_cell_gauge_mode(cell_gauge_mode)
+        ),
         "concurrent_producer_bytes": int(
-            max(
-                int(
-                    rcontract.cache_per_cell_bytes(
-                        rcontract.PROCESS_BASELINE_BYTES,
-                        int(cache_workers),
-                        int(cache_footprint),
-                    )
-                ),
-                # Cell normalization working set: at most two owned provider
-                # copies (current frame + one reference/accumulator plane), each
-                # one worst-patch RGB float32 plane + its bool support plane.
-                2 * int(worst_patch_px) * (int(channels) * 4 + 1),
+            _producer_owner_bytes(
+                int(worst_patch_px),
+                int(channels),
+                int(cache_workers),
+                cell_gauge_mode=cell_gauge_mode,
             )
         ),
         "halo_band_bytes": int(halo_band_bytes),
@@ -14453,6 +14555,17 @@ def _r55_trial_with_workers(facts, gauge_workers, cache_workers):
     trial = dict(facts)
     trial["gauge_workers"] = int(gauge_workers)
     trial["cache_workers"] = int(cache_workers)
+    # F1: producer-owner RAM follows THIS trial's chosen cache-worker count
+    # (and real patch/channels/effective gauge mode), never the stale base
+    # facts from before the ladder shrink.
+    trial["concurrent_producer_bytes"] = int(
+        _producer_owner_bytes(
+            int(facts.get("worst_patch_px") or 1),
+            int(facts.get("channels") or 3),
+            int(cache_workers),
+            cell_gauge_mode=facts.get("cell_gauge_mode"),
+        )
+    )
     # OFF (no counts facts) keeps the historical trial payload byte for byte:
     # the historical diagnostics/trails are not re-derived on a shrink.
     if (
@@ -14462,6 +14575,103 @@ def _r55_trial_with_workers(facts, gauge_workers, cache_workers):
         trial["gauge_phase_bytes"] = _r55_gauge_phase_peak_bytes(trial)
         trial["gauge_sequential_peak_bytes"] = int(trial["gauge_phase_bytes"])
     return trial
+
+
+def _r55_post_auto_facts(facts, bundle, cell_gauge_mode) -> dict:
+    """Reprice a pre-gauge ACTIVE authority for the frozen effective mode.
+
+    The global gauge has already executed when ``auto`` can be resolved, so its
+    accepted facts (including any singleton credit decision) must not be
+    re-derived.  Everything that can execute after the resolution is rebuilt
+    from a fresh facts dict, however: the effective mode, producer owner,
+    current worker ceilings, budget and phase requests.  Callers then rebuild
+    the complete CPU/GPU contexts, candidates and envelope from this dict.
+
+    This is deliberately not an in-place facts mutation.  Keeping the old
+    decision immutable prevents a stale pre-gauge context from remaining the
+    launch authority while ``auto`` has frozen to ``per_cell``.
+    """
+    resolved = zphot.resolve_cell_gauge_mode(cell_gauge_mode)
+    if resolved == zphot.CELL_GAUGE_MODE_AUTO:
+        raise ValueError(
+            "post-auto ACTIVE repricing requires a frozen effective mode"
+        )
+    current = dict(facts)
+    current["cell_gauge_mode"] = str(resolved)
+    current["post_auto_effective_mode"] = True
+    current["budget_bytes"] = int(bundle.envelope.budget_bytes)
+    current["layout"] = (
+        int(bundle.envelope.layout[0]), int(bundle.envelope.layout[1])
+    )
+    current["refinement_rank"] = int(bundle.envelope.refinement_rank)
+    current["pinned"] = bool(bundle.envelope.pinned)
+    gauge_workers = min(
+        max(1, int(current.get("gauge_workers") or 1)),
+        max(1, int(getattr(bundle, "gauge_workers", 1) or 1)),
+    )
+    cache_workers = min(
+        max(1, int(current.get("cache_workers") or 1)),
+        max(1, int(getattr(bundle, "cache_build_workers", 1) or 1)),
+    )
+    current = _r55_trial_with_workers(
+        current, int(gauge_workers), int(cache_workers)
+    )
+    current["requests"] = _r55_active_phase_requests(current)
+    return current
+
+
+def _r55_fact_gauge_ladder(facts) -> tuple[int, ...]:
+    """Gauge-worker ladder, frozen after the global gauge has completed."""
+    value = max(1, int(facts["gauge_workers"]))
+    if bool(facts.get("post_auto_effective_mode")):
+        return (value,)
+    return _r55_worker_ladder(value)
+
+
+def _r55_validate_effective_active_authority(decision, cell_gauge_mode) -> int:
+    """Fail closed unless a rebuilt ACTIVE authority prices the frozen mode.
+
+    Returns the authoritative producer-owner bytes for logging/tests.  GPU
+    decisions additionally prove that their executable context carries the
+    same owner; checking only ``decision.facts`` would recreate the r1 defect
+    with a stale candidate/context.
+    """
+    resolved = zphot.resolve_cell_gauge_mode(cell_gauge_mode)
+    if resolved == zphot.CELL_GAUGE_MODE_AUTO:
+        raise zsched.SchedulerConfigError(
+            "effective ACTIVE authority cannot retain unresolved auto mode"
+        )
+    facts = dict(getattr(decision, "facts", None) or {})
+    if zphot.resolve_cell_gauge_mode(facts.get("cell_gauge_mode")) != resolved:
+        raise zsched.SchedulerConfigError(
+            "ACTIVE authority cell-gauge mode does not match the frozen "
+            f"effective mode ({facts.get('cell_gauge_mode')!r} != {resolved!r})"
+        )
+    expected = int(
+        _producer_owner_bytes(
+            int(facts.get("worst_patch_px") or 1),
+            int(facts.get("channels") or 3),
+            int(facts.get("cache_workers") or 1),
+            cell_gauge_mode=resolved,
+        )
+    )
+    actual = int(facts.get("concurrent_producer_bytes") or 0)
+    if actual != expected:
+        raise zsched.SchedulerConfigError(
+            "ACTIVE authority producer owner is stale for the frozen mode "
+            f"({actual} != {expected})"
+        )
+    gpu_context = getattr(decision, "gpu_context", None)
+    if gpu_context is not None:
+        context_owner = int(
+            getattr(gpu_context, "concurrent_producer_bytes", 0) or 0
+        )
+        if context_owner != expected:
+            raise zsched.SchedulerConfigError(
+                "ACTIVE GPU context retained a stale producer owner after "
+                f"auto resolution ({context_owner} != {expected})"
+            )
+    return expected
 
 
 def _r55_active_phase_requests(facts) -> tuple:
@@ -14730,7 +14940,7 @@ def _r55_worker_adaptation_detail(facts, trail):
         "margin": [int(facts["margin_num"]), int(facts["margin_den"])],
         "gauge_footprint_bytes": int(facts["gauge_footprint_bytes"]),
         "cache_footprint_bytes": int(facts["cache_footprint_bytes"]),
-        "gauge_ladder": list(_r55_worker_ladder(int(facts["gauge_workers"]))),
+        "gauge_ladder": list(_r55_fact_gauge_ladder(facts)),
         "cache_ladder": list(_r55_worker_ladder(int(facts["cache_workers"]))),
         "selected_gauge_workers": int(facts["gauge_workers"]),
         # ZM-GAUGE-COUNTS-DECOUPLING: additive ONLY when the option is ON, so
@@ -15004,7 +15214,7 @@ def _r55_active_external_context(
 def _r55_active_external_decide(
     *, bundle, cell_ctxs, canvas, halo_px, cache_root, output_dir, frame_ids,
     gauge_restored=False, restored_gauge_resident_bytes=None,
-    gauge_credit=None,
+    gauge_credit=None, cell_gauge_mode=None, facts_override=None,
 ) -> _R55ActiveDecision:
     """ACTIVE decision for the external working-set class (single-owner).
 
@@ -15031,7 +15241,10 @@ def _r55_active_external_decide(
         frame_ids=frame_ids,
         gauge_restored=gauge_restored,
         restored_gauge_resident_bytes=restored_gauge_resident_bytes,
+        cell_gauge_mode=cell_gauge_mode,
     )
+    if facts_override is not None:
+        facts = _r55_post_auto_facts(facts, bundle, cell_gauge_mode)
     # ZM-EXTERNAL-PHASE-BUDGET rework-1: the external bounded path is
     # SOURCE-BACKED and NEVER builds the aligned cache. The generic
     # ``cache_footprint_bytes`` RAM worker term is therefore a GHOST: charge it
@@ -15078,7 +15291,7 @@ def _r55_active_external_decide(
     last_exc = None
     plan_set = None
     external_context = None
-    for gauge in _r55_worker_ladder(int(facts["gauge_workers"])):
+    for gauge in _r55_fact_gauge_ladder(facts):
         for cache in _r55_worker_ladder(int(facts["cache_workers"])):
             trial = _r55_trial_with_workers(facts, gauge, cache)
             requests = _r55_active_phase_requests(trial)
@@ -15478,7 +15691,7 @@ def _gauge_swap_diagnostics_block(
 def _r55_active_decide(
     *, bundle, cell_ctxs, canvas, halo_px, cache_root, output_dir, frame_ids,
     gauge_restored=False, restored_gauge_resident_bytes=None,
-    gauge_credit=None,
+    gauge_credit=None, cell_gauge_mode=None, facts_override=None,
 ) -> _R55ActiveDecision:
     """Build the deterministic CPU inmem+stream decision BEFORE gauge/stack.
 
@@ -15504,6 +15717,8 @@ def _r55_active_decide(
             gauge_restored=gauge_restored,
             restored_gauge_resident_bytes=restored_gauge_resident_bytes,
             gauge_credit=gauge_credit,
+            cell_gauge_mode=cell_gauge_mode,
+            facts_override=facts_override,
         )
     facts = _r55_active_facts(
         bundle=bundle,
@@ -15515,7 +15730,10 @@ def _r55_active_decide(
         frame_ids=frame_ids,
         gauge_restored=gauge_restored,
         restored_gauge_resident_bytes=restored_gauge_resident_bytes,
+        cell_gauge_mode=cell_gauge_mode,
     )
+    if facts_override is not None:
+        facts = _r55_post_auto_facts(facts, bundle, cell_gauge_mode)
     # ZM-GAUGE-SWAP-G2A: the gauge credit is a PLAN input only. It is computed
     # on the bundle's OWN observation (same A ⇒ same B_ram as the scheduler
     # context) and can only ever raise the SINGLETON gauge group's ceiling.
@@ -15561,7 +15779,7 @@ def _r55_active_decide(
     plan_set = None
     inmem_context = None
     stream_context = None
-    for gauge in _r55_worker_ladder(int(facts["gauge_workers"])):
+    for gauge in _r55_fact_gauge_ladder(facts):
         for cache in _r55_worker_ladder(int(facts["cache_workers"])):
             trial = _r55_trial_with_workers(facts, gauge, cache)
             requests = _r55_active_phase_requests(trial)
@@ -15734,6 +15952,64 @@ def _r55_active_decide(
         cache_workers=int(facts["cache_workers"]),
         worker_trail=tuple(dict(entry) for entry in trail),
         storage_profile=str(facts.get("storage_profile", _STACK_STORAGE_PROFILE)),
+    )
+
+
+def _r55_cap_post_auto_cpu_decision(decision, ceiling):
+    """Rebuild a CPU decision at/below the pre-gauge execution tuple.
+
+    The effective-mode replan uses fresh contexts, but it is not permission to
+    recover concurrency, workers, tile size or an inmem/stream class transition
+    after the global gauge has started.  This helper restricts the owning
+    context first and asks the scheduler to build a new PlanSet/hash from that
+    restricted context; it never edits a chosen candidate or stale PlanSet.
+    """
+    if getattr(decision, "working_set_class", "") == WORKING_SET_EXTERNAL:
+        return decision
+    if ceiling.tile_px is None:
+        context = decision.inmem_context
+    else:
+        context = decision.stream_context
+    workers = tuple(
+        int(w)
+        for w in context.workers_ladder
+        if int(w) <= int(ceiling.workers_per_unit)
+    ) or (1,)
+    changes = {
+        "max_units_in_flight": min(
+            int(ceiling.units_in_flight),
+            int(context.max_units_in_flight)
+            if context.max_units_in_flight is not None
+            else int(ceiling.units_in_flight),
+        ),
+        "workers_ladder": workers,
+        "prefetch_ladder": (0,),
+    }
+    if ceiling.tile_px is not None:
+        changes["tile_ladder"] = tuple(
+            int(t)
+            for t in context.tile_ladder
+            if int(t) <= int(ceiling.tile_px)
+        )
+    context = replace(context, **changes)
+    plan_set = zsched.plan_joint(
+        zsched.JointPlanInput(contexts=(context,)),
+        phase_requests=_r55_active_phase_requests(decision.facts),
+        mode=zsched.MODE_ACTIVE,
+    )
+    mapping = zsched.map_active_cpu_candidate(
+        plan_set,
+        tile_ladder=tuple(int(t) for t in CPU_STREAMING_TILE_LADDER),
+        workers_ladder=tuple(int(w) for w in zsched.WORKERS_LADDER),
+    )
+    zsched.assert_shrink_only(ceiling, plan_set.chosen)
+    return replace(
+        decision,
+        plan_set=plan_set,
+        mapping=mapping,
+        inmem_context=(context if ceiling.tile_px is None else decision.inmem_context),
+        stream_context=(context if ceiling.tile_px is not None else decision.stream_context),
+        phase=zsched.active_cpu_phase(plan_set.chosen),
     )
 
 
@@ -16073,7 +16349,7 @@ def _r55_gpu_historical_cap(
         # descending order), with that trial's OWN phase requests and worker
         # prices, and the historical host map. The FIRST historically buildable
         # GPU plan is the historical counterpart winner; its tile is the cap.
-        for gauge in _r55_worker_ladder(int(base_facts["gauge_workers"])):
+        for gauge in _r55_fact_gauge_ladder(base_facts):
             for cache in _r55_worker_ladder(int(base_facts["cache_workers"])):
                 trial = _r55_trial_with_workers(base_facts, int(gauge), int(cache))
                 contexts = pair_builder(
@@ -16129,6 +16405,9 @@ def _r55_active_gpu_decide_single(
     max_gpu_tile=None,
     gauge_restored=False,
     restored_gauge_resident_bytes=None,
+    cell_gauge_mode=None,
+    facts_override=None,
+    execution_ceiling=None,
 ):
     """Build the ACTIVE GPU decision from explicit integer facts only.
 
@@ -16146,7 +16425,10 @@ def _r55_active_gpu_decide_single(
         frame_ids=frame_ids,
         gauge_restored=gauge_restored,
         restored_gauge_resident_bytes=restored_gauge_resident_bytes,
+        cell_gauge_mode=cell_gauge_mode,
     )
+    if facts_override is not None:
+        base = _r55_post_auto_facts(base, bundle, cell_gauge_mode)
     free = gpu_probe.get("vram_free_bytes")
     total = gpu_probe.get("vram_total_bytes")
     device_name = gpu_probe.get("device")
@@ -16325,17 +16607,11 @@ def _r55_active_gpu_decide_single(
             # F2/REWORK-2: the producer term depends on THIS trial's worker
             # count, never on the initial base facts.
             concurrent_producer_bytes=int(
-                max(
-                    int(
-                        rcontract.cache_per_cell_bytes(
-                            rcontract.PROCESS_BASELINE_BYTES,
-                            int(cache_workers),
-                            int(trial_facts["cache_footprint_bytes"]),
-                        )
-                    ),
-                    2
-                    * int(trial_facts["worst_patch_px"])
-                    * (int(trial_facts["channels"]) * 4 + 1),
+                _producer_owner_bytes(
+                    int(trial_facts["worst_patch_px"]),
+                    int(trial_facts["channels"]),
+                    int(cache_workers),
+                    cell_gauge_mode=trial_facts.get("cell_gauge_mode"),
                 )
             ),
             # ZM-FRESH-DENSE-OVERLAP: the freshly computed global gauge result
@@ -16347,6 +16623,26 @@ def _r55_active_gpu_decide_single(
             time_model=None,
             profile=None,
         )
+        if execution_ceiling is not None:
+            gpu_c = replace(
+                gpu_c,
+                max_units_in_flight=min(
+                    int(execution_ceiling.units_in_flight),
+                    int(gpu_c.max_units_in_flight)
+                    if gpu_c.max_units_in_flight is not None
+                    else int(execution_ceiling.units_in_flight),
+                ),
+                workers_ladder=tuple(
+                    int(w)
+                    for w in gpu_c.workers_ladder
+                    if int(w) <= int(execution_ceiling.workers_per_unit)
+                ) or (1,),
+                prefetch_ladder=tuple(
+                    int(p)
+                    for p in gpu_c.prefetch_ladder
+                    if int(p) <= int(execution_ceiling.prefetch_units)
+                ) or (0,),
+            )
         return in_c, st_c, gpu_c
 
     # ------------------------------------------------------------------
@@ -16445,7 +16741,7 @@ def _r55_active_gpu_decide_single(
         # REWORK-2: producer memory depends on the TRIAL worker count, so the
         # initial pair is not conclusive. Probe the declared worker ladder
         # before any refusal; otherwise a valid 1-worker plan is lost.
-        for _g in _r55_worker_ladder(int(base["gauge_workers"])):
+        for _g in _r55_fact_gauge_ladder(base):
             for _c in _r55_worker_ladder(int(base["cache_workers"])):
                 _trial = dict(base)
                 _trial["gauge_workers"] = int(_g)
@@ -16498,7 +16794,7 @@ def _r55_active_gpu_decide_single(
     inmem_context = None
     stream_context = None
     gpu_context = None
-    for gauge in _r55_worker_ladder(int(base["gauge_workers"])):
+    for gauge in _r55_fact_gauge_ladder(base):
         for cache in _r55_worker_ladder(int(base["cache_workers"])):
             trial = _r55_trial_with_workers(base, gauge, cache)
             requests = _r55_active_phase_requests(trial)
@@ -16702,6 +16998,9 @@ def _r55_active_gpu_decide(
     restored_gauge_resident_bytes=None,
     percell_enabled=False,
     percell_frozen=None,
+    cell_gauge_mode=None,
+    facts_override=None,
+    execution_ceiling=None,
 ):
     """ACTIVE GPU decision entry point.
 
@@ -16728,6 +17027,9 @@ def _r55_active_gpu_decide(
             max_gpu_tile=max_gpu_tile,
             gauge_restored=gauge_restored,
             restored_gauge_resident_bytes=restored_gauge_resident_bytes,
+            cell_gauge_mode=cell_gauge_mode,
+            facts_override=facts_override,
+            execution_ceiling=execution_ceiling,
         )
 
     active_cells = [
@@ -16802,6 +17104,8 @@ def _r55_active_gpu_decide(
             max_gpu_tile=_frozen_ref_cap,
             gauge_restored=gauge_restored,
             restored_gauge_resident_bytes=restored_gauge_resident_bytes,
+            cell_gauge_mode=cell_gauge_mode,
+            execution_ceiling=execution_ceiling,
         )
         if int(single.mapping["gpu_streaming_tile"]) > int(ref_entry.tile_px):
             raise ValueError(
@@ -16851,6 +17155,8 @@ def _r55_active_gpu_decide(
             max_gpu_tile=max_gpu_tile,
             gauge_restored=gauge_restored,
             restored_gauge_resident_bytes=restored_gauge_resident_bytes,
+            cell_gauge_mode=cell_gauge_mode,
+            execution_ceiling=execution_ceiling,
         )
 
     single = _single_for(provisional)
@@ -16870,17 +17176,12 @@ def _r55_active_gpu_decide(
         _resident_by_cell = {}
         for _cell in cells:
             _px = int(_cell.patch_area_px)
-            _cache_fp = int(zpar.cache_footprint_bytes(_px))
             _owner_by_cell[_cell.cell_id] = int(
-                max(
-                    int(
-                        rcontract.cache_per_cell_bytes(
-                            rcontract.PROCESS_BASELINE_BYTES,
-                            _cache_workers,
-                            _cache_fp,
-                        )
-                    ),
-                    2 * _px * (3 * 4 + 1),
+                _producer_owner_bytes(
+                    _px,
+                    3,
+                    _cache_workers,
+                    cell_gauge_mode=single.facts.get("cell_gauge_mode"),
                 )
             )
             _unit_cache = int(
@@ -17987,11 +18288,18 @@ def _r55_active_apply(
             "rebound plan budget does not equal (factor*raw)//den: "
             f"{bound_budget} != ({bound_fnum}*{bound_raw})//{bound_fden}"
         )
-    cache_per_cell = int(rcontract.cache_per_cell_bytes(
-        rcontract.PROCESS_BASELINE_BYTES,
-        workers,
-        int(bundle.cache_worker_footprint_bytes),
-    ))
+    # PLAN/ADMIT/LAUNCH must price the same sequential producer owner as RUN:
+    # max(actual cache-owner footprint, effective per-cell gauge workspace).
+    # Recompute it for THIS mapped worker rung so a launch shrink lowers the
+    # cache side honestly while auto->per_cell can never retain cache-only RAM.
+    cache_per_cell = int(
+        _producer_owner_bytes(
+            int(facts.get("worst_patch_px") or 1),
+            int(facts.get("channels") or 3),
+            int(workers),
+            cell_gauge_mode=facts.get("cell_gauge_mode"),
+        )
+    )
     if external_class:
         # ZM-EXTERNAL-PHASE-BUDGET rework-1: the external envelope is NET and
         # INCREMENTAL. Its budget derives from the CURRENT NET ``available``
@@ -23721,6 +24029,9 @@ def _run_single(
                     ),
                     percell_enabled=_r55_gpu_percell_enabled,
                     percell_frozen=_frozen_percell_plan,
+                    cell_gauge_mode=getattr(
+                        science_config, "cell_gauge_mode", None
+                    ),
                 )
                 _admitted = _r55_active_gpu_admit(
                     initial_bundle=initial_bundle,
@@ -24171,6 +24482,9 @@ def _run_single(
                         _resume_gauge_resident_bytes
                     ),
                     gauge_credit=_gauge_credit_session,
+                    cell_gauge_mode=getattr(
+                        science_config, "cell_gauge_mode", None
+                    ),
                 )
                 outcome = _r55_active_admit(
                     initial_bundle=bundle,
@@ -24821,6 +25135,180 @@ def _run_single(
         )
         _emit(_percell_msg, callback=progress_callback)
         _log_line(_percell_msg)
+
+    # ZM-PER-CELL-GAUGE-PARALLEL rework-2: ACTIVE was necessarily preflighted
+    # before the global gauge, while ``auto`` was still unresolved.  The frozen
+    # verdict above is therefore a new execution fact.  Rebuild the COMPLETE
+    # decision (facts, contexts, candidates, plan set and applied envelope) and
+    # admit it before any Cell worker can start.  Reusing the pre-gauge context
+    # with only ``facts["cell_gauge_mode"]`` changed would leave auto->per_cell
+    # under the cache-only producer price.
+    if (
+        requested_cell_gauge_mode == zphot.CELL_GAUGE_MODE_AUTO
+        and scheduler_mode == zsched.MODE_ACTIVE
+        and (
+            _r55_active_decision is not None
+            or _r55_active_gpu_decision is not None
+        )
+    ):
+        _post_auto_mode = zphot.resolve_cell_gauge_mode(
+            getattr(science_config, "cell_gauge_mode", None)
+        )
+        _post_auto_old_candidate = _r55_active_candidate
+        _post_auto_old_mapping = dict(_r55_active_mapping)
+        try:
+            if _r55_active_gpu_decision is not None:
+                _post_auto_old_decision = _r55_active_gpu_decision
+                _post_auto_old_percell = getattr(
+                    _post_auto_old_decision, "percell_plan", None
+                )
+                _post_auto_decision = _r55_active_gpu_decide(
+                    bundle=_r55_active_bundle,
+                    cell_ctxs=_r55_active_bundle.cell_ctxs,
+                    canvas=canvas,
+                    halo_px=halo_px,
+                    cache_root=cache_root,
+                    output_dir=output_dir,
+                    frame_ids=_r55_frame_ids,
+                    gpu_probe=gpu_ctx,
+                    readiness=_r55_readiness,
+                    # The post-gauge authority may only shrink the tile that
+                    # survived preflight; recovered VRAM cannot buy growth.
+                    max_gpu_tile=int(
+                        _post_auto_old_mapping["gpu_streaming_tile"]
+                    ),
+                    gauge_restored=_resume_gauge_restored,
+                    restored_gauge_resident_bytes=(
+                        _resume_gauge_resident_bytes
+                    ),
+                    percell_enabled=bool(_post_auto_old_percell is not None),
+                    percell_frozen=None,
+                    cell_gauge_mode=_post_auto_mode,
+                    # Whole-run GPU decisions can preserve the already-paid
+                    # global-gauge/credit facts while rebuilding every
+                    # post-gauge context.  Experimental per-Cell GPU plans must
+                    # be rebuilt from their real Cells because their owner map
+                    # itself changes with the effective mode.
+                    facts_override=(
+                        None
+                        if _post_auto_old_percell is not None
+                        else _post_auto_old_decision.facts
+                    ),
+                    execution_ceiling=_post_auto_old_candidate,
+                )
+                (
+                    _post_auto_bundle,
+                    _post_auto_candidate,
+                    _post_auto_mapping,
+                    _post_auto_adm,
+                    _post_auto_trail,
+                ) = _r55_active_gpu_admit(
+                    initial_bundle=_r55_active_bundle,
+                    decision=_post_auto_decision,
+                )
+                zsched.assert_joint_shrink_only(
+                    _post_auto_old_candidate, _post_auto_candidate
+                )
+                if _post_auto_old_percell is not None:
+                    _old_tiles = {
+                        str(entry.cell_id): int(entry.tile_px)
+                        for entry in _post_auto_old_percell.entries
+                    }
+                    for _entry in _post_auto_decision.percell_plan.entries:
+                        if int(_entry.tile_px) > int(_old_tiles[_entry.cell_id]):
+                            raise zsched.GrowthRejected(
+                                "post-auto per-Cell GPU tile grew for "
+                                f"{_entry.cell_id}: {_old_tiles[_entry.cell_id]} "
+                                f"-> {_entry.tile_px}"
+                            )
+                _r55_active_gpu_decision = _post_auto_decision
+            else:
+                _post_auto_old_decision = _r55_active_decision
+                _post_auto_decision = _r55_active_decide(
+                    bundle=_r55_active_bundle,
+                    cell_ctxs=_r55_active_bundle.cell_ctxs,
+                    canvas=canvas,
+                    halo_px=halo_px,
+                    cache_root=cache_root,
+                    output_dir=output_dir,
+                    frame_ids=_r55_frame_ids,
+                    gauge_restored=_resume_gauge_restored,
+                    restored_gauge_resident_bytes=(
+                        _resume_gauge_resident_bytes
+                    ),
+                    gauge_credit=None,
+                    cell_gauge_mode=_post_auto_mode,
+                    facts_override=_post_auto_old_decision.facts,
+                )
+                _post_auto_decision = _r55_cap_post_auto_cpu_decision(
+                    _post_auto_decision, _post_auto_old_candidate
+                )
+                (
+                    _post_auto_bundle,
+                    _post_auto_candidate,
+                    _post_auto_mapping,
+                    _post_auto_adm,
+                    _post_auto_trail,
+                ) = _r55_active_admit(
+                    initial_bundle=_r55_active_bundle,
+                    decision=_post_auto_decision,
+                )
+                zsched.assert_shrink_only(
+                    _post_auto_old_candidate, _post_auto_candidate
+                )
+                _r55_active_decision = _post_auto_decision
+            _post_auto_owner = _r55_validate_effective_active_authority(
+                _post_auto_decision, _post_auto_mode
+            )
+        except (
+            _R55GpuFallback,
+            _R55GpuRefused,
+            zsched.SchedulerError,
+            rcontract.RamContractError,
+            ValueError,
+        ) as _post_auto_exc:
+            _emit(
+                "ZeGrid: post-auto ACTIVE authority REFUSED before the stack — "
+                f"effective_mode={_post_auto_mode}: {_post_auto_exc}",
+                lvl="ERROR", callback=progress_callback,
+            )
+            raise RuntimeError(
+                "post-auto ACTIVE authority refused before any Cell worker: "
+                f"effective_mode={_post_auto_mode}: {_post_auto_exc}"
+            ) from _post_auto_exc
+        _r55_active_bundle = _post_auto_bundle
+        _r55_active_candidate = _post_auto_candidate
+        _r55_active_mapping = _post_auto_mapping
+        _r55_active_adm = _post_auto_adm
+        _r55_active_preflight_adm = _post_auto_adm
+        _r55_active_preflight_trail = (
+            list(_r55_active_preflight_trail)
+            + [
+                {
+                    "at": "post_auto_resolution",
+                    "requested": zphot.CELL_GAUGE_MODE_AUTO,
+                    "effective": str(_post_auto_mode),
+                    "from": zsched.active_candidate_tuple(
+                        _post_auto_old_candidate,
+                        allow_gpu=(_r55_active_gpu_decision is not None),
+                    ),
+                    "to": zsched.active_candidate_tuple(
+                        _post_auto_candidate,
+                        allow_gpu=(_r55_active_gpu_decision is not None),
+                    ),
+                }
+            ]
+            + list(_post_auto_trail)
+        )
+        _r55_active_trail = list(_r55_active_preflight_trail)
+        _emit(
+            "ZeGrid: post-auto ACTIVE authority ADMITTED before the stack — "
+            f"effective_mode={_post_auto_mode} "
+            f"producer_owner={int(_post_auto_owner)} B "
+            f"units_in_flight={_post_auto_mapping['units_in_flight']} "
+            f"workers_per_unit={_post_auto_mapping['workers_per_unit']}",
+            callback=progress_callback,
+        )
 
     # ------------------------------------------------------------------
     # ZM-ZEGRID-R41-B — ADMISSION PHASE. A FRESH raw observation is taken for
@@ -26732,6 +27220,9 @@ def _run_single(
                     restored_gauge_resident_bytes=(
                         _resume_gauge_resident_bytes
                     ),
+                    cell_gauge_mode=getattr(
+                        science_config, "cell_gauge_mode", None
+                    ),
                 )
                 (
                     _bnd, _cand, _map, _adm2, _trail2,
@@ -28324,15 +28815,14 @@ def _run_single(
             else:
                 # Runtime per-Cell credit: the EFFECTIVE pool count of THAT Cell.
                 workers_for_price = int(_cache_workers_for_cell(cell_id))
-            value = max(
-                int(
-                    rcontract.cache_per_cell_bytes(
-                        int(rcontract.PROCESS_BASELINE_BYTES),
-                        int(workers_for_price),
-                        int(zpar.cache_footprint_bytes(int(px))),
-                    )
-                ),
-                2 * int(px) * (int(_channels) * 4 + 1),
+            _runtime_gauge_mode = getattr(_STACK_CONFIG, "cell_gauge_mode", None)
+            if _runtime_gauge_mode is None:
+                _runtime_gauge_mode = gpu_decision.facts.get("cell_gauge_mode")
+            value = _producer_owner_bytes(
+                int(px),
+                int(_channels),
+                int(workers_for_price),
+                cell_gauge_mode=_runtime_gauge_mode,
             )
             return int(max(1, value))
 
@@ -30757,28 +31247,31 @@ def _run_single(
                 "channels": int(
                     getattr(_state["decision"], "facts", {}).get("channels") or 3
                 ),
+                "cell_gauge_mode": (
+                    getattr(_state["decision"], "facts", {}).get(
+                        "cell_gauge_mode"
+                    )
+                    or getattr(_STACK_CONFIG, "cell_gauge_mode", None)
+                ),
             }
 
         def _cache_producer_owner(worker_count: int, facts) -> int:
             """The producer phase credit for ``worker_count`` cache workers.
 
-            EXACTLY the PLAN/APPLY expression (``concurrent_producer_bytes`` =
-            max(cache per-cell bytes, Cell-normalization working set)), evaluated
-            for another worker count. Never an interpolation and never raised
-            above the admitted ceiling by the caller.
+            EXACTLY the shared PLAN/ADMIT/RUN producer-owner expression
+            (:func:`_producer_owner_bytes`), evaluated for another worker count.
+            Never an interpolation and never raised above the admitted ceiling
+            by the caller.
             """
             worst_px = int(facts.get("worst_patch_px") or 1)
-            cache_owner = int(
-                rcontract.cache_per_cell_bytes(
-                    int(rcontract.PROCESS_BASELINE_BYTES),
+            return int(
+                _producer_owner_bytes(
+                    int(worst_px),
+                    int(facts.get("channels") or 3),
                     int(worker_count),
-                    int(zpar.cache_footprint_bytes(int(worst_px))),
+                    cell_gauge_mode=facts.get("cell_gauge_mode"),
                 )
             )
-            norm_workspace = 2 * int(worst_px) * (
-                int(facts.get("channels") or 3) * 4 + 1
-            )
-            return int(max(int(cache_owner), int(norm_workspace)))
 
         def _rebuild_for_retry(
             cell_id: str,
@@ -33300,6 +33793,9 @@ def _run_single(
                 gauge_restored=_resume_gauge_restored,
                 restored_gauge_resident_bytes=(
                     _resume_gauge_resident_bytes
+                ),
+                cell_gauge_mode=getattr(
+                    science_config, "cell_gauge_mode", None
                 ),
             )
             (

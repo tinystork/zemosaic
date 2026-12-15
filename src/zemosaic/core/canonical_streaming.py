@@ -69,11 +69,14 @@ Scope / non-goals
 
 from __future__ import annotations
 
+import os
 import queue
 import sys
 import threading
 import time
 import warnings
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -120,6 +123,8 @@ __all__ = [
     "InMemoryCanonicalProvider",
     "FixedNormalization",
     "compute_fixed_normalization",
+    "compute_provider_valid_counts",
+    "resolve_gauge_workers",
     "subset_fixed_normalization",
     "run_canonical_stack_streaming",
 ]
@@ -975,7 +980,108 @@ def _validate_rejection_sink(sink, n: int, h: int, w: int, c: int) -> None:
 # Phase 1 — per-frame statistics via reused stage functions (<= 2 frames resident)
 # ---------------------------------------------------------------------------
 
-def _phase1(provider: CanonicalFrameProvider, request: CanonicalStackRequest) -> _Phase1:
+def resolve_gauge_workers(workers) -> int:
+    """Resolve the effective per-cell phase-1 worker count (bounded, adaptive).
+
+    The caller supplies an already-adaptive cap (the existing planner's per-cell
+    cache worker budget in production). This helper only hard-clamps it to a
+    valid range and to the host CPU count so a bad explicit value can never
+    oversubscribe. ``1`` is the historical serial path.
+    """
+    if workers is None or isinstance(workers, bool):
+        return 1
+    try:
+        requested = int(workers)
+    except (TypeError, ValueError):
+        return 1
+    if requested < 1:
+        requested = 1
+    cpu = int(os.cpu_count() or 1)
+    return max(1, min(requested, max(1, cpu)))
+
+
+_resolve_gauge_workers = resolve_gauge_workers
+
+
+def _run_provider_frame_tasks(provider, indices, task_fn, workers):
+    """Read provider frames sequentially, compute per-frame tasks concurrently.
+
+    Provider safety: ONLY the calling thread ever calls ``provider.get_raw_frame``
+    and it does so in deterministic ``indices`` order. Worker threads receive the
+    already-read ``(raw, support)`` pair and never touch the provider (the
+    documented single-reader provider contract is preserved by construction).
+
+    Boundedness: at most ``workers`` tasks / frame pairs are in flight at once.
+    Tasks are drained in submission (original index) order, so an exception is
+    raised for the earliest failing frame index, matching the serial loop.
+    Results are small scalar/metadata objects indexed by frame; no pixel arrays
+    are returned or retained beyond the bounded in-flight window.
+    """
+    pending = deque()
+    results = {}
+    executor = ThreadPoolExecutor(
+        max_workers=int(workers), thread_name_prefix="zm-gauge"
+    )
+    try:
+        def _collect_one():
+            idx, future = pending.popleft()
+            try:
+                results[idx] = future.result()
+            except BaseException:
+                for _pending_idx, pending_future in pending:
+                    pending_future.cancel()
+                raise
+
+        for idx in indices:
+            if len(pending) >= int(workers):
+                _collect_one()
+            raw, sup = provider.get_raw_frame(idx)
+            future = executor.submit(task_fn, idx, raw, sup)
+            pending.append((idx, future))
+        while pending:
+            _collect_one()
+    except BaseException:
+        for _pending_idx, pending_future in pending:
+            pending_future.cancel()
+        raise
+    finally:
+        executor.shutdown(wait=True, cancel_futures=False)
+    return results
+
+
+def compute_provider_valid_counts(provider, *, workers: int = 1) -> np.ndarray:
+    """One per-frame valid-support count pass over the provider's domain.
+
+    Reads every provider frame exactly once, in frame-index order, in the calling
+    thread. With ``workers > 1`` the count arithmetic for already-read owned
+    frames runs on a bounded worker pool. Returned counts are identical to the
+    historical serial loop.
+    """
+    n = int(provider.n_frames)
+    counts = np.zeros(n, dtype=np.int64)
+    w = _resolve_gauge_workers(workers)
+    if w <= 1:
+        for i in range(n):
+            raw, sup = provider.get_raw_frame(i)
+            counts[i] = int(prepare_canonical_inputs([raw], [sup]).frame_valid_counts[0])
+        return counts
+
+    def _count_task(_i, raw, sup):
+        return int(prepare_canonical_inputs([raw], [sup]).frame_valid_counts[0])
+
+    results = _run_provider_frame_tasks(provider, range(n), _count_task, w)
+    for i in range(n):
+        counts[i] = int(results[i])
+    return counts
+
+
+def _phase1(
+    provider: CanonicalFrameProvider,
+    request: CanonicalStackRequest,
+    *,
+    workers: int = 1,
+    valid_counts: np.ndarray | None = None,
+) -> _Phase1:
     n = provider.n_frames
     h = provider.height
     w = provider.width
@@ -983,13 +1089,19 @@ def _phase1(provider: CanonicalFrameProvider, request: CanonicalStackRequest) ->
 
     norm_token = _resolve_method_token(request.normalization, _NORM_METHODS, "normalization")
     weight_token = _resolve_method_token(request.weighting, _WEIGHT_METHODS, "weighting")
+    effective_workers = _resolve_gauge_workers(workers)
 
     # --- 1a: per-frame valid counts (reuse prepare_canonical_inputs on 1 frame) ---
-    counts = np.zeros(n, dtype=np.int64)
-    for i in range(n):
-        raw, sup = provider.get_raw_frame(i)
-        b = prepare_canonical_inputs([raw], [sup])
-        counts[i] = int(b.frame_valid_counts[0])
+    # A caller (per-cell gauge) may pass the counts it already computed for
+    # reference selection: consume THAT SAME array once, never recompute.
+    if valid_counts is None:
+        counts = compute_provider_valid_counts(provider, workers=effective_workers)
+    else:
+        counts = np.asarray(valid_counts, dtype=np.int64)
+        if counts.shape != (n,):
+            raise CanonicalStackValidationError(
+                f"valid_counts shape {counts.shape} != expected ({n},)"
+            )
 
     # --- 1b: reference selection (reuse select_canonical_reference) ---
     probe = CanonicalInputBatch(
@@ -1031,32 +1143,89 @@ def _phase1(provider: CanonicalFrameProvider, request: CanonicalStackRequest) ->
         noise_sigma[ref_idx] = ref_weight.noise_sigma[0]
         fwhm[ref_idx] = ref_weight.fwhm[0]
 
-    for i in range(n):
-        if i == ref_idx:
-            continue
-        raw, sup = provider.get_raw_frame(i)
-        batch2 = prepare_canonical_inputs([ref_raw, raw], [ref_sup, sup])
-        norm2 = normalize_canonical_images(batch2, norm_token, reference_index=0)
+    order = [i for i in range(n) if i != ref_idx]
+    if effective_workers <= 1:
+        # Historical serial per-frame path: unchanged loop and ordering.
+        for i in order:
+            raw, sup = provider.get_raw_frame(i)
+            batch2 = prepare_canonical_inputs([ref_raw, raw], [ref_sup, sup])
+            norm2 = normalize_canonical_images(batch2, norm_token, reference_index=0)
 
-        coefficients[i] = norm2.coefficients[1]
-        norm_active[i] = bool(norm2.active_frames[1])
-        for e in norm2.exclusions:
-            if e.index == 1:
-                norm_exclusions.append(
-                    FrameExclusion(index=i, stage=e.stage, reason=e.reason, detail=e.detail)
-                )
+            coefficients[i] = norm2.coefficients[1]
+            norm_active[i] = bool(norm2.active_frames[1])
+            for e in norm2.exclusions:
+                if e.index == 1:
+                    norm_exclusions.append(
+                        FrameExclusion(index=i, stage=e.stage, reason=e.reason, detail=e.detail)
+                    )
 
-        if weight_token != "none" and norm_active[i]:
-            weight2 = compute_canonical_quality_weights(norm2, weight_token)
-            raw_weights[i] = weight2.raw_weights[1]
-            noise_sigma[i] = weight2.noise_sigma[1]
-            fwhm[i] = weight2.fwhm[1]
-            if not bool(weight2.active_frames[1]):
-                for e in weight2.exclusions:
-                    if e.index == 1 and e.stage == "weighting":
-                        weight_exclusions.append(
-                            FrameExclusion(index=i, stage=e.stage, reason=e.reason, detail=e.detail)
-                        )
+            if weight_token != "none" and norm_active[i]:
+                weight2 = compute_canonical_quality_weights(norm2, weight_token)
+                raw_weights[i] = weight2.raw_weights[1]
+                noise_sigma[i] = weight2.noise_sigma[1]
+                fwhm[i] = weight2.fwhm[1]
+                if not bool(weight2.active_frames[1]):
+                    for e in weight2.exclusions:
+                        if e.index == 1 and e.stage == "weighting":
+                            weight_exclusions.append(
+                                FrameExclusion(
+                                    index=i, stage=e.stage, reason=e.reason, detail=e.detail
+                                )
+                            )
+    else:
+        # Bounded per-frame parallelism: provider reads stay sequential in the
+        # calling thread; the pure NumPy per-frame fit/weighting runs on workers;
+        # all output arrays/exclusions are assembled in original index order.
+        def _frame_task(i, raw, sup):
+            batch2 = prepare_canonical_inputs([ref_raw, raw], [ref_sup, sup])
+            norm2 = normalize_canonical_images(batch2, norm_token, reference_index=0)
+            frame_coeff = np.array(norm2.coefficients[1], dtype=np.float64, copy=True)
+            frame_active = bool(norm2.active_frames[1])
+            frame_norm_exclusions = tuple(
+                FrameExclusion(index=i, stage=e.stage, reason=e.reason, detail=e.detail)
+                for e in norm2.exclusions
+                if e.index == 1
+            )
+            weight_computed = False
+            frame_raw_weight = np.nan
+            frame_weight_exclusions = ()
+            if weight_token != "none" and frame_active:
+                weight2 = compute_canonical_quality_weights(norm2, weight_token)
+                weight_computed = True
+                frame_raw_weight = float(weight2.raw_weights[1])
+                if not bool(weight2.active_frames[1]):
+                    frame_weight_exclusions = tuple(
+                        FrameExclusion(index=i, stage=e.stage, reason=e.reason, detail=e.detail)
+                        for e in weight2.exclusions
+                        if e.index == 1 and e.stage == "weighting"
+                    )
+            return (
+                frame_coeff,
+                frame_active,
+                frame_norm_exclusions,
+                weight_computed,
+                frame_raw_weight,
+                frame_weight_exclusions,
+            )
+
+        results = _run_provider_frame_tasks(
+            provider, order, _frame_task, effective_workers
+        )
+        for i in order:
+            (
+                frame_coeff,
+                frame_active,
+                frame_norm_exclusions,
+                weight_computed,
+                frame_raw_weight,
+                frame_weight_exclusions,
+            ) = results[i]
+            coefficients[i] = frame_coeff
+            norm_active[i] = frame_active
+            norm_exclusions.extend(frame_norm_exclusions)
+            if weight_computed:
+                raw_weights[i] = frame_raw_weight
+            weight_exclusions.extend(frame_weight_exclusions)
 
     if weight_token == "none":
         weights[norm_active] = 1.0
@@ -1093,7 +1262,11 @@ def _phase1(provider: CanonicalFrameProvider, request: CanonicalStackRequest) ->
 
 
 def compute_fixed_normalization(
-    provider: CanonicalFrameProvider, request: CanonicalStackRequest
+    provider: CanonicalFrameProvider,
+    request: CanonicalStackRequest,
+    *,
+    workers: int = 1,
+    valid_counts: np.ndarray | None = None,
 ) -> "FixedNormalization":
     """Compute the per-frame photometric gauge of ``provider`` once.
 
@@ -1106,7 +1279,7 @@ def compute_fixed_normalization(
     patch. The coefficients are computed with the frozen canonical functions
     verbatim — no re-implementation.
     """
-    p1 = _phase1(provider, request)
+    p1 = _phase1(provider, request, workers=workers, valid_counts=valid_counts)
     return FixedNormalization(
         reference_index=int(p1.reference_index),
         coefficients=np.array(p1.coefficients, dtype=np.float64, copy=True),
