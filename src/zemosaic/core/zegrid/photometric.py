@@ -89,6 +89,7 @@ import sys
 import tempfile
 import time
 import functools
+import warnings
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
@@ -112,9 +113,12 @@ from zemosaic.core.canonical_stacking import (
     STAGE_NORMALIZATION,
     STAGE_WEIGHTING,
     CanonicalInputBatch,
+    CanonicalNormalizationResult,
     CanonicalStackFailure,
+    CanonicalStackValidationError,
     FrameExclusion,
     _compute_min_common,
+    _sky_mean_channel,
     compute_canonical_quality_weights,
     normalize_canonical_images,
     prepare_canonical_inputs,
@@ -3454,6 +3458,171 @@ def _counts_worker(task):
     }
 
 
+def _pair_prepare_normalize_sky_mean(r_crop, r_sup, rgb, geom, bounded_counts):
+    """Private pair-specialised prepare + ``sky_mean`` normalize (exact).
+
+    This is the bounded host-side equivalent of
+    ``prepare_canonical_inputs([r_crop, rgb], [r_sup, geom])`` followed by
+    ``normalize_canonical_images(batch, "sky_mean", reference_index=0)`` for
+    the global gauge pair, without materialising a second owned copy of both
+    full-frame HWC planes or the two-frame canonical/normalization copies.
+
+    All scientific decisions and reductions are unchanged:
+      * the valid masks are the same ``support & all_channels_finite`` planes
+        computed by ``prepare_canonical_inputs``;
+      * the per-channel sky offsets still come from the frozen
+        ``canonical_stacking._sky_mean_channel`` (which calls Astropy's
+        ``sigma_clipped_stats`` on the gathered common valid samples in the
+        same element order and dtype);
+      * the float64 affine transform and float32 cast use the same arithmetic
+        sequence, and the returned normalization carries the exact
+        coefficients, active flags and exclusions;
+      * ``rgb`` is an owned pair-plane that the caller does not use
+        afterwards, so its normalized float32 result is written in place
+        instead of into two successive owned copies.
+
+    ``bounded_counts`` is the known full-footprint count pair (or ``None``),
+    applied with the same ``replace(batch, frame_valid_counts=...)`` semantics
+    the pair path already used. The returned ``images``/``valid_mask`` members
+    are indexable two-frame tuples (the frozen quality-weighting function only
+    indexes them); reference values are kept as the original read-only crop,
+    whose valid-domain samples are identical.
+    """
+    h, w, c = rgb.shape
+    valid_ref = np.asarray(r_sup) & np.all(np.isfinite(r_crop), axis=-1)
+    valid_src = np.asarray(geom) & np.all(np.isfinite(rgb), axis=-1)
+    if bounded_counts is not None:
+        counts = np.asarray(bounded_counts, dtype=np.int64)
+    else:
+        counts = np.asarray(
+            [int(valid_ref.sum()), int(valid_src.sum())], dtype=np.int64
+        )
+    _t_prep_done = time.perf_counter()
+
+    # select_canonical_reference(batch, reference_index=0) semantics: the
+    # explicit reference must exist, have in-range index 0 and positive count.
+    if int(counts[0]) <= 0:
+        raise CanonicalStackValidationError(
+            "reference_index 0 has zero valid support"
+        )
+
+    active = counts > 0
+    coefficients = np.full((2, c, 2), np.nan, dtype=np.float64)
+    coefficients[0, :, :] = (1.0, 0.0)
+    exclusions = []
+    # prepare_canonical_inputs sets all pixels outside the valid mask to NaN
+    # on the owned frame; keep that exact source state before the transform.
+    rgb[~valid_src] = np.nan
+    valid_used = valid_src
+
+    if int(counts[1]) <= 0:
+        active[1] = False
+        exclusions.append(
+            FrameExclusion(
+                index=1,
+                stage=STAGE_NORMALIZATION,
+                reason=REASON_ZERO_VALID_SUPPORT,
+            )
+        )
+        rgb[...] = np.nan
+        valid_used = np.zeros((h, w), dtype=bool)
+    else:
+        common = valid_ref & valid_src
+        common_count = int(common.sum())
+        min_common = _compute_min_common(int(counts[0]), int(counts[1]))
+        if common_count < min_common:
+            active[1] = False
+            exclusions.append(
+                FrameExclusion(
+                    index=1,
+                    stage=STAGE_NORMALIZATION,
+                    reason=REASON_INSUFFICIENT_COMMON,
+                    detail=f"common={common_count} < min_common={min_common}",
+                )
+            )
+            rgb[...] = np.nan
+            valid_used = np.zeros((h, w), dtype=bool)
+        else:
+            per_channel = []
+            failed_reason = None
+            for ch in range(c):
+                # Frozen statistical seam: same gathered common samples,
+                # element order and float64 conversion before Astropy's
+                # sigma_clipped_stats; call order is unchanged.
+                offset, reason = _sky_mean_channel(
+                    r_crop[:, :, ch], rgb[:, :, ch], common
+                )
+                if reason is not None:
+                    failed_reason = reason
+                    break
+                per_channel.append((1.0, offset))
+            if failed_reason is not None:
+                active[1] = False
+                exclusions.append(
+                    FrameExclusion(
+                        index=1,
+                        stage=STAGE_NORMALIZATION,
+                        reason=failed_reason,
+                    )
+                )
+                coefficients[1, :, :] = np.nan
+                rgb[...] = np.nan
+                valid_used = np.zeros((h, w), dtype=bool)
+            else:
+                work64 = np.empty((h, w), dtype=np.float64)
+                try:
+                    for ch in range(c):
+                        a, b = per_channel[ch]
+                        coefficients[1, ch, :] = (a, b)
+                        np.copyto(work64, rgb[:, :, ch])
+                        # Same two float64 operations as a * work64 + b, in
+                        # place to avoid a second full float64 temporary.
+                        work64 *= a
+                        work64 += b
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore", RuntimeWarning)
+                            rgb[:, :, ch] = work64.astype(np.float32)
+                    prior_valid = valid_src
+                    finite_all = np.all(np.isfinite(rgb), axis=-1)
+                    post_valid = prior_valid & finite_all
+                    rgb[~post_valid] = np.nan
+                    if not post_valid.any():
+                        active[1] = False
+                        exclusions.append(
+                            FrameExclusion(
+                                index=1,
+                                stage=STAGE_NORMALIZATION,
+                                reason=REASON_NONFINITE_NORMALIZED_OUTPUT,
+                            )
+                        )
+                        rgb[...] = np.nan
+                        coefficients[1, :, :] = np.nan
+                        valid_used = np.zeros((h, w), dtype=bool)
+                    else:
+                        valid_used = post_valid
+                finally:
+                    del work64
+
+    norm = CanonicalNormalizationResult(
+        images=(r_crop, rgb),
+        valid_mask=(valid_ref, valid_used),
+        active_frames=active,
+        reference_index=0,
+        requested_method="sky_mean",
+        effective_method="sky_mean",
+        coefficients=coefficients,
+        exclusions=tuple(exclusions),
+        original_mono=False,
+        n_frames=2,
+        height=int(h),
+        width=int(w),
+        channels=int(c),
+        original_ndim=3,
+        original_shape=(int(h), int(w), int(c)),
+    )
+    return norm, _t_prep_done
+
+
 def _pair_worker(task):
     zxe.reset_reproject_path_stats()
     (
@@ -3750,20 +3919,58 @@ def _pair_worker(task):
             "cpu_route": _cpu_block,
         }
     y0, y1, x0, x1 = bbox
-    r_crop = np.ascontiguousarray(_GAUGE_R_FULL[y0:y1, x0:x1])
+    r_crop_view = _GAUGE_R_FULL[y0:y1, x0:x1]
     r_sup = _GAUGE_R_SUP[y0:y1, x0:x1]
 
-    batch2 = prepare_canonical_inputs([r_crop, rgb], [r_sup, geom])
-    if bounded_counts is not None:
-        # ZM-ZEGRID-R32a bounded path: the crop is frame i's OWN bbox (a subset
-        # of the union), but the FROZEN min_common gate must keep the KNOWN full
-        # valid counts from the counts pass (the union trick did this implicitly).
-        batch2 = replace(
-            batch2, frame_valid_counts=np.asarray(bounded_counts, dtype=np.int64)
+    # Bounded exact host-side pair post-processing: when the active tokens are
+    # the gauge's sky_mean + noise_variance pair, reuse the already-owned
+    # float32 source plane and read the reference crop in place instead of
+    # building two successive owned copies of both full-frame HWC planes. The
+    # frozen reductions/quality weighting are still called unchanged.
+    _pair_fast_ok = (
+        isinstance(norm_token, str)
+        and norm_token.strip().lower() == "sky_mean"
+        and isinstance(weight_token, str)
+        and weight_token.strip().lower() == "noise_variance"
+        and isinstance(rgb, np.ndarray)
+        and isinstance(r_crop_view, np.ndarray)
+        and rgb.dtype == np.float32
+        and r_crop_view.dtype == np.float32
+        and rgb.ndim == 3
+        and r_crop_view.ndim == 3
+        and rgb.shape == r_crop_view.shape
+        and rgb.shape[0] > 0
+        and rgb.shape[1] > 0
+        and rgb.shape[2] in (1, 3)
+        and bool(rgb.flags.writeable)
+        and bool(rgb.flags.c_contiguous)
+        and isinstance(r_sup, np.ndarray)
+        and isinstance(geom, np.ndarray)
+        and r_sup.dtype == np.bool_
+        and geom.dtype == np.bool_
+        and r_sup.ndim == 2
+        and geom.ndim == 2
+        and r_sup.shape == rgb.shape[:2]
+        and geom.shape == rgb.shape[:2]
+    )
+    if _pair_fast_ok:
+        norm2, t3 = _pair_prepare_normalize_sky_mean(
+            r_crop_view, r_sup, rgb, geom, bounded_counts
         )
-    t3 = time.perf_counter()
-    norm2 = normalize_canonical_images(batch2, norm_token, reference_index=0)
-    t4 = time.perf_counter()
+        t4 = time.perf_counter()
+    else:
+        r_crop = np.ascontiguousarray(r_crop_view)
+        batch2 = prepare_canonical_inputs([r_crop, rgb], [r_sup, geom])
+        if bounded_counts is not None:
+            # ZM-ZEGRID-R32a bounded path: the crop is frame i's OWN bbox (a subset
+            # of the union), but the FROZEN min_common gate must keep the KNOWN full
+            # valid counts from the counts pass (the union trick did this implicitly).
+            batch2 = replace(
+                batch2, frame_valid_counts=np.asarray(bounded_counts, dtype=np.int64)
+            )
+        t3 = time.perf_counter()
+        norm2 = normalize_canonical_images(batch2, norm_token, reference_index=0)
+        t4 = time.perf_counter()
 
     norm_exc = []
     for e in norm2.exclusions:
