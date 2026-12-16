@@ -3285,3 +3285,488 @@ def test_wiring_real_bundle_gpu_admitted_and_declined_bounds(
     _assert_consistent(
         bundle_declined, int(contract_declined["host_peak_bytes"])
     )
+
+
+# ---------------------------------------------------------------------------
+# ZM-M45 A1-WIRING rework-2 — real ACTIVE ingress / GUI backend control
+# ---------------------------------------------------------------------------
+
+class _IngressCaptureStop(Exception):
+    """Test-only sentinel raised after capturing the real admitted seam."""
+
+
+def _active_ingress_fixture(
+    tmp_path, monkeypatch, *, n=150, h=24, w=24, c=3, halo=8,
+    vram_free=80 * 1024 ** 2, storage_effective="dense",
+    fallback_count=0,
+):
+    import zemosaic.zemosaic_zegrid_mode as zz
+    from zemosaic.core.zegrid import gpu_readiness as zgr
+    from zemosaic.core.zegrid import run_resume as zres
+    from zemosaic.core.zegrid import scheduler as zsched
+    from zemosaic.core.zegrid import storage_profile as zsp
+
+    REAL_FLOORS = zal.ScientificFloors
+    monkeypatch.setattr(
+        zal, "ScientificFloors",
+        lambda **_kw: REAL_FLOORS(
+            min_patch_area_px=1, min_contributors=1,
+            max_halo_overhead=1e9,
+        ),
+    )
+
+    class _HugeInmem:
+        def predict_bound_bytes(self, n_, area):
+            return 1 << 40
+
+        def predict_peak_bytes(self, n_, area):
+            return 1 << 40
+
+    monkeypatch.setattr(zal, "FITTED_MEMORY_MODEL", _HugeInmem())
+    monkeypatch.setattr(
+        zz, "_estimate_streaming_bytes",
+        lambda n_, hw, tile=zz.STREAM_TILE_SIZE, channels=3, **_kw: max(
+            1, int(tile)
+        ) * 1_000_000,
+    )
+    monkeypatch.setattr(zpar, "_PER_WORKER_BASELINE_BYTES", 0)
+    monkeypatch.setattr(rcontract, "PROCESS_BASELINE_BYTES", 0)
+    monkeypatch.setattr(zpar, "_CACHE_PER_WORKER_FOOTPRINT_BYTES", 0)
+    monkeypatch.setattr(zpar, "cache_footprint_bytes", lambda px: 0)
+    monkeypatch.setattr(zpar, "gauge_footprint_bytes", lambda px: 0)
+    monkeypatch.setattr(zz.os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(
+        zz, "available_memory_bytes", lambda: 4 * 1024 ** 3
+    )
+    _eff_profile = (
+        zsp.STORAGE_PROFILE_BOUNDED
+        if str(storage_effective) == "bounded"
+        else zsp.STORAGE_PROFILE_DENSE
+    )
+    monkeypatch.setattr(zz, "_STORAGE_REQUESTED", zsp.STORAGE_PROFILE_AUTO)
+    monkeypatch.setattr(zz, "_STORAGE_EFFECTIVE", _eff_profile)
+    monkeypatch.setattr(zz, "_STORAGE_FALLBACK_COUNT", int(fallback_count))
+    monkeypatch.setattr(zz, "_STORAGE_TRANSITIONS", [])
+    monkeypatch.setattr(zz, "_STORAGE_DENSE_REFUSAL", None)
+    monkeypatch.setattr(
+        zz, "_STACK_STORAGE_PROFILE", _eff_profile
+    )
+    monkeypatch.delenv(zz._TILE_CHECKPOINT_ENV, raising=False)
+    monkeypatch.setattr(
+        zz.zgr, "probe_gpu_readiness_safe",
+        lambda *a, **k: types.SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        zz, "_restored_gauge_resident_bytes", lambda gauge: 1024
+    )
+    monkeypatch.setattr(
+        zz.zart, "precheck_gauge_import", lambda *a, **k: None
+    )
+
+    def _make_tan_header():
+        from astropy.wcs import WCS
+
+        wcs = WCS(naxis=2)
+        wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        wcs.wcs.crval = [10.0, 30.0]
+        wcs.wcs.crpix = [w / 2.0, h / 2.0]
+        wcs.wcs.cd = np.array([[-0.001, 0.0], [0.0, 0.001]])
+        wcs.array_shape = (h, w)
+        return wcs.to_header(relax=True).tostring()
+
+    header = _make_tan_header()
+    descs = [
+        zg.FrameDescriptor(
+            frame_id=zg.FrameId(f"f{i:05d}.fits"),
+            source_path=str(tmp_path / "in" / f"f{i:05d}.fits"),
+            shape_hw=(h, w),
+            wcs_header=header,
+            header_sha256="",
+            instrument="",
+        )
+        for i in range(int(n))
+    ]
+    rows = [
+        {
+            "frame_id": f"f{i:05d}.fits",
+            "content_sha256": f"{i + 1:064x}",
+            "nbytes": 16,
+            "order": int(i),
+            "role": "light",
+        }
+        for i in range(int(n))
+    ]
+
+    def _import_gauge(*args, **kwargs):
+        return (
+            types.SimpleNamespace(name="synthetic-imported-gauge"),
+            [str(d.frame_id.logical_path) for d in descs],
+            str(descs[0].frame_id.logical_path),
+            {
+                "gauge_path": "synthetic-gauge.json",
+                "origin_run_id": "synthetic-origin",
+                "gauge_sha256": "a" * 64,
+                "artifact_sha256": "b" * 64,
+            },
+        )
+
+    monkeypatch.setattr(zz.zart, "import_gauge_artifact", _import_gauge)
+    monkeypatch.setattr(
+        zz, "_build_frame_descriptors",
+        lambda frames_info, input_folder, progress_callback, *, sip_mode="keep": (
+            list(descs), []
+        ),
+    )
+    monkeypatch.setattr(
+        zz, "_r55_frame_input_rows", lambda ds: [dict(row) for row in rows]
+    )
+
+    science_config = types.SimpleNamespace(
+        normalization="none", weighting="none",
+        rejection="winsorized_sigma_clip", combine="median",
+        reference_index=0, taper="footprint", taper_px=1.0,
+        taper_floor=0.0, backend="gpu", equalize_rgb=False,
+        sigma_low=3.0, sigma_high=3.0,
+        winsor_limit_low=0.2, winsor_limit_high=0.2, max_iters=1,
+        cell_gauge_mode="global",
+    )
+    zconfig = types.SimpleNamespace(
+        temporary_work_dir="",
+        zegrid_gauge_counts_decoupling=False,
+    )
+    free = int(vram_free)
+    total = max(int(free), 128 * 1024 ** 2)
+    policy = zgr.VramPolicy()
+    budget = int(
+        policy.candidate(free, policy.initial_percent).budget_bytes
+    )
+    gpu_context = {
+        "requested": True,
+        "available": True,
+        "effective": True,
+        "device": "synthetic-gpu",
+        "cupy_version": "synthetic",
+        "vram_total_bytes": int(total),
+        "vram_free_bytes": int(free),
+        "vram_budget_bytes": int(budget),
+        "fallback_reason": None,
+    }
+    gauge_import = {
+        "gauge_path": "synthetic-gauge.json",
+        "origin_run_json": {"schema": "synthetic-origin"},
+        "origin_run_json_path": "synthetic-run.json",
+    }
+    logs: list = []
+
+    def _callback(*args, **kwargs):
+        if args:
+            logs.append(str(args[0]))
+
+    def _run(out_dir=None):
+        del logs[:]
+        out = tmp_path / "out" if out_dir is None else Path(out_dir)
+        return zz._run_single(
+            [None] * int(n),
+            str(tmp_path / "in"),
+            str(out),
+            progress_callback=_callback,
+            science_config=science_config,
+            zconfig=zconfig,
+            pinned_layout=(1, 1),
+            gpu_context=dict(gpu_context),
+            halo_px=int(halo),
+            scheduler_mode=zsched.MODE_ACTIVE,
+            resume_mode=zres.RESUME_MODE_NEVER,
+            gauge_import=dict(gauge_import),
+        )
+
+    return types.SimpleNamespace(
+        zz=zz, zsp=zsp, descs=descs, rows=rows,
+        science_config=science_config, zconfig=zconfig,
+        gpu_context=gpu_context, gauge_import=gauge_import,
+        logs=logs, run=_run, n=int(n), h=int(h), w=int(w), c=int(c),
+    )
+
+
+def test_active_ingress_resident_vram_refusal_promotes_real_external_a1_gpu(
+    tmp_path, monkeypatch
+):
+    fx = _active_ingress_fixture(tmp_path, monkeypatch)
+    zz = fx.zz
+    assert zz._tile_checkpoints_requested() is True
+    captured = {}
+    original_admit_ext = zz._r55_active_admit_external
+
+    def _captured_admit_ext(*, initial_bundle, decision):
+        captured["initial_bundle"] = initial_bundle
+        captured["decision"] = decision
+        captured["admitted"] = original_admit_ext(
+            initial_bundle=initial_bundle, decision=decision
+        )
+        raise _IngressCaptureStop()
+
+    monkeypatch.setattr(
+        zz, "_r55_active_admit_external", _captured_admit_ext
+    )
+    with pytest.raises(_IngressCaptureStop):
+        fx.run()
+
+    assert any(
+        "resident GPU VRAM refusal" in line
+        and "external A1 GPU ADMITTED" in line
+        for line in fx.logs
+    ), fx.logs[-30:]
+    assert any(
+        "IMPORTED from a verified artifact" in line for line in fx.logs
+    )
+    assert any("R55_REFUSE_VRAM" in line for line in fx.logs)
+
+    promoted = captured["initial_bundle"]
+    assert promoted.chosen_mode == "external"
+    assert promoted.stack_working_set == zz.WORKING_SET_EXTERNAL
+    assert tuple(int(v) for v in promoted.envelope.layout) == (1, 1)
+    assert promoted.gpu_used is True
+    contract = promoted.external_contract
+    assert contract["class"] == zz.WORKING_SET_EXTERNAL
+    assert contract["backend"] == "gpu"
+    assert contract["prepare_once"]["enabled"] is True
+    assert contract["prepare_once"]["reason"] == "fresh_external_a1_admitted"
+    assert contract["prepare_once"]["gpu_admission_binding"]["ok"] is True
+    assert contract["checkpoint_root"] is not None
+    assert contract["prepare_once_options"] is not None
+    assert contract["prepare_once_options"]["checkpoint_tile_size"] == int(
+        contract["tile_size"]
+    )
+    assert promoted.external_gpu["admitted"] is True
+    assert promoted.external_gpu["selected_backend"] == "gpu"
+    assert promoted.external_gpu["effective_backend"] == "gpu"
+    assert promoted.envelope.aggregate_bytes <= promoted.envelope.budget_bytes
+    _host_peak = int(contract["host_peak_bytes"])
+    assert int(promoted.envelope.stack_total_bytes) == _host_peak
+    assert int(promoted.envelope.aggregate_bytes) == _host_peak
+    assert int(promoted.plan["stack_total_bytes"]) == _host_peak
+    assert int(promoted.plan["aggregate_bytes"]) == _host_peak
+    assert int(promoted.per_cell_footprint) == _host_peak
+
+    decision = captured["decision"]
+    assert decision.working_set_class == zz.WORKING_SET_EXTERNAL
+    admitted_bundle, _cand, mapping, _adm, _trail = captured["admitted"]
+    assert admitted_bundle.chosen_mode == "external"
+    assert admitted_bundle.gpu_used is True
+    assert int(mapping["units_in_flight"]) == 1
+    assert admitted_bundle.plan["gpu_serialized"] is True
+    assert int(admitted_bundle.envelope.stack_total_bytes) == _host_peak
+    assert int(admitted_bundle.envelope.aggregate_bytes) == _host_peak
+    assert int(admitted_bundle.envelope.aggregate_bytes) <= int(
+        admitted_bundle.envelope.budget_bytes
+    )
+    task = admitted_bundle.cell_tasks[0]
+    assert len(task) == 9 and task[8] == zz._CELL_INPUT_WINDOWED
+    assert task[4] == "external"
+    assert int(task[5]) == _host_peak
+    ext_info = task[7]
+    assert ext_info["backend"] == "gpu"
+    assert ext_info["class"] == zz.WORKING_SET_EXTERNAL
+    assert ext_info["prepare_once"]["enabled"] is True
+    assert ext_info["prepare_once_options"]["checkpoint_tile_size"] == int(
+        ext_info["tile_size"]
+    )
+    assert ext_info["host_peak_bytes"] == _host_peak
+    assert ext_info["gpu"]["admitted"] is True
+    assert zz._STORAGE_EFFECTIVE == fx.zsp.STORAGE_PROFILE_BOUNDED
+    assert zz._STORAGE_FALLBACK_COUNT == 1
+    assert any(
+        t.get("phase") == "resident_gpu_vram_external_a1"
+        for t in zz._STORAGE_TRANSITIONS
+    )
+
+
+def test_active_ingress_bounded_profile_resident_vram_refusal_promotes_external_a1_gpu(
+    tmp_path, monkeypatch
+):
+    fx = _active_ingress_fixture(
+        tmp_path, monkeypatch, storage_effective="bounded", fallback_count=1
+    )
+    zz = fx.zz
+    captured = {}
+    original_admit_ext = zz._r55_active_admit_external
+
+    def _captured_admit_ext(*, initial_bundle, decision):
+        captured["initial_bundle"] = initial_bundle
+        captured["decision"] = decision
+        captured["admitted"] = original_admit_ext(
+            initial_bundle=initial_bundle, decision=decision
+        )
+        raise _IngressCaptureStop()
+
+    monkeypatch.setattr(
+        zz, "_r55_active_admit_external", _captured_admit_ext
+    )
+    with pytest.raises(_IngressCaptureStop):
+        fx.run()
+    assert any(
+        "resident GPU VRAM refusal" in line
+        and "external A1 GPU ADMITTED" in line
+        for line in fx.logs
+    ), fx.logs[-30:]
+    promoted = captured["initial_bundle"]
+    assert promoted.chosen_mode == "external"
+    assert promoted.stack_working_set == zz.WORKING_SET_EXTERNAL
+    assert promoted.gpu_used is True
+    contract = promoted.external_contract
+    assert contract["backend"] == "gpu"
+    assert contract["prepare_once"]["enabled"] is True
+    assert contract["prepare_once"]["gpu_admission_binding"]["ok"] is True
+    assert contract["checkpoint_root"] is not None
+    assert contract["prepare_once_options"]["checkpoint_tile_size"] == int(
+        contract["tile_size"]
+    )
+    admitted_bundle, _cand, mapping, _adm, _trail = captured["admitted"]
+    assert admitted_bundle.gpu_used is True
+    assert int(mapping["units_in_flight"]) == 1
+    task = admitted_bundle.cell_tasks[0]
+    assert task[4] == "external"
+    assert task[7]["backend"] == "gpu"
+    assert task[7]["prepare_once"]["enabled"] is True
+    assert task[7]["prepare_once_options"]["checkpoint_tile_size"] == int(
+        task[7]["tile_size"]
+    )
+    # No new profile transition: the already-bounded run keeps its exact
+    # policy provenance and fallback count.
+    assert zz._STORAGE_EFFECTIVE == fx.zsp.STORAGE_PROFILE_BOUNDED
+    assert zz._STORAGE_FALLBACK_COUNT == 1
+    assert list(zz._STORAGE_TRANSITIONS) == []
+
+
+def _capture_cpu_decision_after_fallback(zz, captured):
+    original = zz._r55_active_decide
+
+    def _wrapped(*args, **kwargs):
+        captured["bundle"] = kwargs.get("bundle")
+        captured["decision"] = original(*args, **kwargs)
+        raise _IngressCaptureStop()
+
+    return _wrapped
+
+
+def test_active_ingress_resident_vram_refusal_keeps_fallback_when_external_refuses(
+    tmp_path, monkeypatch
+):
+    fx = _active_ingress_fixture(tmp_path, monkeypatch)
+    zz = fx.zz
+    monkeypatch.setattr(
+        zz, "_select_external_fallback",
+        lambda **kwargs: {
+            "refused": True,
+            "reason": "disk_envelope_unavailable",
+            "detail": "synthetic external refusal",
+            "trials": [],
+            "free_bytes": 0,
+        },
+    )
+    captured = {}
+    monkeypatch.setattr(
+        zz, "_r55_active_decide",
+        _capture_cpu_decision_after_fallback(zz, captured),
+    )
+    with pytest.raises(_IngressCaptureStop):
+        fx.run()
+    assert any(
+        "external A1 GPU admission attempt unavailable" in line
+        for line in fx.logs
+    ), fx.logs[-30:]
+    assert any("R55_REFUSE_VRAM" in line for line in fx.logs)
+    assert not any(
+        "external A1 GPU ADMITTED" in line for line in fx.logs
+    )
+    assert captured["bundle"].chosen_mode != "external"
+    assert captured["bundle"].stack_working_set != zz.WORKING_SET_EXTERNAL
+    assert (
+        getattr(captured["decision"], "working_set_class", "")
+        != zz.WORKING_SET_EXTERNAL
+    )
+    # The speculative profile switch was not committed: old path/profile
+    # and fallback/refusal semantics are unchanged.
+    assert zz._STORAGE_EFFECTIVE == fx.zsp.STORAGE_PROFILE_DENSE
+    assert zz._STORAGE_FALLBACK_COUNT == 0
+    assert list(zz._STORAGE_TRANSITIONS) == []
+    assert zz._STORAGE_DENSE_REFUSAL is None
+
+
+def test_active_ingress_resident_vram_refusal_keeps_fallback_when_external_gpu_not_genuine(
+    tmp_path, monkeypatch
+):
+    fx = _active_ingress_fixture(tmp_path, monkeypatch)
+    zz = fx.zz
+
+    def _external_gpu_refused(*args, **kwargs):
+        return {
+            "schema": zz.zgex.GPU_EXTERNAL_SCHEMA,
+            "admitted": False,
+            "selected_backend": "cpu",
+            "effective_backend": "cpu",
+            "reason": "vram_and_host_refused",
+            "detail": "synthetic external GPU admission refusal",
+            "batch": {"selected": 0, "positions": 0},
+            "device": {"budget_bytes": 0, "block_budget_bytes": 0},
+            "host": {"phase_budget_bytes": 0},
+            "policy": {},
+        }
+
+    monkeypatch.setattr(zz, "_external_gpu_admission", _external_gpu_refused)
+    captured = {}
+    monkeypatch.setattr(
+        zz, "_r55_active_decide",
+        _capture_cpu_decision_after_fallback(zz, captured),
+    )
+    with pytest.raises(_IngressCaptureStop):
+        fx.run()
+    assert any(
+        "external A1 GPU was not genuinely admitted" in line
+        for line in fx.logs
+    ), fx.logs[-30:]
+    assert any("R55_REFUSE_VRAM" in line for line in fx.logs)
+    assert not any(
+        "external A1 GPU ADMITTED" in line for line in fx.logs
+    )
+    assert captured["bundle"].chosen_mode != "external"
+    assert captured["bundle"].stack_working_set != zz.WORKING_SET_EXTERNAL
+    assert (
+        getattr(captured["decision"], "working_set_class", "")
+        != zz.WORKING_SET_EXTERNAL
+    )
+    assert zz._STORAGE_EFFECTIVE == fx.zsp.STORAGE_PROFILE_DENSE
+    assert zz._STORAGE_FALLBACK_COUNT == 0
+    assert list(zz._STORAGE_TRANSITIONS) == []
+
+
+def test_active_ingress_promotion_guard_keeps_old_resume_and_non_vram_constraints():
+    import zemosaic.zemosaic_zegrid_mode as zz
+    from zemosaic.core.zegrid import gpu_readiness as zgr
+
+    reason = zgr.REASON_REFUSE_VRAM
+    assert zz._r55_external_a1_gpu_promotion_allowed(
+        reason_code=reason,
+        frozen_admission=None,
+        resume_boot=None,
+        resume_geometry=None,
+    ) is True
+    assert zz._r55_external_a1_gpu_promotion_allowed(
+        reason_code="R55_REFUSE_HOST_RAM",
+        frozen_admission=None,
+        resume_boot=None,
+        resume_geometry=None,
+    ) is False
+    for kwargs in (
+        {"frozen_admission": {"backend": "gpu", "tile_px": 64}},
+        {"resume_boot": object()},
+        {"resume_geometry": (object(), {}, {})},
+    ):
+        args = {
+            "reason_code": reason,
+            "frozen_admission": None,
+            "resume_boot": None,
+            "resume_geometry": None,
+        }
+        args.update(kwargs)
+        assert zz._r55_external_a1_gpu_promotion_allowed(**args) is False

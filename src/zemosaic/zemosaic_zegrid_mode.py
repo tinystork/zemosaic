@@ -17014,6 +17014,26 @@ def _r55_cap_gpu_tile_ladder(tiles, max_gpu_tile):
     )
 
 
+def _r55_external_a1_gpu_promotion_allowed(
+    *, reason_code, frozen_admission, resume_boot, resume_geometry
+):
+    """Fresh-only bounded eligibility for the resident-VRAM external attempt.
+
+    A frozen admission, a durable resume bootstrap or restored geometry keeps
+    its exact old backend/working-set constraints: none of them may be
+    migrated or re-derived by this fresh external A1 GPU promotion. A verified
+    IMPORTED global gauge (new output, no resume boot/frozen admission/restored
+    geometry) remains a fresh run and is eligible.
+    """
+    if str(reason_code) != str(zgr.REASON_REFUSE_VRAM):
+        return False
+    return bool(
+        frozen_admission is None
+        and resume_boot is None
+        and resume_geometry is None
+    )
+
+
 def _r55_active_gpu_decide_single(
     *,
     bundle,
@@ -24636,40 +24656,230 @@ def _run_single(
                 """
                 _r55_require_frozen_gpu_mapping(_frozen_admission, mapping)
 
+            def _r55_try_external_a1_gpu_promotion(
+                resident_exc, initial_bundle
+            ):
+                """Bounded fresh external A1 GPU attempt after resident VRAM refusal.
+
+                The resident ACTIVE rung refuses any global max_n whose derived
+                tile is below the minimum (e.g. large M45 cells). Before that
+                refusal becomes a CPU decline/terminal error, try the EXISTING
+                external working-set class at the SAME pinned geometry/halo/
+                science: its owner/budget contracts price full-N spatial
+                microblocks and its A1 GPU binding must be genuinely admitted.
+                Only a fresh run (no frozen admission, no durable resume, no
+                restored geometry; verified imported global gauge is fresh) may
+                promote. If the external class does not genuinely admit A1 GPU,
+                the prior storage profile and the existing refusal/fallback
+                remain unchanged.
+                """
+                nonlocal _initial_bundle
+                if not _r55_external_a1_gpu_promotion_allowed(
+                    reason_code=str(
+                        getattr(resident_exc, "reason_code", "")
+                    ),
+                    frozen_admission=_frozen_admission,
+                    resume_boot=_resume_boot,
+                    resume_geometry=_resume_geometry,
+                ):
+                    return False
+                _profile_before = zsp.normalize_storage_profile(
+                    _STACK_STORAGE_PROFILE
+                )
+                _temp_profile = _profile_before != zsp.STORAGE_PROFILE_BOUNDED
+                if _temp_profile and not _storage_fallback_available():
+                    return False
+                _committed = False
+                try:
+                    if _temp_profile:
+                        # The external spool class requires the bounded
+                        # profile. Switch only for this speculative build; it
+                        # is committed below ONLY if external A1 GPU is real.
+                        _set_stack_storage_profile(
+                            zsp.STORAGE_PROFILE_BOUNDED
+                        )
+                    _pinned_layout = tuple(
+                        int(v) for v in initial_bundle.envelope.layout
+                    )
+                    _pinned_rank = int(
+                        initial_bundle.envelope.refinement_rank
+                    )
+                    try:
+                        _candidate = _build_execution_bundle(
+                            canvas, descs, footprints,
+                            raw_available_bytes=int(plan_raw_bytes),
+                            budget_bytes=int(plan_budget_bytes),
+                            pinned_layout=_pinned_layout,
+                            min_refinement_rank=_pinned_rank,
+                            max_refinement_rank=_pinned_rank,
+                            layout_substep=None,
+                            force_external=True,
+                            gauge_memory_model=(
+                                initial_bundle.gauge_memory_model
+                            ),
+                            **_bundle_common,
+                        )
+                    except Exception as _ext_exc:  # noqa: BLE001
+                        _emit(
+                            "ZeGrid: resident GPU VRAM refusal — external A1 "
+                            "GPU admission attempt unavailable ("
+                            f"{type(_ext_exc).__name__}: {_ext_exc}); keeping "
+                            "the existing fallback/refusal unchanged",
+                            lvl="WARN", callback=progress_callback,
+                        )
+                        return False
+                    _contract = getattr(
+                        _candidate, "external_contract", None
+                    )
+                    _gpu_rec = getattr(_candidate, "external_gpu", None)
+                    _po = (
+                        dict(_contract.get("prepare_once") or {})
+                        if isinstance(_contract, dict)
+                        else {}
+                    )
+                    _binding = _po.get("gpu_admission_binding")
+                    _opts = (
+                        dict(_contract.get("prepare_once_options") or {})
+                        if isinstance(_contract, dict)
+                        and isinstance(
+                            _contract.get("prepare_once_options"), dict
+                        )
+                        else {}
+                    )
+                    _checkpoints_required = bool(
+                        _tile_checkpoints_requested()
+                        and output_dir is not None
+                    )
+                    _genuine = (
+                        str(getattr(_candidate, "chosen_mode", ""))
+                        == "external"
+                        and isinstance(_contract, dict)
+                        and str(_contract.get("class"))
+                        == WORKING_SET_EXTERNAL
+                        and bool(getattr(_candidate, "gpu_used", False))
+                        and str(_contract.get("backend")) == "gpu"
+                        and isinstance(_gpu_rec, dict)
+                        and bool(_gpu_rec.get("admitted"))
+                        and str(_gpu_rec.get("selected_backend")) == "gpu"
+                        and str(_gpu_rec.get("effective_backend")) == "gpu"
+                        and bool(_po.get("enabled"))
+                        and isinstance(_binding, dict)
+                        and bool(_binding.get("ok"))
+                        and tuple(
+                            int(v) for v in _candidate.envelope.layout
+                        ) == _pinned_layout
+                        and (
+                            not _checkpoints_required
+                            or (
+                                _contract.get("checkpoint_root") is not None
+                                and int(
+                                    _opts.get("checkpoint_tile_size") or 0
+                                )
+                                == int(_contract.get("tile_size") or 0)
+                            )
+                        )
+                    )
+                    if not _genuine:
+                        _emit(
+                            "ZeGrid: resident GPU VRAM refusal — external A1 "
+                            "GPU was not genuinely admitted (mode="
+                            f"{getattr(_candidate, 'chosen_mode', None)!r}, "
+                            "backend="
+                            f"{None if not isinstance(_contract, dict) else _contract.get('backend')!r}, "
+                            f"gpu_used={bool(getattr(_candidate, 'gpu_used', False))}, "
+                            f"prepare_once={bool(_po.get('enabled'))}, "
+                            "binding="
+                            f"{None if not isinstance(_binding, dict) else _binding.get('ok')!r}); "
+                            "keeping the existing fallback/refusal unchanged",
+                            lvl="WARN", callback=progress_callback,
+                        )
+                        return False
+                    if _temp_profile:
+                        if not _activate_bounded_storage(
+                            phase="resident_gpu_vram_external_a1",
+                            reason_code=str(
+                                getattr(resident_exc, "reason_code", "")
+                            ),
+                            detail=str(getattr(resident_exc, "detail", "")),
+                            emit=_emit_live,
+                        ):
+                            return False
+                    _initial_bundle = _candidate
+                    _committed = True
+                    _emit(
+                        "ZeGrid: resident GPU VRAM refusal — external A1 GPU "
+                        "ADMITTED before gauge/stack at the SAME pinned "
+                        f"geometry ({int(_pinned_layout[0])}x"
+                        f"{int(_pinned_layout[1])}), tile="
+                        f"{_contract['tile_size']} block="
+                        f"{(_gpu_rec.get('batch') or {}).get('positions')} "
+                        f"positions x N, host_peak="
+                        f"{int(_contract['host_peak_bytes'])} B, checkpoints="
+                        f"{'on' if _contract.get('checkpoint_root') is not None else 'off'}; "
+                        f"resident reason="
+                        f"{getattr(resident_exc, 'reason_code', '')}: "
+                        f"{getattr(resident_exc, 'detail', '')}",
+                        callback=progress_callback,
+                    )
+                    return True
+                except Exception as _promo_exc:  # noqa: BLE001
+                    _emit(
+                        "ZeGrid: resident GPU VRAM refusal — external A1 GPU "
+                        "promotion failed before adoption ("
+                        f"{type(_promo_exc).__name__}: {_promo_exc}); keeping "
+                        "the existing fallback/refusal unchanged",
+                        lvl="WARN", callback=progress_callback,
+                    )
+                    return False
+                finally:
+                    if _temp_profile and not _committed:
+                        _set_stack_storage_profile(_profile_before)
+
             def _r55_gpu_attempt(initial_bundle):
                 """Decide + admit ONE ACTIVE GPU attempt on an initial bundle."""
-                _attempt_decision = _r55_active_gpu_decide(
-                    bundle=initial_bundle,
-                    cell_ctxs=initial_bundle.cell_ctxs,
-                    canvas=canvas,
-                    halo_px=halo_px,
-                    cache_root=cache_root,
-                    output_dir=output_dir,
-                    frame_ids=_r55_frame_ids,
-                    gpu_probe=gpu_ctx,
-                    readiness=_r55_readiness,
-                    max_gpu_tile=_r55_frozen_gpu_tile_cap(),
-                    gauge_restored=_resume_gauge_restored,
-                    restored_gauge_resident_bytes=(
-                        _resume_gauge_resident_bytes
-                    ),
-                    percell_enabled=_r55_gpu_percell_enabled,
-                    percell_frozen=_frozen_percell_plan,
-                    cell_gauge_mode=getattr(
-                        science_config, "cell_gauge_mode", None
-                    ),
-                )
-                _admitted = _r55_active_gpu_admit(
-                    initial_bundle=initial_bundle,
-                    decision=_attempt_decision,
-                )
-                # L1 defense-in-depth: the ADMISSION step itself refuses a
-                # mapping that does not equal the frozen GPU tile, so no future
-                # publish path can bypass the freeze.
-                _r55_require_frozen_gpu_mapping(
-                    _frozen_admission, _admitted[2]
-                )
-                return (_attempt_decision,) + _admitted
+                nonlocal _initial_bundle
+                try:
+                    _attempt_decision = _r55_active_gpu_decide(
+                        bundle=initial_bundle,
+                        cell_ctxs=initial_bundle.cell_ctxs,
+                        canvas=canvas,
+                        halo_px=halo_px,
+                        cache_root=cache_root,
+                        output_dir=output_dir,
+                        frame_ids=_r55_frame_ids,
+                        gpu_probe=gpu_ctx,
+                        readiness=_r55_readiness,
+                        max_gpu_tile=_r55_frozen_gpu_tile_cap(),
+                        gauge_restored=_resume_gauge_restored,
+                        restored_gauge_resident_bytes=(
+                            _resume_gauge_resident_bytes
+                        ),
+                        percell_enabled=_r55_gpu_percell_enabled,
+                        percell_frozen=_frozen_percell_plan,
+                        cell_gauge_mode=getattr(
+                            science_config, "cell_gauge_mode", None
+                        ),
+                    )
+                    _admitted = _r55_active_gpu_admit(
+                        initial_bundle=initial_bundle,
+                        decision=_attempt_decision,
+                    )
+                    # L1 defense-in-depth: the ADMISSION step itself refuses a
+                    # mapping that does not equal the frozen GPU tile, so no
+                    # future publish path can bypass the freeze.
+                    _r55_require_frozen_gpu_mapping(
+                        _frozen_admission, _admitted[2]
+                    )
+                    return (_attempt_decision,) + _admitted
+                except _R55GpuRefused as _resident_exc:
+                    if _r55_try_external_a1_gpu_promotion(
+                        _resident_exc, initial_bundle
+                    ):
+                        # External A1 GPU is now the admitted working set;
+                        # the resident GPU decision stays None so the active
+                        # CPU gate performs the external ACTIVE admission.
+                        return (None, None, None, None, None, [])
+                    raise
 
             def _r55_publish_gpu_admission(*, fallback_count):
                 nonlocal _r55_active_preflight_adm, _r55_active_preflight_trail
@@ -24780,9 +24990,10 @@ def _run_single(
                     _r55_active_adm,
                     _r55_active_trail,
                 ) = _r55_gpu_attempt(_initial_bundle)
-                _r55_publish_gpu_admission(
-                    fallback_count=int(_STORAGE_FALLBACK_COUNT)
-                )
+                if _r55_active_gpu_decision is not None:
+                    _r55_publish_gpu_admission(
+                        fallback_count=int(_STORAGE_FALLBACK_COUNT)
+                    )
             except _R55GpuRefused as _r55_gpu_exc:
                 _r55_dense_gpu_refusal = _r55_gpu_exc
                 # ZM-ACTIVE-RESUME-FROZEN-IDENTITY: on a GPU-frozen resume the
