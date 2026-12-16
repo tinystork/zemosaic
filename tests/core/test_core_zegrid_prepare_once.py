@@ -1,0 +1,3287 @@
+"""ZM-M45-A1 prepare-once bounded mechanism — compact product-path tests.
+
+These tests prove the A1 seam only:
+* the actual product WindowedCanonicalProvider drives preparation;
+* the real ExternalSpool / exact all-N reducer / rejection sink / pricing run;
+* preparation extent (whole Cell or wide bands) is decoupled from reduction
+  spatial blocks;
+* the seven product planes (and dense rejection mask where tested) are
+  bit-exact against the existing canonical engine / old external route;
+* exact preparation counts, truthful RAM/disk refusal before materialization,
+  unique-attempt interruption/resume and post-commit cleanup contracts.
+
+They do NOT qualify Windows/GPU execution or a full 20 000-image product run.
+The N=20 000 case below is an ordered synthetic contributor corpus on a small
+spatial domain (bounded CPU), never a heavy real cell.
+"""
+
+from __future__ import annotations
+
+import time
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from zemosaic.core.canonical_engine import CanonicalStackRequest, run_canonical_stack
+from zemosaic.core.canonical_streaming import FixedNormalization
+from zemosaic.core.zegrid import external_stream as zext
+from zemosaic.core.zegrid import gpu_external as zgx
+from zemosaic.core.zegrid import auto_layout as zal
+from zemosaic.core.zegrid import geometry as zg
+from zemosaic.core.zegrid import gpu as zgpu
+from zemosaic.core.zegrid import parallel as zpar
+from zemosaic.core.zegrid import ram_contract as rcontract
+from zemosaic.core.zegrid.file_provider import WindowedCanonicalProvider
+from zemosaic.core.zegrid.rejection_sink import BoundedCountingRejectionSink
+
+
+# ---------------------------------------------------------------------------
+# Deterministic synthetic source provider (bit-exact full/window preparation)
+# ---------------------------------------------------------------------------
+
+def _gen_frame(i, y0, y1, x0, x1, *, h, w, c, n_mod=17):
+    """Absolute-coordinate deterministic RGB frame; windows are exact slices."""
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    base = (
+        100.0
+        + 0.1 * ((int(i) * 13) % 97)
+        + yy * 0.9
+        + xx * 0.4
+    ).astype(np.float32)
+    arr = np.empty((int(y1 - y0), int(x1 - x0), int(c)), dtype=np.float32)
+    for ch in range(int(c)):
+        arr[:, :, ch] = base + ch * 2.0 + ((int(i) * 7 + ch) % 3) * 0.25
+    if int(i) % 17 == 2:
+        arr[(yy == min(1, h - 1)) & (xx == min(2, w - 1)), :] = np.nan
+    if int(i) % 23 == 3:
+        arr[(yy == min(3, h - 1)) & (xx == min(4, w - 1)), :] += 15.0
+    if int(i) % 29 == 5:
+        arr[(yy == min(0, h - 1)) & (xx == min(1, w - 1)), :] -= 12.0
+    return arr
+
+
+def _gen_support(i, y0, y1, x0, x1, *, h, w):
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    m = np.ones((int(y1 - y0), int(x1 - x0)), dtype=bool)
+    if int(i) % 11 == 1:
+        m &= ~((yy < min(2, h)) & (xx < min(2, w)))
+    if int(i) % 31 == 0:
+        m &= ~((yy == min(1, h - 1)) & (xx >= max(0, w - 2)))
+    return m
+
+
+def _make_provider(n, h, w, c, *, n_mod=17):
+    def prepare(i):
+        return (
+            _gen_frame(i, 0, h, 0, w, h=h, w=w, c=c, n_mod=n_mod),
+            _gen_support(i, 0, h, 0, w, h=h, w=w),
+        )
+
+    def prepare_window(i, y0, y1, x0, x1):
+        return (
+            _gen_frame(i, y0, y1, x0, x1, h=h, w=w, c=c, n_mod=n_mod),
+            _gen_support(i, y0, y1, x0, x1, h=h, w=w),
+        )
+
+    return WindowedCanonicalProvider(
+        prepare, n,
+        frame_ids=[f"f{i:05d}" for i in range(n)],
+        expected_hw=(h, w),
+        prepare_window=prepare_window,
+        expected_channels=c,
+    )
+
+
+def _identity_fixed(n, c, *, frame_ids=None, inactive=()):
+    coef = np.zeros((n, c, 2), dtype=np.float64)
+    coef[:, :, 0] = 1.0
+    norm_active = np.ones(n, dtype=bool)
+    weight_active = np.ones(n, dtype=bool)
+    weights = np.ones(n, dtype=np.float64)
+    for idx in inactive:
+        norm_active[int(idx)] = False
+        weight_active[int(idx)] = False
+        weights[int(idx)] = 0.0
+    return FixedNormalization(
+        reference_index=0,
+        coefficients=coef,
+        norm_active=norm_active,
+        weights=weights,
+        weight_active=weight_active,
+        exclusions=(),
+        frame_ids=(None if frame_ids is None else tuple(frame_ids)),
+    )
+
+
+def _varying_fixed(n, c, *, seed=7, inactive=(), frame_ids=None):
+    rng = np.random.default_rng(seed)
+    coef = np.zeros((n, c, 2), dtype=np.float64)
+    coef[:, :, 0] = 1.0 + 0.01 * rng.standard_normal((n, c))
+    coef[:, :, 1] = 0.05 * rng.standard_normal((n, c))
+    norm_active = np.ones(n, dtype=bool)
+    weight_active = np.ones(n, dtype=bool)
+    weights = np.linspace(0.7, 1.0, n).astype(np.float64)
+    for idx in inactive:
+        norm_active[int(idx)] = False
+        weight_active[int(idx)] = False
+        weights[int(idx)] = 0.0
+    return FixedNormalization(
+        reference_index=0,
+        coefficients=coef,
+        norm_active=norm_active,
+        weights=weights,
+        weight_active=weight_active,
+        exclusions=(),
+        frame_ids=(None if frame_ids is None else tuple(frame_ids)),
+    )
+
+
+def _request(n, *, rejection="winsorized_sigma_clip", combine="median",
+             taper="footprint", taper_px=1.0, taper_floor=0.0, max_iters=2,
+             equalize_rgb=False):
+    return CanonicalStackRequest(
+        images=[None] * n,
+        geometric_support=[None] * n,
+        normalization="none",
+        weighting="none",
+        rejection=rejection,
+        combine=combine,
+        taper=taper,
+        taper_px=taper_px,
+        taper_floor=taper_floor,
+        backend="cpu",
+        equalize_rgb=equalize_rgb,
+        max_iters=max_iters,
+    )
+
+
+def _resources(
+    h, w, *, source_hw=None, source_roi_hw=None, cache_bytes=0,
+    producer_cache_bytes=0,
+):
+    sh, sw = source_hw if source_hw is not None else (h, w)
+    rh, rw = source_roi_hw if source_roi_hw is not None else (h, w)
+    return {
+        "schema": zext.PREPARE_ONCE_RESOURCE_CONTRACT_SCHEMA,
+        "source_hw": [int(sh), int(sw)],
+        "source_roi_hw": [int(rh), int(rw)],
+        "provider_cache_bytes": int(cache_bytes),
+        "producer_cache_bytes": int(producer_cache_bytes),
+    }
+
+
+def _nan_equal(a, b):
+    a = np.asarray(a)
+    b = np.asarray(b)
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return False
+    if a.dtype.kind == "f":
+        return bool(np.all((a == b) | (np.isnan(a) & np.isnan(b))))
+    return bool(np.array_equal(a, b))
+
+
+def _assert_seven_planes_equal(a, b):
+    assert _nan_equal(a.science, b.science)
+    assert _nan_equal(a.estimator_weight_sum, b.estimator_weight_sum)
+    assert np.array_equal(a.valid_mask, b.valid_mask)
+    assert np.array_equal(a.surviving_sample_count, b.surviving_sample_count)
+    assert _nan_equal(a.support_w1, b.support_w1)
+    assert _nan_equal(a.support_w2, b.support_w2)
+    assert _nan_equal(a.n_eff_support, b.n_eff_support)
+
+
+class _CountingBombProvider:
+    """Minimal provider that records calls and fails if touched."""
+
+    def __init__(self, n, h, w, c):
+        self.n_frames = n
+        self.height = h
+        self.width = w
+        self.channels = c
+        self.original_mono = (c == 1)
+        self.original_ndim = 2 if c == 1 else 3
+        self.original_shape = (h, w) if c == 1 else (h, w, c)
+        self.frame_ids = tuple(f"bomb{i}" for i in range(n))
+        self.calls = 0
+
+    def get_raw_frame(self, i):
+        self.calls += 1
+        raise AssertionError("provider touched during refused planning")
+
+    def get_tile(self, i, y0, y1, x0, x1):
+        self.calls += 1
+        raise AssertionError("provider touched during refused planning")
+
+    def close(self):
+        pass
+
+
+class _TrackedProvider:
+    """Wrap a real product provider to observe producer frame ownership/order."""
+
+    def __init__(
+        self, inner, state, *, owner_idx, delay_by_index=None,
+        fail_index=None, fail_first_after=None, hang_first=None,
+    ):
+        self._inner = inner
+        self._state = state
+        self.owner_idx = int(owner_idx)
+        self.delay_by_index = dict(delay_by_index or {})
+        self.fail_index = fail_index
+        self.fail_first_after = fail_first_after
+        self.hang_first = hang_first
+        self.closed = False
+        self.prepared = []
+        self._first = True
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def get_tile(self, *args, **kwargs):
+        index = int(args[0])
+        if self.hang_first is not None and self._first:
+            time.sleep(float(self.hang_first))
+        if self.fail_first_after is not None and self._first:
+            time.sleep(float(self.fail_first_after))
+            raise RuntimeError("injected producer first-frame failure")
+        self._first = False
+        delay = self.delay_by_index.get(index)
+        if delay:
+            time.sleep(float(delay))
+        if self.fail_index is not None and index == int(self.fail_index):
+            raise RuntimeError("injected producer frame failure")
+        result = self._inner.get_tile(*args, **kwargs)
+        self.prepared.append(index)
+        self._state["prepared"].append((self.owner_idx, index))
+        self._state["completion"].append(index)
+        return result
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self._state["closes"] += 1
+            self._inner.close()
+
+
+def _make_test_factory(n, h, w, c, state, *, behaviors=None, bomb=None):
+    counter = {"idx": 0}
+
+    def factory():
+        if bomb is not None:
+            bomb["calls"] += 1
+            raise AssertionError("producer_factory must not be opened")
+        idx = counter["idx"]
+        counter["idx"] += 1
+        beh = {}
+        if behaviors is not None and idx < len(behaviors):
+            beh = dict(behaviors[idx] or {})
+        provider = _TrackedProvider(
+            _make_provider(n, h, w, c), state, owner_idx=idx, **beh
+        )
+        state["providers"].append(provider)
+        state["opens"] += 1
+        return provider
+
+    return factory
+
+
+def _new_producer_state():
+    return {
+        "providers": [],
+        "prepared": [],
+        "completion": [],
+        "opens": 0,
+        "closes": 0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# N=20 000 ordered-contributor fixture (deliberately small spatial domain)
+# ---------------------------------------------------------------------------
+
+_BIG_N = 20000
+_BIG_H = 4
+_BIG_W = 5
+_BIG_C = 3
+_BIG_TAPER_PX = 1.0
+
+
+@pytest.fixture(scope="module")
+def big_case(tmp_path_factory):
+    """One bounded N=20 000 corpus + independent canonical-engine oracle."""
+    n, h, w, c = _BIG_N, _BIG_H, _BIG_W, _BIG_C
+    images = [
+        _gen_frame(i, 0, h, 0, w, h=h, w=w, c=c)
+        for i in range(n)
+    ]
+    supports = [
+        _gen_support(i, 0, h, 0, w, h=h, w=w)
+        for i in range(n)
+    ]
+    oracle_request = CanonicalStackRequest(
+        images=images,
+        geometric_support=supports,
+        normalization="none",
+        weighting="none",
+        rejection="winsorized_sigma_clip",
+        combine="median",
+        taper="footprint",
+        taper_px=_BIG_TAPER_PX,
+        taper_floor=0.0,
+        backend="cpu",
+        max_iters=2,
+    )
+    oracle = run_canonical_stack(oracle_request)
+    del images, supports, oracle_request
+    fixed = _identity_fixed(
+        n, c, frame_ids=[f"f{i:05d}" for i in range(n)]
+    )
+    request = _request(
+        n,
+        rejection="winsorized_sigma_clip",
+        combine="median",
+        taper="footprint",
+        taper_px=_BIG_TAPER_PX,
+        max_iters=2,
+    )
+    return {
+        "n": n, "h": h, "w": w, "c": c,
+        "fixed": fixed,
+        "request": request,
+        "oracle": oracle,
+        "oracle_rejected": int(np.count_nonzero(oracle.rejection_mask)),
+    }
+
+
+class _InterruptingProvider:
+    """Wrap a real product provider and fail after ``fail_after`` tile reads."""
+
+    def __init__(self, inner, fail_after):
+        self._inner = inner
+        self._fail_after = int(fail_after)
+        self.calls = 0
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def get_tile(self, *args, **kwargs):
+        self.calls += 1
+        if self.calls >= self._fail_after:
+            raise RuntimeError("injected prepare-once write interruption")
+        return self._inner.get_tile(*args, **kwargs)
+
+    def close(self):
+        return self._inner.close()
+
+
+def test_n20000_ordered_prepare_once_oracle_and_interrupted_resume(big_case, tmp_path):
+    n, h, w, c = (
+        big_case["n"], big_case["h"], big_case["w"], big_case["c"]
+    )
+    oracle = big_case["oracle"]
+    fixed = big_case["fixed"]
+    request = big_case["request"]
+    spool_root = tmp_path / "external-spool"
+    spool_root.mkdir()
+
+    # 1) Interrupted write: a partial extent must be aborted and the attempt
+    #    directory removed (no partial spool reuse on the retry).
+    interrupted_provider = _InterruptingProvider(
+        _make_provider(n, h, w, c), fail_after=3
+    )
+    with pytest.raises(RuntimeError, match="injected prepare-once write interruption"):
+        zext.run_cell_prepare_once_external(
+            interrupted_provider, request,
+            spool_root=spool_root,
+            column_batch=6,
+            reduction_block=(2, 3),
+            preparation_resources=_resources(h, w),
+            ram_budget_bytes=512 * 1024 * 1024,
+            free_disk_bytes=512 * 1024 * 1024,
+            fixed=fixed,
+            rejection_sink=BoundedCountingRejectionSink((n, h, w, c)),
+            cell_id="bigcell",
+            attempt_id="attempt-interrupted",
+        )
+    assert not (spool_root / "bigcell" / "attempt-interrupted").exists()
+    assert interrupted_provider.calls == 3
+
+    # 2) Resume with a UNIQUE new attempt: full-cell extent, N preparations.
+    provider = _make_provider(n, h, w, c)
+    sink = BoundedCountingRejectionSink((n, h, w, c))
+    runtime, spool_info = {}, {}
+    result = zext.run_cell_prepare_once_external(
+        provider, request,
+        spool_root=spool_root,
+        column_batch=6,
+        reduction_block=(2, 3),
+        preparation_resources=_resources(h, w),
+        ram_budget_bytes=512 * 1024 * 1024,
+        free_disk_bytes=512 * 1024 * 1024,
+        fixed=fixed,
+        rejection_sink=sink,
+        cell_id="bigcell",
+        attempt_id="attempt-resumed",
+        prepare_once_out=runtime,
+        spool_out=spool_info,
+    )
+    assert runtime["mode"] == "whole_cell"
+    assert runtime["extent_count"] == 1
+    assert runtime["preparations"] == n
+    assert runtime["expected_preparations"] == n
+    assert runtime["preparations_match"] is True
+    assert runtime["preparations_by_extent"] == [n]
+    assert runtime["reduction_blocks"] == 4
+    assert provider.prepared_count == n
+    assert spool_info["prepare_once"]["preparations"] == n
+    _assert_seven_planes_equal(oracle, result)
+    assert result.iterations_used == oracle.iterations_used
+    assert result.initial_sample_count == oracle.initial_sample_count
+    assert result.rejected_sample_count == oracle.rejected_sample_count
+    assert result.low_n_cell_count == oracle.low_n_cell_count
+    assert result.degenerate_cell_count == oracle.degenerate_cell_count
+    assert sink.true_count == big_case["oracle_rejected"]
+    # Success cleanup removed the attempt; no partial staging remains.
+    assert not (spool_root / "bigcell" / "attempt-resumed").exists()
+
+
+def test_n20000_banded_prepare_once_counts_and_oracle(big_case, tmp_path):
+    n, h, w, c = (
+        big_case["n"], big_case["h"], big_case["w"], big_case["c"]
+    )
+    oracle = big_case["oracle"]
+    spool_root = tmp_path / "external-spool"
+    spool_root.mkdir()
+    provider = _make_provider(n, h, w, c)
+    sink = BoundedCountingRejectionSink((n, h, w, c))
+    runtime, spool_info = {}, {}
+    result = zext.run_cell_prepare_once_external(
+        provider, big_case["request"],
+        spool_root=spool_root,
+        column_batch=5,
+        reduction_block=(3, 3),
+        max_extent_rows=2,
+        preparation_resources=_resources(h, w),
+        ram_budget_bytes=512 * 1024 * 1024,
+        free_disk_bytes=512 * 1024 * 1024,
+        fixed=big_case["fixed"],
+        rejection_sink=sink,
+        cell_id="bigcell-band",
+        attempt_id="band-attempt",
+        prepare_once_out=runtime,
+        spool_out=spool_info,
+    )
+    plan = runtime["plan"]
+    assert runtime["mode"] == "banded"
+    assert runtime["band_rows"] == 2
+    assert runtime["extent_count"] == 2
+    assert runtime["preparations"] == n * 2
+    assert runtime["expected_preparations"] == n * 2
+    assert runtime["preparations_match"] is True
+    assert runtime["preparations_by_extent"] == [n, n]
+    assert provider.prepared_count == n * 2
+    assert plan["base_cell_payload_bytes"] == n * h * w * (4 * c + 4)
+    assert plan["cumulative_payload_bytes"] == n * 2 * h * w * (4 * c + 4)
+    assert plan["halo_overlap_bytes"] == n * h * w * (4 * c + 4)
+    assert plan["amplification"] == pytest.approx(2.0)
+    assert plan["disk"]["disk_envelope_bytes"] <= 512 * 1024 * 1024
+    assert plan["disk"]["disk_envelope_bytes"] == (
+        plan["disk"]["peak_extent_file_bytes"]
+        + plan["disk"]["cleanup_margin_bytes"]
+        + plan["disk"]["resident_unit_bytes"]
+        + plan["disk"]["result_unit_bytes"]
+    )
+    _assert_seven_planes_equal(oracle, result)
+    assert sink.true_count == big_case["oracle_rejected"]
+    assert spool_info["prepare_once"]["reduction_blocks"] == 4
+
+
+def test_n20000_plan_refusals_and_wide_band_selection(tmp_path):
+    n, h, w, c, halo = 20000, 12, 5, 3, 2
+    rb = (3, 3)
+    cb = 6
+    huge = 8 * 1024 * 1024 * 1024
+    full = zext.plan_prepare_once_extents(
+        n_frames=n, height=h, width=w, channels=c,
+        halo_px=halo, reduction_block=rb, column_batch=cb,
+        ram_budget_bytes=huge, free_disk_bytes=huge,
+        resident_unit_bytes=4096, result_unit_bytes=8192,
+        preparation_resources=_resources(h, w),
+    )
+    assert full["refused"] is False
+    assert full["mode"] == "whole_cell"
+    assert full["extent_count"] == 1
+    assert full["expected_preparations"] == n
+    assert full["disk"]["disk_envelope_bytes"] == (
+        full["disk"]["peak_extent_file_bytes"]
+        + full["disk"]["cleanup_margin_bytes"]
+        + 4096 + 8192
+    )
+
+    # Free disk between the full-cell envelope and smaller band envelopes must
+    # choose the widest admitted bands, and still price halo overlap/margins.
+    free_band = full["disk"]["disk_envelope_bytes"] - 1
+    band = zext.plan_prepare_once_extents(
+        n_frames=n, height=h, width=w, channels=c,
+        halo_px=halo, reduction_block=rb, column_batch=cb,
+        ram_budget_bytes=huge, free_disk_bytes=free_band,
+        resident_unit_bytes=4096, result_unit_bytes=8192,
+        preparation_resources=_resources(h, w),
+    )
+    assert band["refused"] is False
+    assert band["mode"] == "banded"
+    assert band["extent_count"] > 1
+    assert band["expected_preparations"] == n * band["extent_count"]
+    assert band["disk"]["disk_envelope_bytes"] <= free_band
+    assert band["amplification"] > 1.0
+    assert band["halo_overlap_bytes"] > 0
+
+    # Disk refusal even for the smallest exact unit.
+    disk_refused = zext.plan_prepare_once_extents(
+        n_frames=n, height=h, width=w, channels=c,
+        halo_px=halo, reduction_block=rb, column_batch=cb,
+        ram_budget_bytes=huge, free_disk_bytes=1,
+        preparation_resources=_resources(h, w),
+    )
+    assert disk_refused["refused"] is True
+    assert disk_refused["reason"] == "disk_envelope_unavailable"
+    assert disk_refused["smallest_unit"]["band_rows"] == 1
+    assert disk_refused["smallest_unit"]["disk"]["fits"] is False
+    assert disk_refused["smallest_unit"]["amplification"] > 1.0
+
+    # RAM refusal even when disk is plentiful.
+    ram_refused = zext.plan_prepare_once_extents(
+        n_frames=n, height=h, width=w, channels=c,
+        halo_px=halo, reduction_block=rb, column_batch=cb,
+        ram_budget_bytes=1, free_disk_bytes=huge,
+        preparation_resources=_resources(h, w),
+    )
+    assert ram_refused["refused"] is True
+    assert ram_refused["reason"] == "ram_budget_insufficient"
+    assert ram_refused["smallest_unit"]["ram"]["fits"] is False
+
+    # Both refusals in the executor happen BEFORE provider/result/spool work.
+    spool_root = tmp_path / "refusal-spool"
+    spool_root.mkdir()
+    provider = _CountingBombProvider(200, 4, 5, 3)
+    request = _request(200)
+    with pytest.raises(zext.ExternalBudgetError, match="before materialization"):
+        zext.run_cell_prepare_once_external(
+            provider, request,
+            spool_root=spool_root,
+            column_batch=6,
+            reduction_block=(2, 2),
+            preparation_resources=_resources(4, 5),
+            ram_budget_bytes=1,
+            free_disk_bytes=huge,
+        )
+    with pytest.raises(zext.ExternalDiskShortfall, match="before materialization"):
+        zext.run_cell_prepare_once_external(
+            provider, request,
+            spool_root=spool_root,
+            column_batch=6,
+            reduction_block=(2, 2),
+            preparation_resources=_resources(4, 5),
+            ram_budget_bytes=huge,
+            free_disk_bytes=1,
+        )
+    assert provider.calls == 0
+    assert list(spool_root.iterdir()) == []
+
+
+def test_small_parity_seams_multiple_blocks_and_determinism(tmp_path):
+    n, h, w, c = 12, 9, 7, 3
+    fixed = _varying_fixed(
+        n, c, seed=11, inactive=(4,),
+        frame_ids=[f"f{i:05d}" for i in range(n)],
+    )
+    request = _request(
+        n, rejection="winsorized_sigma_clip", combine="median",
+        taper="footprint", taper_px=1.5, taper_floor=0.05, max_iters=2,
+    )
+    # Old tiled external route with dense mask is the existing-route oracle.
+    old_root = tmp_path / "old"
+    old_root.mkdir()
+    old_provider = _make_provider(n, h, w, c)
+    old_result = zext.run_cell_streaming_external(
+        old_provider, request,
+        tile_size=4, column_batch=5, spool_root=old_root,
+        fixed=fixed, rejection_sink=None,
+        cell_id="cell", attempt_id="old-a",
+    )
+    # The historical tiled route re-prepares each frame once per spatial tile
+    # (3x2 tiles here); the prepare-once route must not do that.
+    assert old_provider.prepared_count == (n - 1) * 6
+
+    # New prepare-once route across reduction block sizes and a banded extent.
+    baseline = None
+    for reduction_block, max_rows in [
+        ((2, 2), None),
+        ((4, 3), None),
+        ((3, 5), None),
+        ((2, 2), 4),
+    ]:
+        run_root = tmp_path / f"new-{reduction_block[0]}x{reduction_block[1]}-{max_rows}"
+        run_root.mkdir()
+        provider = _make_provider(n, h, w, c)
+        runtime, spool_info = {}, {}
+        result = zext.run_cell_prepare_once_external(
+            provider, request,
+            spool_root=run_root,
+            column_batch=5,
+            reduction_block=reduction_block,
+            max_extent_rows=max_rows,
+            preparation_resources=_resources(h, w),
+            ram_budget_bytes=256 * 1024 * 1024,
+            free_disk_bytes=256 * 1024 * 1024,
+            fixed=fixed,
+            rejection_sink=None,
+            cell_id="cell",
+            attempt_id="new-a",
+            prepare_once_out=runtime,
+            spool_out=spool_info,
+        )
+        expected_extents = 1 if max_rows is None else 3
+        assert runtime["extent_count"] == expected_extents
+        assert runtime["preparations"] == n * expected_extents
+        assert runtime["preparations_match"] is True
+        assert runtime["expected_preparations"] == n * expected_extents
+        assert provider.prepared_count == (n - 1) * expected_extents
+        _assert_seven_planes_equal(old_result, result)
+        assert result.rejection_mask is not None
+        assert np.array_equal(old_result.rejection_mask, result.rejection_mask)
+        assert result.initial_sample_count == old_result.initial_sample_count
+        assert result.rejected_sample_count == old_result.rejected_sample_count
+        assert result.iterations_used == old_result.iterations_used
+        if baseline is None:
+            baseline = result
+        else:
+            for attr in (
+                "science", "estimator_weight_sum", "valid_mask",
+                "surviving_sample_count", "support_w1", "support_w2",
+                "n_eff_support", "rejection_mask",
+            ):
+                assert np.array_equal(getattr(baseline, attr), getattr(result, attr))
+
+
+def test_pipeline_kwargs_refused_before_allocation(tmp_path):
+    n, h, w, c = 4, 3, 4, 1
+    spool_root = tmp_path / "serial-only"
+    spool_root.mkdir()
+    provider = _CountingBombProvider(n, h, w, c)
+    request = _request(n)
+    for extra in (
+        {"provider_factory": lambda: None},
+        {"preparation_budget": {
+            "producer_grant_bytes": 1 << 20, "producers": 2,
+        }},
+        {"preparation_gate": lambda: {"effective_mode": "auto"}},
+    ):
+        with pytest.raises(
+            zext.CanonicalStackValidationError,
+            match="serial preparation only",
+        ):
+            zext.run_cell_prepare_once_external(
+                provider, request,
+                spool_root=spool_root,
+                column_batch=2,
+                reduction_block=(2, 2),
+                preparation_resources=_resources(h, w),
+                ram_budget_bytes=10 ** 9,
+                free_disk_bytes=10 ** 9,
+                **extra,
+            )
+    assert provider.calls == 0
+    assert list(spool_root.iterdir()) == []
+
+
+def test_resource_contract_nonwindowed_banded_and_ram_refusal(tmp_path):
+    n, h, w, c = 10, 6, 5, 3
+    fixed = _varying_fixed(n, c, seed=13)
+    request = _request(
+        n, rejection="winsorized_sigma_clip", combine="median",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    resources = _resources(
+        h, w, source_hw=(10, 9), source_roi_hw=(h, w), cache_bytes=7777
+    )
+    huge = 8 * 1024 * 1024 * 1024
+    plan = zext.plan_prepare_once_extents(
+        n_frames=n, height=h, width=w, channels=c,
+        halo_px=2, reduction_block=(2, 3), column_batch=4,
+        max_extent_rows=3,
+        ram_budget_bytes=huge, free_disk_bytes=huge,
+        preparation_resources=resources,
+    )
+    assert plan["mode"] == "banded"
+    assert plan["extent_count"] == 2
+    assert plan["ram"]["provider_window_bytes"] == h * w * (4 * c + 1)
+    assert plan["ram"]["metadata_cache_bytes"] >= 2 * 1024 * 1024 + n * 1024
+    assert plan["ram"]["provider_cache_bytes"] == 7777
+    assert plan["ram"]["preparation_grant_components"][
+        "full_frame_decode_bytes"
+    ] == 10 * 9 * (3 * 4 + 8 + 4)
+    assert plan["ram"]["phases"]["write"] == (
+        plan["ram"]["persistent_result_bytes"]
+        + 7777
+        + plan["ram"]["preparation_grant_peak_bytes"]
+    )
+    assert plan["ram"]["phases"]["reduce"] == (
+        plan["ram"]["persistent_result_bytes"]
+        + 7777
+        + plan["ram"]["reduce_tile_outputs_bytes"]
+        + plan["ram"]["batch_total_bytes"]
+    )
+    assert plan["ram"]["phases"]["finalize"] == (
+        plan["ram"]["persistent_result_bytes"]
+        + 7777
+        + plan["ram"]["finalize_total_bytes"]
+    )
+
+    # Missing/malformed truthful resource contract fails closed before plan.
+    for bad_resources, match in (
+        (None, "explicit truthful"),
+        ({"schema": "bad"}, "unsupported"),
+        ({
+            "schema": zext.PREPARE_ONCE_RESOURCE_CONTRACT_SCHEMA,
+            "source_hw": [h, w],
+            "source_roi_hw": [h + 1, w],
+            "provider_cache_bytes": 0,
+        }, "cannot exceed"),
+    ):
+        with pytest.raises(zext.ExternalBudgetError, match=match):
+            zext.plan_prepare_once_extents(
+                n_frames=n, height=h, width=w, channels=c,
+                halo_px=2, reduction_block=(2, 3), column_batch=4,
+                ram_budget_bytes=huge, free_disk_bytes=huge,
+                preparation_resources=bad_resources,
+            )
+
+    # Constrained RAM refusal is exclusive of the provider/source footprint
+    # grant and happens before provider or spool materialization.
+    tight = dict(plan["ram"])
+    tight.pop("budget_bytes")
+    tight.pop("fits")
+    tight_budget = int(plan["ram"]["peak_bytes"]) - 1
+    refused_plan = zext.plan_prepare_once_extents(
+        n_frames=n, height=h, width=w, channels=c,
+        halo_px=2, reduction_block=(2, 3), column_batch=4,
+        max_extent_rows=3,
+        ram_budget_bytes=tight_budget, free_disk_bytes=huge,
+        preparation_resources=resources,
+    )
+    assert refused_plan["refused"] is True
+    assert refused_plan["reason"] == "ram_budget_insufficient"
+    spool_root = tmp_path / "nonwindowed"
+    spool_root.mkdir()
+    bomb = _CountingBombProvider(n, h, w, c)
+    with pytest.raises(zext.ExternalBudgetError, match="before materialization"):
+        zext.run_cell_prepare_once_external(
+            bomb, request,
+            spool_root=spool_root,
+            column_batch=4,
+            reduction_block=(2, 3),
+            max_extent_rows=3,
+            preparation_resources=resources,
+            ram_budget_bytes=tight_budget,
+            free_disk_bytes=huge,
+        )
+    assert bomb.calls == 0
+    assert list(spool_root.iterdir()) == []
+
+    # Non-windowed provider (no prepare_window) falls back to full-cell
+    # preparation for every band; science is identical and the host model
+    # still priced the full patch provider window + explicit cache/grant.
+    old_root = tmp_path / "old-full"
+    old_root.mkdir()
+    def _make_full_provider():
+        return WindowedCanonicalProvider(
+            lambda i: (
+                _gen_frame(i, 0, h, 0, w, h=h, w=w, c=c),
+                _gen_support(i, 0, h, 0, w, h=h, w=w),
+            ),
+            n,
+            frame_ids=[f"f{i:05d}" for i in range(n)],
+            expected_hw=(h, w),
+            expected_channels=c,
+        )
+    old_result = zext.run_cell_streaming_external(
+        _make_full_provider(), request,
+        tile_size=None, column_batch=4, spool_root=old_root,
+        fixed=fixed, rejection_sink=None,
+        cell_id="cell", attempt_id="old",
+    )
+    run_root = tmp_path / "nonwindowed-run"
+    run_root.mkdir()
+    provider = _make_full_provider()
+    runtime = {}
+    result = zext.run_cell_prepare_once_external(
+        provider, request,
+        spool_root=run_root,
+        column_batch=4,
+        reduction_block=(2, 3),
+        max_extent_rows=3,
+        preparation_resources=resources,
+        ram_budget_bytes=huge,
+        free_disk_bytes=huge,
+        fixed=fixed,
+        rejection_sink=None,
+        cell_id="cell",
+        attempt_id="nonwindowed",
+        prepare_once_out=runtime,
+    )
+    assert runtime["extent_count"] == 2
+    assert runtime["preparations"] == n * 2
+    assert provider.full_prepared_count == n * 2
+    _assert_seven_planes_equal(old_result, result)
+
+
+def test_f2r_cache_retained_in_reduce_finalize_and_gpu_host_cap():
+    # Reduction-dominant, single-extent height (no band fallback). The decoded
+    # provider cache is live until outer close(), so it must be priced in
+    # write, reduce AND finalize; 310 MB admitted the old write-only model.
+    n, h, w, c = 100, 1, 30000, 1
+    cache = 12_000_000
+    resources = _resources(h, w, cache_bytes=cache)
+    common = dict(
+        n_frames=n, height=h, width=w, channels=c,
+        halo_px=0, reduction_block=None, column_batch=30000,
+        free_disk_bytes=10 ** 12, preparation_resources=resources,
+    )
+    refused = zext.plan_prepare_once_extents(
+        ram_budget_bytes=310_000_000, **common
+    )
+    assert refused["refused"] is True
+    assert refused["reason"] == "ram_budget_insufficient"
+    assert refused["smallest_unit"]["ram"]["peak_bytes"] == 317_580_000
+    assert refused["smallest_unit"]["ram"]["fits"] is False
+
+    accepted = zext.plan_prepare_once_extents(
+        ram_budget_bytes=320_000_000, **common
+    )
+    assert accepted["refused"] is False
+    assert accepted["mode"] == "whole_cell"
+    ram = accepted["ram"]
+    assert ram["phases"]["reduce"] == (
+        ram["persistent_result_bytes"] + cache
+        + ram["reduce_tile_outputs_bytes"] + ram["batch_total_bytes"]
+    )
+    assert ram["phases"]["finalize"] == (
+        ram["persistent_result_bytes"] + cache + ram["finalize_total_bytes"]
+    )
+    assert ram["phases"]["write"] == (
+        ram["persistent_result_bytes"] + cache
+        + ram["preparation_grant_peak_bytes"]
+    )
+    assert ram["peak_bytes"] == 317_580_000
+    assert ram["peak_bytes"] == ram["phases"]["reduce"]
+    assert ram["phases"]["reduce"] > (
+        ram["persistent_result_bytes"]
+        + ram["reduce_tile_outputs_bytes"] + ram["batch_total_bytes"]
+    )
+    assert ram["phases"]["finalize"] > (
+        ram["persistent_result_bytes"] + ram["finalize_total_bytes"]
+    )
+    assert ram["provider_cache_retained_through"] == [
+        "write", "reduce", "finalize"
+    ]
+
+    # Reviewer geometry (N=100, 100x100 RGB, huge column_batch, whole reduction
+    # block): the corrected whole candidate peak is 316,940,000 B, not
+    # 304,940,000 B.
+    report_res = _resources(100, 100, cache_bytes=12_000_000)
+    report_cand = zext._price_prepare_once_candidate(
+        band_rows=100,
+        n_frames=100, height=100, width=100, channels=3, halo_px=0,
+        reduction_block=None, column_batch=30000,
+        ram_budget_bytes=310_000_000, free_disk_bytes=10 ** 12,
+        resident_unit_bytes=0, result_unit_bytes=0,
+        rejection_sink=True, equalize_rgb=False,
+        rejection="winsorized_sigma_clip", combine="mean",
+        preparation_resources=zext._normalize_prepare_once_resources(report_res),
+    )
+    assert report_cand["admitted"] is False
+    assert report_cand["ram"]["peak_bytes"] == 316_940_000
+    assert report_cand["ram"]["phases"]["reduce"] == 316_940_000
+    assert report_cand["ram"]["phases"]["finalize"] == 13_190_000
+
+    # Downstream GPU host-cap binding consumes the corrected peak: a record
+    # admitted under the old 304,940,000-like host phase budget (310 MB) is
+    # rejected; a wider 320 MB host budget binds cleanly.
+    probe = {
+        "available": True, "device": "fake0", "cupy_version": "fake",
+        "vram_total_bytes": 1024 * 1024 * 1024,
+        "vram_free_bytes": 512 * 1024 * 1024,
+    }
+    def _gpu_record(host_phase):
+        return zgx.plan_external_gpu(
+            requested=True, probe=probe,
+            host_phase_budget_bytes=host_phase,
+            host_batch=30000, n_frames=n,
+            interior_hw=(h, w), channels=c, tile_size=1,
+            cells_in_flight=1, active_scheduler=True,
+        )
+    rec_tight = _gpu_record(310_000_000)
+    assert rec_tight["admitted"] is True
+    bind_tight = zext.validate_prepare_once_gpu_admission(
+        rec_tight,
+        n_frames=n, channels=c,
+        actual_positions=30000, actual_interior_hw=(h, w),
+        a1_host_peak_bytes=accepted["ram"]["peak_bytes"],
+        a1_ram_budget_bytes=320_000_000,
+    )
+    assert bind_tight["ok"] is False
+    assert bind_tight["reason"] == "gpu_admission_host_budget_insufficient"
+    rec_wide = _gpu_record(320_000_000)
+    assert rec_wide["admitted"] is True
+    bind_wide = zext.validate_prepare_once_gpu_admission(
+        rec_wide,
+        n_frames=n, channels=c,
+        actual_positions=30000, actual_interior_hw=(h, w),
+        a1_host_peak_bytes=accepted["ram"]["peak_bytes"],
+        a1_ram_budget_bytes=320_000_000,
+    )
+    assert bind_wide["ok"] is True
+
+
+def test_telemetry_separates_extents_blocks_microblocks_and_is_bounded(tmp_path):
+    n, h, w, c = 10, 9, 6, 3
+    fixed = _varying_fixed(n, c, seed=17)
+    request = _request(
+        n, rejection="kappa_sigma", combine="mean",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    spool_root = tmp_path / "telemetry"
+    spool_root.mkdir()
+    runtime, spool_info = {}, {}
+    zext.run_cell_prepare_once_external(
+        _make_provider(n, h, w, c), request,
+        spool_root=spool_root,
+        column_batch=3,
+        reduction_block=(1, 2),
+        max_extent_rows=4,
+        preparation_resources=_resources(h, w),
+        ram_budget_bytes=512 * 1024 * 1024,
+        free_disk_bytes=512 * 1024 * 1024,
+        fixed=fixed,
+        rejection_sink=None,
+        cell_id="cell",
+        attempt_id="telemetry",
+        prepare_once_out=runtime,
+        spool_out=spool_info,
+    )
+    eb = runtime["executed_batch"]
+    assert eb["schema"] == "zemosaic-prepare-once-executed-batch-v1"
+    assert eb["requested_column_batch"] == 3
+    assert eb["extent_count"] == runtime["extent_count"] == 3
+    assert eb["reduction_block_count"] == 27
+    assert eb["micro_block_count"] == 54
+    assert eb["max_blocks_in_one_reduction_block"] == 2
+    assert eb["max_block_positions"] == 3
+    assert eb["max_block_interior_hw"] == [1, 2]
+    assert eb["rows_per_batch_at_max"] == 1
+    assert eb["cols_per_batch_at_max"] == 1
+    assert eb["max_reduction_block_interior_hw"] == [1, 2]
+    assert eb["distinct_rows_per_batch"] == [1]
+    assert eb["distinct_cols_per_batch"] == [1]
+    assert eb["distinct_truncated"] is False
+    assert "tiles" not in eb
+    assert "max_blocks_in_one_tile" not in eb
+    assert spool_info["executed_batch"] == eb
+    assert runtime["preparation_mode"] == "serial"
+    assert "preparation_pipeline" not in spool_info
+
+
+def test_all_invalid_nan_and_partial_validity_parity(tmp_path):
+    n, h, w, c = 9, 6, 5, 3
+    fixed = _varying_fixed(n, c, seed=19)
+    request = _request(
+        n, rejection="winsorized_sigma_clip", combine="median",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    def _provider():
+        def _sup(i, y0, y1, x0, x1):
+            m = _gen_support(i, y0, y1, x0, x1, h=h, w=w)
+            yy, xx = np.mgrid[y0:y1, x0:x1]
+            m &= ~((yy == 1) & (xx == 1))
+            return m
+        def _prep_w(i, y0, y1, x0, x1):
+            return (
+                _gen_frame(i, y0, y1, x0, x1, h=h, w=w, c=c),
+                _sup(i, y0, y1, x0, x1),
+            )
+        return WindowedCanonicalProvider(
+            lambda i: _prep_w(i, 0, h, 0, w), n,
+            frame_ids=[f"f{i:05d}" for i in range(n)],
+            expected_hw=(h, w),
+            prepare_window=_prep_w,
+            expected_channels=c,
+        )
+    old_root = tmp_path / "old-nan"
+    old_root.mkdir()
+    old_result = zext.run_cell_streaming_external(
+        _provider(), request,
+        tile_size=3, column_batch=4, spool_root=old_root,
+        fixed=fixed, rejection_sink=None,
+        cell_id="cell", attempt_id="old",
+    )
+    new_root = tmp_path / "new-nan"
+    new_root.mkdir()
+    result = zext.run_cell_prepare_once_external(
+        _provider(), request,
+        spool_root=new_root,
+        column_batch=4,
+        reduction_block=(2, 2),
+        max_extent_rows=3,
+        preparation_resources=_resources(h, w),
+        ram_budget_bytes=512 * 1024 * 1024,
+        free_disk_bytes=512 * 1024 * 1024,
+        fixed=fixed,
+        rejection_sink=None,
+        cell_id="cell",
+        attempt_id="nan",
+    )
+    _assert_seven_planes_equal(old_result, result)
+    assert np.array_equal(old_result.rejection_mask, result.rejection_mask)
+    assert np.isnan(result.science[1, 1, :]).all()
+    assert np.isnan(old_result.science[1, 1, :]).all()
+    assert not result.valid_mask[1, 1, :].any()
+    assert result.surviving_sample_count[1, 1, :].sum() == 0
+    assert result.support_w1[1, 1] == 0.0
+    assert result.support_w2[1, 1] == 0.0
+
+
+def test_gpu_admission_binding_and_logical_fallback(tmp_path, monkeypatch):
+    from dataclasses import replace
+    n, h, w, c = 8, 4, 5, 3
+    fixed = _varying_fixed(n, c, seed=23)
+    request_cpu = _request(
+        n, rejection="kappa_sigma", combine="mean",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    request_gpu = replace(request_cpu, backend="gpu")
+    resources = _resources(h, w)
+    huge = 8 * 1024 * 1024 * 1024
+    plan = zext.plan_prepare_once_extents(
+        n_frames=n, height=h, width=w, channels=c,
+        halo_px=2, reduction_block=(2, 3), column_batch=6,
+        ram_budget_bytes=huge, free_disk_bytes=huge,
+        preparation_resources=resources,
+    )
+    max_bh, max_bw = plan["ram"]["block_hw"]
+    resolved = zext.resolve_column_batch(
+        6, interior_hw=(max_bh, max_bw), channels=c
+    )
+    positions = int(resolved["batch_positions"])
+    probe_small = {
+        "available": True, "device": "fake0", "cupy_version": "fake",
+        "vram_total_bytes": 1024 * 1024 * 1024,
+        "vram_free_bytes": 512 * 1024 * 1024,
+    }
+    admitted = zgx.plan_external_gpu(
+        requested=True,
+        probe=probe_small,
+        host_phase_budget_bytes=huge,
+        host_batch=positions,
+        n_frames=n,
+        interior_hw=(max_bh, max_bw),
+        channels=c,
+        tile_size=1,
+        cells_in_flight=1,
+        active_scheduler=True,
+    )
+    assert admitted["admitted"] is True
+    kwargs = dict(
+        n_frames=n, channels=c,
+        actual_positions=positions,
+        actual_interior_hw=(max_bh, max_bw),
+        a1_host_peak_bytes=plan["ram"]["peak_bytes"],
+        a1_ram_budget_bytes=huge,
+    )
+    ok = zext.validate_prepare_once_gpu_admission(admitted, **kwargs)
+    assert ok["ok"] is True
+    assert ok["reason"] == "gpu_admission_bound"
+    assert ok["cap_not_enlarged"] is True
+    assert zext.validate_prepare_once_gpu_admission(None, **kwargs)["reason"] == (
+        "gpu_admission_missing"
+    )
+    for bad in ("x", [1], 3, True):
+        rec = zext.validate_prepare_once_gpu_admission(bad, **kwargs)
+        assert rec["ok"] is False
+        assert rec["reason"] == "gpu_admission_invalid_type"
+    over_pos = zext.validate_prepare_once_gpu_admission(
+        admitted,
+        **{**kwargs, "actual_positions": positions + 1},
+    )
+    assert over_pos["ok"] is False
+    assert over_pos["reason"] == "gpu_admission_oversize_microbatch"
+    tight_cap = dict(admitted)
+    tight_cap["device"] = dict(admitted["device"])
+    tight_cap["device"]["block_budget_bytes"] = (
+        int(ok["required_block_bytes"]) - 1
+    )
+    cap_rec = zext.validate_prepare_once_gpu_admission(tight_cap, **kwargs)
+    assert cap_rec["ok"] is False
+    assert cap_rec["reason"] == "gpu_admission_exceeds_device_cap"
+    host_rec = zext.validate_prepare_once_gpu_admission(
+        admitted,
+        **{**kwargs, "a1_host_peak_bytes": huge + 1,
+           "a1_ram_budget_bytes": huge + 2},
+    )
+    assert host_rec["ok"] is False
+    assert host_rec["reason"] == "gpu_admission_host_budget_insufficient"
+    frame_rec = zext.validate_prepare_once_gpu_admission(
+        {**admitted, "n_frames": n + 1}, **kwargs
+    )
+    assert frame_rec["ok"] is False
+    assert frame_rec["reason"] == "gpu_admission_frames_mismatch"
+
+    # Old CPU oracle.
+    old_root = tmp_path / "old-gpu"
+    old_root.mkdir()
+    old_result = zext.run_cell_streaming_external(
+        _make_provider(n, h, w, c), request_cpu,
+        tile_size=None, column_batch=6, spool_root=old_root,
+        fixed=fixed, rejection_sink=None,
+        cell_id="cell", attempt_id="old",
+    )
+    orig_resolve = zext._resolve_backend
+    monkeypatch.setattr(
+        zext, "_resolve_backend",
+        lambda backend: (
+            "gpu" if str(backend).strip().lower() == "gpu"
+            else orig_resolve(backend)
+        ),
+    )
+
+    # Missing/mismatched admission rejects GPU BEFORE any GPU attempt and
+    # records truthful sticky-CPU provenance.
+    for admission, expected_reason in (
+        (None, "gpu_admission_missing"),
+        ("not-a-dict", "gpu_admission_invalid_type"),
+        ({**admitted, "batch": {**admitted["batch"],
+                                "selected": positions - 1,
+                                "positions": positions - 1}},
+         "gpu_admission_oversize_microbatch"),
+    ):
+        run_root = tmp_path / f"gpu-reject-{expected_reason}"
+        run_root.mkdir()
+        runtime, fallback = {}, {}
+        sink = BoundedCountingRejectionSink((n, h, w, c))
+        result = zext.run_cell_prepare_once_external(
+            _make_provider(n, h, w, c), request_gpu,
+            spool_root=run_root,
+            column_batch=6,
+            reduction_block=(2, 3),
+            preparation_resources=resources,
+            ram_budget_bytes=huge,
+            free_disk_bytes=huge,
+            fixed=fixed,
+            rejection_sink=sink,
+            cell_id="cell",
+            attempt_id="gpu-reject",
+            gpu_probe=probe_small,
+            gpu_admission=admission,
+            gpu_fallback_out=fallback,
+            prepare_once_out=runtime,
+        )
+        assert runtime["requested_backend"] == "gpu"
+        assert runtime["effective_backend"] == "cpu"
+        assert runtime["gpu_blocks"] == 0
+        assert runtime["cpu_blocks"] > 0
+        assert runtime["gpu_admission_binding"]["reason"] == expected_reason
+        assert fallback["effective_backend"] == "cpu"
+        assert fallback["sticky_cpu"] is True
+        assert fallback["device_fallback"] is True
+        assert fallback["device_fallback_reason"] == expected_reason
+        _assert_seven_planes_equal(old_result, result)
+        assert sink.true_count == int(
+            np.count_nonzero(old_result.rejection_mask)
+        )
+
+    # Valid admission + logical GPU runtime failure: one GPU attempt, sink
+    # rollback, sticky CPU for remaining blocks, point-of-use cap not enlarged.
+    class _FakeGpuError(RuntimeError):
+        pass
+
+    calls = []
+    orig_reduce = zext.reduce_spooled_extent_block
+    def _fake_reduce(*args, **kwargs):
+        if kwargs.get("backend") == "gpu":
+            calls.append("gpu")
+            raise _FakeGpuError("simulated GPU runtime failure")
+        calls.append("cpu")
+        return orig_reduce(*args, **kwargs)
+    monkeypatch.setattr(zext, "reduce_spooled_extent_block", _fake_reduce)
+    monkeypatch.setattr(
+        zext, "is_gpu_runtime_error",
+        lambda exc: isinstance(exc, _FakeGpuError),
+    )
+    run_root = tmp_path / "gpu-fallback"
+    run_root.mkdir()
+    runtime, fallback = {}, {}
+    sink = BoundedCountingRejectionSink((n, h, w, c))
+    probe_big = {
+        "available": True, "device": "fake0", "cupy_version": "fake",
+        "vram_total_bytes": 8 * 1024 * 1024 * 1024,
+        "vram_free_bytes": 6 * 1024 * 1024 * 1024,
+    }
+    result = zext.run_cell_prepare_once_external(
+        _make_provider(n, h, w, c), request_gpu,
+        spool_root=run_root,
+        column_batch=6,
+        reduction_block=(2, 3),
+        preparation_resources=resources,
+        ram_budget_bytes=huge,
+        free_disk_bytes=huge,
+        fixed=fixed,
+        rejection_sink=sink,
+        cell_id="cell",
+        attempt_id="gpu-fallback",
+        gpu_probe=probe_big,
+        gpu_admission=admitted,
+        gpu_fallback_out=fallback,
+        prepare_once_out=runtime,
+    )
+    assert calls.count("gpu") == 1
+    assert calls.count("cpu") == runtime["executed_batch"]["reduction_block_count"]
+    assert runtime["requested_backend"] == "gpu"
+    assert runtime["effective_backend"] == "cpu"
+    assert runtime["gpu_admission_binding"]["ok"] is True
+    assert fallback["fallback_count"] == 1
+    assert fallback["effective_backend"] == "cpu"
+    assert fallback["sticky_cpu"] is True
+    assert fallback["point_of_use"]["ok"] is True
+    assert fallback["point_of_use"]["cap_not_enlarged"] is True
+    assert fallback["point_of_use"]["effective_cap_bytes"] == (
+        admitted["device"]["budget_bytes"]
+    )
+    _assert_seven_planes_equal(old_result, result)
+    assert sink.true_count == int(
+        np.count_nonzero(old_result.rejection_mask)
+    )
+
+
+def test_product_integration_seam_scratch_root_accounting_and_retain(tmp_path, monkeypatch):
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    n, h, w, c = 8, 5, 6, 1
+    fixed = _varying_fixed(n, c, seed=5)
+    config = types.SimpleNamespace(
+        normalization="none", weighting="none",
+        rejection="winsorized_sigma_clip", combine="median",
+        reference_index=0, taper="footprint", taper_px=1.0,
+        taper_floor=0.0, backend="cpu", equalize_rgb=False,
+        sigma_low=3.0, sigma_high=3.0,
+        winsor_limit_low=0.2, winsor_limit_high=0.2, max_iters=1,
+    )
+    patch = types.SimpleNamespace(
+        patch=types.SimpleNamespace(height=h, width=w), halo_px=2
+    )
+    old_make = zz._make_cell_provider
+    old_extract = zz.za.extract_minitile
+    old_resolve_m33 = zz._resolve_m33_preparation_pipeline
+    monkeypatch.setattr(
+        zz, "_make_cell_provider",
+        lambda *args, **kwargs: _make_provider(n, h, w, c),
+    )
+    monkeypatch.setattr(zz.za, "extract_minitile", lambda patch_, sres: sres)
+    try:
+        # Existing product route (no option) stays byte-identical.
+        root_old = tmp_path / "cache-old"
+        spool_old = tmp_path / "external-spool-old"
+        spool_old.mkdir()
+        info_old = {}
+        _, sres_old = zz._run_cell_external(
+            root_old, patch, config, None,
+            tile_size=2, column_batch=3,
+            spool_root=str(spool_old),
+            fixed=fixed, storage_info=info_old,
+            cell_id="cell", attempt_id="old",
+            required_free_bytes=0,
+        )
+        assert "prepare_once" not in info_old
+        assert "prepare_once" not in info_old["external"]
+
+        # Guarded prepare-once seam: explicit scratch root is the passed
+        # spool_root; accounting includes computed result/resident disk units.
+        root_new = tmp_path / "cache-new"
+        spool_new = tmp_path / "external-spool-new"
+        spool_new.mkdir()
+        info_new = {}
+        monkeypatch.setattr(
+            zz, "_resolve_m33_preparation_pipeline",
+            lambda **kwargs: (_ for _ in ()).throw(
+                AssertionError("M33 pipeline must be skipped in prepare-once")
+            ),
+        )
+        _, sres_new = zz._run_cell_external(
+            root_new, patch, config, None,
+            tile_size=2, column_batch=3,
+            spool_root=str(spool_new),
+            fixed=fixed, storage_info=info_new,
+            cell_id="cell", attempt_id="new-retain",
+            required_free_bytes=0,
+            retain_for_commit=True,
+            prepare_once_options={
+                "ram_budget_bytes": 256 * 1024 * 1024,
+                "free_disk_bytes": 128 * 1024 * 1024,
+                "reduction_block": (2, 3),
+                "max_extent_rows": 2,
+                "preparation_resources": _resources(h, w),
+            },
+        )
+        po = info_new["external"]["prepare_once"]
+        assert po["preparation_mode"] == "serial"
+        assert po["mode"] == "banded"
+        assert po["extent_count"] == 3
+        assert po["preparations"] == n * 3
+        assert po["preparations_match"] is True
+        disk = po["plan"]["disk"]
+        assert disk["result_unit_bytes"] > 0
+        assert disk["resident_unit_bytes"] >= 0
+        assert disk["disk_envelope_bytes"] == (
+            disk["peak_extent_file_bytes"]
+            + disk["cleanup_margin_bytes"]
+            + disk["resident_unit_bytes"]
+            + disk["result_unit_bytes"]
+        )
+        assert info_new["external_spool"]["prepare_once"]["preparations"] == n * 3
+        assert info_new["prepare_once"]["preparations"] == n * 3
+        assert "preparation_pipeline" not in info_new["external_spool"]
+        assert "preparation_pipeline" not in info_new["external"]
+        eb = po["executed_batch"]
+        assert eb["schema"] == "zemosaic-prepare-once-executed-batch-v1"
+        assert eb["extent_count"] == 3
+        assert eb["reduction_block_count"] > 0
+        assert eb["micro_block_count"] > 0
+        ext = info_new["external"]
+        assert ext["column_batch"] == 3
+        assert ext["requested_column_batch"] == eb["requested_column_batch"]
+        assert ext["effective_column_batch"] == eb["plan_worst_batch_positions"]
+        assert ext["executed_column_batch"] == eb["max_block_positions"]
+        assert ext["executed_rows_per_batch"] == eb["rows_per_batch_at_max"]
+        assert ext["executed_cols_per_batch"] == eb["cols_per_batch_at_max"]
+        assert ext["executed_batch_positions"] == eb["max_block_positions"]
+        # Proves the published geometry is the A1 actual geometry, not the old
+        # tile_size=2 legacy geometry (which would resolve cols=2, positions=2).
+        assert ext["executed_cols_per_batch"] == 3
+        assert ext["executed_batch_positions"] == 3
+        _assert_seven_planes_equal(sres_old.result, sres_new.result)
+
+        # retain_for_commit kept the READY attempt for the caller's durable
+        # commit; cleanup_after_commit is the only authority that removes it.
+        attempt_dir = spool_new / "cell" / "new-retain"
+        assert attempt_dir.is_dir()
+        assert (attempt_dir / zext.SPOOL_MANIFEST_NAME).is_file()
+        report = zext.cleanup_after_commit(spool_new, "cell")
+        assert report["cleaned_committed"] == 1
+        assert not attempt_dir.exists()
+    finally:
+        monkeypatch.setattr(zz, "_make_cell_provider", old_make)
+        monkeypatch.setattr(zz.za, "extract_minitile", old_extract)
+        monkeypatch.setattr(
+            zz, "_resolve_m33_preparation_pipeline", old_resolve_m33
+        )
+
+
+def test_product_source_context_derives_resource_contract_and_refuses_pipeline(
+    tmp_path, monkeypatch
+):
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    n, h, w, c = 8, 5, 6, 3
+    fixed = _varying_fixed(n, c, seed=29)
+    config = types.SimpleNamespace(
+        normalization="none", weighting="none",
+        rejection="kappa_sigma", combine="mean",
+        reference_index=0, taper="footprint", taper_px=1.0,
+        taper_floor=0.0, backend="cpu", equalize_rgb=False,
+        sigma_low=3.0, sigma_high=3.0,
+        winsor_limit_low=0.2, winsor_limit_high=0.2, max_iters=1,
+    )
+    patch = types.SimpleNamespace(
+        patch=types.SimpleNamespace(height=h, width=w), halo_px=2
+    )
+    frame = types.SimpleNamespace(shape_hw=(12, 10))
+    bounds = types.SimpleNamespace(y0=2, y1=7, x0=1, x1=6)
+    source_context = zz._CellSourceContext(
+        planned=((frame, bounds),),
+        patch_wcs_header="synthetic-header",
+        patch_hw=(h, w),
+    )
+    provider = _make_provider(n, h, w, c)
+    provider.source_frame_cache = types.SimpleNamespace(
+        enabled=True, frame_bytes=321, n_frames=n
+    )
+    old_make = zz._make_cell_provider
+    old_extract = zz.za.extract_minitile
+    old_resolve_m33 = zz._resolve_m33_preparation_pipeline
+    monkeypatch.setattr(
+        zz, "_make_cell_provider",
+        lambda *args, **kwargs: provider,
+    )
+    monkeypatch.setattr(zz.za, "extract_minitile", lambda patch_, sres: sres)
+    monkeypatch.setattr(
+        zz, "_resolve_m33_preparation_pipeline",
+        lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError("M33 pipeline must be skipped in prepare-once")
+        ),
+    )
+    try:
+        spool_root = tmp_path / "ctx-spool"
+        spool_root.mkdir()
+        info = {}
+        zz._run_cell_external(
+            tmp_path / "cache", patch, config, None,
+            tile_size=2, column_batch=3,
+            spool_root=str(spool_root),
+            fixed=fixed, storage_info=info,
+            cell_id="cell", attempt_id="ctx",
+            required_free_bytes=0,
+            source_context=source_context,
+            prepare_once_options={
+                "ram_budget_bytes": 256 * 1024 * 1024,
+                "free_disk_bytes": 128 * 1024 * 1024,
+                "reduction_block": (2, 3),
+            },
+        )
+        resources = info["prepare_once"]["plan"]["preparation_resources"]
+        assert resources["source_hw"] == [12, 10]
+        assert resources["source_roi_hw"] == [5, 5]
+        assert resources["provider_cache_bytes"] == 321 * n
+        assert info["prepare_once"]["plan"]["ram"][
+            "preparation_grant_components"
+        ]["provider_window_bytes"] == h * w * (4 * c + 1)
+        assert info["prepare_once"]["plan"]["ram"]["provider_cache_bytes"] == 321 * n
+
+        # Product source_context also derives the A1 independent-provider
+        # factory for two-producer opt-in (no M33 grant/pipeline).
+        state = _new_producer_state()
+        monkeypatch.setattr(
+            zz._CellSourceContext, "pipeline_provider_factory",
+            lambda self, **kwargs: _make_test_factory(n, h, w, c, state),
+        )
+        spool_root2 = tmp_path / "ctx-spool-2"
+        spool_root2.mkdir()
+        info2 = {}
+        zz._run_cell_external(
+            tmp_path / "cache2", patch, config, None,
+            tile_size=2, column_batch=3,
+            spool_root=str(spool_root2),
+            fixed=fixed, storage_info=info2,
+            cell_id="cell", attempt_id="ctx2",
+            required_free_bytes=0,
+            source_context=source_context,
+            prepare_once_options={
+                "ram_budget_bytes": 512 * 1024 * 1024,
+                "free_disk_bytes": 256 * 1024 * 1024,
+                "reduction_block": (2, 3),
+                "producers": 2,
+                "live_ram_probe": lambda: 8 * 1024 * 1024 * 1024,
+                "cpu_count_probe": lambda: 4,
+            },
+        )
+        adm2 = info2["prepare_once"]["producer_admission"]
+        assert adm2["effective_producers"] == 2
+        assert adm2["fallback"] is False
+        assert info2["prepare_once"]["preparation_mode"] == "two_producer"
+        assert state["opens"] == 2 * info2["prepare_once"]["extent_count"]
+        assert state["closes"] == state["opens"]
+        assert all(p.closed for p in state["providers"])
+
+        # Product seam refuses pipeline kwargs in prepare_once options.
+        bad_spool = tmp_path / "bad-spool"
+        bad_spool.mkdir()
+        with pytest.raises(ValueError, match="serial-preparation only"):
+            zz._run_cell_external(
+                tmp_path / "cache-bad", patch, config, None,
+                tile_size=2, column_batch=3,
+                spool_root=str(bad_spool),
+                fixed=fixed, storage_info={},
+                cell_id="cell", attempt_id="bad",
+                required_free_bytes=0,
+                source_context=source_context,
+                prepare_once_options={
+                    "ram_budget_bytes": 256 * 1024 * 1024,
+                    "free_disk_bytes": 128 * 1024 * 1024,
+                    "preparation_budget": {
+                        "producer_grant_bytes": 1 << 20, "producers": 2,
+                    },
+                },
+            )
+        assert list(bad_spool.iterdir()) == []
+    finally:
+        monkeypatch.setattr(zz, "_make_cell_provider", old_make)
+        monkeypatch.setattr(zz.za, "extract_minitile", old_extract)
+        monkeypatch.setattr(
+            zz, "_resolve_m33_preparation_pipeline", old_resolve_m33
+        )
+
+
+def _assert_full_parity(a, b):
+    _assert_seven_planes_equal(a, b)
+    assert np.array_equal(a.rejection_mask, b.rejection_mask)
+    assert a.initial_sample_count == b.initial_sample_count
+    assert a.rejected_sample_count == b.rejected_sample_count
+    assert a.iterations_used == b.iterations_used
+    assert a.low_n_cell_count == b.low_n_cell_count
+    assert a.degenerate_cell_count == b.degenerate_cell_count
+
+
+def test_parallel_two_producers_exact_whole_banded_and_accounting(tmp_path):
+    n, h, w, c = 10, 9, 6, 3
+    fixed = _varying_fixed(n, c, seed=31)
+    request = _request(
+        n, rejection="winsorized_sigma_clip", combine="median",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    resources = _resources(
+        h, w, cache_bytes=1234, producer_cache_bytes=1111
+    )
+    huge = 2 * 1024 * 1024 * 1024
+    for max_rows in (None, 4):
+        serial_root = tmp_path / f"serial-{max_rows}"
+        serial_root.mkdir()
+        serial_rt = {}
+        serial_provider = _make_provider(n, h, w, c)
+        serial = zext.run_cell_prepare_once_external(
+            serial_provider, request,
+            spool_root=serial_root,
+            column_batch=4,
+            reduction_block=(3, 2),
+            max_extent_rows=max_rows,
+            preparation_resources=resources,
+            ram_budget_bytes=huge,
+            free_disk_bytes=huge,
+            fixed=fixed,
+            rejection_sink=None,
+            cell_id="cell",
+            attempt_id="serial",
+            prepare_once_out=serial_rt,
+        )
+        extents = int(serial_rt["extent_count"])
+        assert serial_provider.prepared_count == n * extents
+        assert serial_rt["producer_admission"]["effective_producers"] == 1
+        assert serial_rt["preparation_mode"] == "serial"
+
+        par_root = tmp_path / f"parallel-{max_rows}"
+        par_root.mkdir()
+        state = _new_producer_state()
+        factory = _make_test_factory(n, h, w, c, state)
+        base_provider = _make_provider(n, h, w, c)
+        par_rt, par_spool = {}, {}
+        parallel = zext.run_cell_prepare_once_external(
+            base_provider, request,
+            spool_root=par_root,
+            column_batch=4,
+            reduction_block=(3, 2),
+            max_extent_rows=max_rows,
+            preparation_resources=resources,
+            producers=2,
+            producer_factory=factory,
+            live_ram_probe=lambda: huge,
+            cpu_count_probe=lambda: 4,
+            ram_budget_bytes=huge,
+            free_disk_bytes=huge,
+            fixed=fixed,
+            rejection_sink=None,
+            cell_id="cell",
+            attempt_id="parallel",
+            prepare_once_out=par_rt,
+            spool_out=par_spool,
+        )
+        _assert_full_parity(serial, parallel)
+        assert base_provider.prepared_count == 0
+        plan = par_rt["plan"]
+        assert plan["mode"] == serial_rt["plan"]["mode"]
+        assert plan["extent_count"] == extents
+        assert par_rt["preparation_mode"] == "two_producer"
+        adm = par_rt["producer_admission"]
+        assert adm["requested_producers"] == 2
+        assert adm["effective_producers"] == 2
+        assert adm["fallback"] is False
+        assert adm["reason"] == "two_producer_ram_and_cpu_admitted"
+        assert adm["effective_host_peak_bytes"] == max(
+            plan["ram"]["peak_bytes"],
+            plan["two_producer_ram"]["peak_bytes"],
+        )
+        assert plan["two_producer_ram"]["peak_bytes"] > plan["ram"]["peak_bytes"]
+        two = plan["two_producer_ram"]
+        host = two["host"]
+        assert host["producer_count"] == 2
+        assert host["producer_provider_cache_total_bytes"] == 2 * 1111
+        assert two["peak_bytes"] == max(host["phases"].values())
+        assert host["phases"]["write"] == (
+            host["persistent_result_bytes"]
+            + 1234
+            + 2 * host["preparation_grant_peak_bytes"]
+            + 2 * 1111
+            + host["base_provider_window_bytes"]
+            + host["writer_state_bytes"]
+        )
+        assert host["phases"]["reduce"] == (
+            host["persistent_result_bytes"]
+            + 1234
+            + host["base_provider_window_bytes"]
+            + host["writer_state_bytes"]
+            + host["reduce_tile_outputs_bytes"]
+            + host["batch_total_bytes"]
+        )
+        assert host["phases"]["finalize"] == (
+            host["persistent_result_bytes"]
+            + 1234
+            + host["base_provider_window_bytes"]
+            + host["writer_state_bytes"]
+            + host["finalize_total_bytes"]
+        )
+        expected_grants = [
+            int(e["preparation_grant_peak_bytes"]) for e in plan["extents"]
+        ]
+        assert two["grant_bytes_by_extent"] == expected_grants
+        assert adm["two_producer_grant_geometry"][
+            "max_extent_extended_hw"
+        ] == two["max_extent_extended_hw"]
+        assert two["max_extent_extended_hw"] == [
+            max(int(e["extended_hw"][0]) for e in plan["extents"]),
+            max(int(e["extended_hw"][1]) for e in plan["extents"]),
+        ]
+        pr = par_rt["producer_runtime"]
+        assert pr["effective_producers"] == 2
+        assert pr["two_producer_extents"] == extents
+        assert pr["serial_extents"] == 0
+        assert pr["prepared"] == n * extents
+        assert pr["written"] == n * extents
+        assert pr["dropped"] == 0
+        assert pr["provider_opens"] == 2 * extents
+        assert pr["provider_closes"] == 2 * extents
+        assert pr["provider_close_failures"] == 0
+        assert pr["extent_modes"] == ["two_producer"] * extents
+        assert pr["grant_bytes_by_extent"] == expected_grants
+        assert pr["two_producer_grant_bytes"] == expected_grants
+        assert pr["ledger_capacity_bytes"] == 2 * max(expected_grants)
+        assert 0 < pr["ledger_peak_used_bytes"] <= pr["ledger_capacity_bytes"]
+        assert pr["max_inflight_bytes"] <= pr["ledger_capacity_bytes"]
+        assert pr["ledger_reservations"] == n * extents
+        assert par_spool["producer_admission"]["effective_producers"] == 2
+        assert par_spool["prepare_once"]["producer_runtime"]["prepared"] == (
+            n * extents
+        )
+        prepared_indices = [idx for _owner, idx in state["prepared"]]
+        assert len(prepared_indices) == n * extents
+        for idx in range(n):
+            assert prepared_indices.count(idx) == extents
+        assert state["opens"] == 2 * extents
+        assert state["closes"] == 2 * extents
+        assert all(p.closed for p in state["providers"])
+
+
+def test_ordered_completion_writer_credits_and_real_grant_geometry(tmp_path):
+    n, h, w, c = 8, 10, 6, 3
+    fixed = _varying_fixed(n, c, seed=37)
+    request = _request(
+        n, rejection="kappa_sigma", combine="mean",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    resources = _resources(h, w)
+    huge = 2 * 1024 * 1024 * 1024
+    plan = zext.plan_prepare_once_extents(
+        n_frames=n, height=h, width=w, channels=c,
+        halo_px=2, reduction_block=(2, 3), column_batch=4,
+        ram_budget_bytes=int(huge), free_disk_bytes=int(huge),
+        preparation_resources=resources,
+    )
+    assert plan["refused"] is False
+    old_root = tmp_path / "old"
+    old_root.mkdir()
+    oracle = zext.run_cell_streaming_external(
+        _make_provider(n, h, w, c), request,
+        tile_size=None, column_batch=4, spool_root=old_root,
+        fixed=fixed, rejection_sink=None, cell_id="cell", attempt_id="old",
+    )
+    state = _new_producer_state()
+    factory = _make_test_factory(
+        n, h, w, c, state,
+        behaviors=[
+            {"delay_by_index": {0: 0.08}},
+            {"delay_by_index": {0: 0.08}},
+        ],
+    )
+    root = tmp_path / "ordered"
+    root.mkdir()
+    rt = {}
+    result = zext.run_cell_prepare_once_external(
+        _make_provider(n, h, w, c), request,
+        spool_root=root,
+        column_batch=4,
+        reduction_block=(2, 3),
+        preparation_resources=resources,
+        producers=2,
+        producer_factory=factory,
+        live_ram_probe=lambda: huge,
+        cpu_count_probe=lambda: 4,
+        ram_budget_bytes=int(huge),
+        free_disk_bytes=int(huge),
+        fixed=fixed,
+        rejection_sink=None,
+        cell_id="cell",
+        attempt_id="ordered",
+        prepare_once_out=rt,
+    )
+    _assert_full_parity(oracle, result)
+    completion = state["completion"]
+    assert completion.index(1) < completion.index(0)
+    prepared = [idx for _owner, idx in state["prepared"]]
+    assert sorted(prepared) == list(range(n))
+    owners = {owner for owner, _idx in state["prepared"]}
+    assert owners == {0, 1}
+    for owner in (0, 1):
+        own = [idx for o, idx in state["prepared"] if o == owner]
+        assert len(own) == len(set(own))
+    assert state["opens"] == 2 and state["closes"] == 2
+    assert all(p.closed for p in state["providers"])
+    adm = rt["producer_admission"]
+    two = adm["two_producer_ram"]
+    assert adm["grant_geometry"]["max_extent_extended_hw"] == [h, w]
+    assert adm["grant_geometry"]["grant_bytes_by_extent"] == [
+        int(e["preparation_grant_peak_bytes"]) for e in rt["plan"]["extents"]
+    ]
+    assert two["grant_bytes_by_extent"][0] == plan["extents"][0][
+        "preparation_grant_peak_bytes"
+    ]
+    pr = rt["producer_runtime"]
+    assert pr["ledger_capacity_bytes"] == 2 * two["grant_bytes_by_extent"][0]
+    assert pr["ledger_peak_used_bytes"] <= pr["ledger_capacity_bytes"]
+    assert pr["ledger_reservations"] == n
+    assert pr["max_inflight_bytes"] <= pr["ledger_capacity_bytes"]
+
+
+def test_two_producer_admission_fallbacks_published_without_double_work(tmp_path):
+    n, h, w, c = 10, 8, 6, 3
+    fixed = _varying_fixed(n, c, seed=41)
+    request = _request(
+        n, rejection="winsorized_sigma_clip", combine="median",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    resources = _resources(h, w)
+    huge = 2 * 1024 * 1024 * 1024
+    plan = zext.plan_prepare_once_extents(
+        n_frames=n, height=h, width=w, channels=c,
+        halo_px=2, reduction_block=(2, 3), column_batch=4,
+        ram_budget_bytes=int(huge), free_disk_bytes=int(huge),
+        rejection_sink=False,
+        preparation_resources=resources,
+    )
+    serial_peak = int(plan["ram"]["peak_bytes"])
+    two_peak = int(plan["two_producer_ram"]["peak_bytes"])
+    assert two_peak > serial_peak
+    mid_budget = serial_peak + (two_peak - serial_peak) // 2
+    assert serial_peak <= mid_budget < two_peak
+    old_root = tmp_path / "old"
+    old_root.mkdir()
+    oracle = zext.run_cell_streaming_external(
+        _make_provider(n, h, w, c), request,
+        tile_size=None, column_batch=4, spool_root=old_root,
+        fixed=fixed, rejection_sink=None, cell_id="cell", attempt_id="old",
+    )
+
+    def _live_error():
+        raise RuntimeError("live probe failed")
+
+    cases = [
+        ("low_ram", {
+            "ram_budget_bytes": mid_budget,
+            "live_ram_probe": lambda: huge,
+            "cpu_count_probe": lambda: 4,
+            "use_bomb_factory": True,
+        }, "two_producer_ram_insufficient"),
+        ("live_low", {
+            "ram_budget_bytes": huge,
+            "live_ram_probe": lambda: two_peak - 1,
+            "cpu_count_probe": lambda: 4,
+            "use_bomb_factory": True,
+        }, "live_ram_below_two_producer_bound"),
+        ("live_error", {
+            "ram_budget_bytes": huge,
+            "live_ram_probe": _live_error,
+            "cpu_count_probe": lambda: 4,
+            "use_bomb_factory": True,
+        }, "live_ram_probe_error:RuntimeError"),
+        ("cpu_low", {
+            "ram_budget_bytes": huge,
+            "live_ram_probe": lambda: huge,
+            "cpu_count_probe": lambda: 1,
+            "use_bomb_factory": True,
+        }, "insufficient_cpu_count"),
+        ("factory_missing", {
+            "ram_budget_bytes": huge,
+            "live_ram_probe": lambda: huge,
+            "cpu_count_probe": lambda: 4,
+            "use_bomb_factory": False,
+        }, "producer_factory_missing"),
+    ]
+    for label, opts, expected_reason in cases:
+        root = tmp_path / label
+        root.mkdir()
+        bomb = {"calls": 0}
+        if opts["use_bomb_factory"]:
+            state = _new_producer_state()
+            factory = _make_test_factory(n, h, w, c, state, bomb=bomb)
+        else:
+            factory = None
+        provider = _make_provider(n, h, w, c)
+        rt = {}
+        result = zext.run_cell_prepare_once_external(
+            provider, request,
+            spool_root=root,
+            column_batch=4,
+            reduction_block=(2, 3),
+            preparation_resources=resources,
+            producers=2,
+            producer_factory=factory,
+            live_ram_probe=opts["live_ram_probe"],
+            cpu_count_probe=opts["cpu_count_probe"],
+            ram_budget_bytes=int(opts["ram_budget_bytes"]),
+            free_disk_bytes=int(huge),
+            fixed=fixed,
+            rejection_sink=None,
+            cell_id="cell",
+            attempt_id=label,
+            prepare_once_out=rt,
+        )
+        _assert_full_parity(oracle, result)
+        adm = rt["producer_admission"]
+        assert adm["requested_producers"] == 2
+        assert adm["effective_producers"] == 1
+        assert adm["fallback"] is True
+        assert adm["fallback_stage"] == "start"
+        assert adm["reason"] == expected_reason
+        assert adm["sticky_fallback_reason"] == expected_reason
+        assert adm["two_producer_ram"]["peak_bytes"] == two_peak
+        assert rt["preparation_mode"] == "serial"
+        assert rt["producers_effective"] == 1
+        assert rt["plan"]["mode"] == plan["mode"]
+        assert rt["plan"]["extent_count"] == plan["extent_count"]
+        assert [e["extended_hw"] for e in rt["plan"]["extents"]] == [
+            e["extended_hw"] for e in plan["extents"]
+        ]
+        assert rt["preparations"] == n * rt["extent_count"]
+        pr = rt["producer_runtime"]
+        assert pr["two_producer_extents"] == 0
+        assert pr["serial_extents"] == rt["extent_count"]
+        assert pr["extent_modes"] == ["serial"] * rt["extent_count"]
+        assert pr["provider_opens"] == 0
+        assert pr["prepared"] == n * rt["extent_count"]
+        assert provider.prepared_count == n * rt["extent_count"]
+        assert bomb["calls"] == 0
+        assert not (root / "cell" / label).exists()
+
+
+def test_midrun_live_revalidation_falls_back_serial_between_extents(tmp_path):
+    n, h, w, c = 12, 10, 6, 3
+    fixed = _varying_fixed(n, c, seed=43)
+    request = _request(
+        n, rejection="kappa_sigma", combine="mean",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    resources = _resources(h, w)
+    huge = 2 * 1024 * 1024 * 1024
+    plan = zext.plan_prepare_once_extents(
+        n_frames=n, height=h, width=w, channels=c,
+        halo_px=2, reduction_block=(3, 2), column_batch=4,
+        max_extent_rows=4,
+        ram_budget_bytes=int(huge), free_disk_bytes=int(huge),
+        preparation_resources=resources,
+    )
+    assert plan["extent_count"] == 3
+    old_root = tmp_path / "old"
+    old_root.mkdir()
+    oracle = zext.run_cell_streaming_external(
+        _make_provider(n, h, w, c), request,
+        tile_size=None, column_batch=4, spool_root=old_root,
+        fixed=fixed, rejection_sink=None, cell_id="cell", attempt_id="old",
+    )
+    calls = {"n": 0}
+    values = [huge, huge, 0]
+
+    def _live():
+        idx = calls["n"]
+        calls["n"] += 1
+        return values[idx] if idx < len(values) else 0
+
+    state = _new_producer_state()
+    factory = _make_test_factory(n, h, w, c, state)
+    root = tmp_path / "revalidate"
+    root.mkdir()
+    rt = {}
+    result = zext.run_cell_prepare_once_external(
+        _make_provider(n, h, w, c), request,
+        spool_root=root,
+        column_batch=4,
+        reduction_block=(3, 2),
+        max_extent_rows=4,
+        preparation_resources=resources,
+        producers=2,
+        producer_factory=factory,
+        live_ram_probe=_live,
+        cpu_count_probe=lambda: 4,
+        ram_budget_bytes=int(huge),
+        free_disk_bytes=int(huge),
+        fixed=fixed,
+        rejection_sink=None,
+        cell_id="cell",
+        attempt_id="revalidate",
+        prepare_once_out=rt,
+    )
+    _assert_full_parity(oracle, result)
+    assert calls["n"] == 3
+    adm = rt["producer_admission"]
+    assert adm["initial_effective_producers"] == 2
+    assert adm["effective_producers"] == 1
+    assert adm["fallback"] is True
+    assert adm["fallback_stage"] == "extent_2"
+    assert adm["fallback_at_extent"] == 2
+    assert adm["sticky_fallback_reason"] == "live_ram_below_two_producer_bound"
+    assert rt["preparation_mode"] == "two_producer_then_serial"
+    assert rt["preparations"] == n * 3
+    pr = rt["producer_runtime"]
+    assert pr["two_producer_extents"] == 1
+    assert pr["serial_extents"] == 2
+    assert pr["extent_modes"] == ["two_producer", "serial", "serial"]
+    assert pr["provider_opens"] == 2
+    assert pr["provider_closes"] == 2
+    assert state["opens"] == 2 and state["closes"] == 2
+    assert all(p.closed for p in state["providers"])
+    assert not (root / "cell" / "revalidate").exists()
+
+
+def test_parallel_late_failure_drain_cleanup_and_quarantine_preserves(tmp_path):
+    from zemosaic.core.zegrid import prepare_pipeline as zpp
+
+    n, h, w, c = 8, 6, 5, 3
+    fixed = _varying_fixed(n, c, seed=47)
+    request = _request(
+        n, rejection="winsorized_sigma_clip", combine="median",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    resources = _resources(h, w)
+    huge = 2 * 1024 * 1024 * 1024
+    old_root = tmp_path / "old"
+    old_root.mkdir()
+    oracle = zext.run_cell_streaming_external(
+        _make_provider(n, h, w, c), request,
+        tile_size=None, column_batch=4, spool_root=old_root,
+        fixed=fixed, rejection_sink=None, cell_id="cell", attempt_id="old",
+    )
+    fail_root = tmp_path / "late-fail"
+    fail_root.mkdir()
+    state = _new_producer_state()
+    factory = _make_test_factory(
+        n, h, w, c, state,
+        behaviors=[{"fail_index": 3}, {"fail_index": 3}],
+    )
+    fail_rt = {}
+    with pytest.raises(RuntimeError, match="injected producer frame failure"):
+        zext.run_cell_prepare_once_external(
+            _make_provider(n, h, w, c), request,
+            spool_root=fail_root,
+            column_batch=4,
+            reduction_block=(2, 2),
+            preparation_resources=resources,
+            producers=2,
+            producer_factory=factory,
+            live_ram_probe=lambda: huge,
+            cpu_count_probe=lambda: 4,
+            producer_drain_timeout_s=1.0,
+            ram_budget_bytes=int(huge),
+            free_disk_bytes=int(huge),
+            fixed=fixed,
+            rejection_sink=None,
+            cell_id="cell",
+            attempt_id="late-fail",
+            prepare_once_out=fail_rt,
+        )
+    assert fail_rt["failed"] is True
+    assert fail_rt["quarantined"] is False
+    assert not (fail_root / "cell" / "late-fail").exists()
+    assert state["opens"] == 2 and state["closes"] == 2
+    assert all(p.closed for p in state["providers"])
+    retry_state = _new_producer_state()
+    retry_rt = {}
+    retried = zext.run_cell_prepare_once_external(
+        _make_provider(n, h, w, c), request,
+        spool_root=fail_root,
+        column_batch=4,
+        reduction_block=(2, 2),
+        preparation_resources=resources,
+        producers=2,
+        producer_factory=_make_test_factory(n, h, w, c, retry_state),
+        live_ram_probe=lambda: huge,
+        cpu_count_probe=lambda: 4,
+        ram_budget_bytes=int(huge),
+        free_disk_bytes=int(huge),
+        fixed=fixed,
+        rejection_sink=None,
+        cell_id="cell",
+        attempt_id="retry",
+        prepare_once_out=retry_rt,
+    )
+    _assert_full_parity(oracle, retried)
+    assert "failed" not in retry_rt
+    assert retry_rt["preparations"] == n
+    assert not (fail_root / "cell" / "retry").exists()
+    assert not (fail_root / "cell" / "late-fail").exists()
+    assert all(p.closed for p in retry_state["providers"])
+    q_root = tmp_path / "quarantine"
+    q_root.mkdir()
+    q_state = _new_producer_state()
+    q_factory = _make_test_factory(
+        n, h, w, c, q_state,
+        behaviors=[
+            {"hang_first": 0.5},
+            {"fail_first_after": 0.15},
+        ],
+    )
+    q_rt = {}
+    with pytest.raises(zpp.PreparationQuarantineError):
+        zext.run_cell_prepare_once_external(
+            _make_provider(n, h, w, c), request,
+            spool_root=q_root,
+            column_batch=4,
+            reduction_block=(2, 2),
+            preparation_resources=resources,
+            producers=2,
+            producer_factory=q_factory,
+            live_ram_probe=lambda: huge,
+            cpu_count_probe=lambda: 4,
+            producer_drain_timeout_s=0.05,
+            ram_budget_bytes=int(huge),
+            free_disk_bytes=int(huge),
+            fixed=fixed,
+            rejection_sink=None,
+            cell_id="cell",
+            attempt_id="quarantine",
+            prepare_once_out=q_rt,
+        )
+    assert q_rt.get("failed") is True
+    assert q_rt.get("quarantined") is True
+    retained = q_rt.get("retained_tile_dir")
+    assert retained is not None and Path(retained).exists()
+    attempt = q_root / "cell" / "quarantine"
+    assert attempt.exists()
+    assert Path(retained).exists()
+    time.sleep(0.7)
+    assert all(p.closed for p in q_state["providers"])
+    assert attempt.exists() and Path(retained).exists()
+
+
+def test_parallel_gpu_host_binding_uses_two_producer_peak(tmp_path, monkeypatch):
+    from dataclasses import replace
+    n, h, w, c = 8, 4, 5, 3
+    fixed = _varying_fixed(n, c, seed=53)
+    request_cpu = _request(
+        n, rejection="kappa_sigma", combine="mean",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    request_gpu = replace(request_cpu, backend="gpu")
+    resources = _resources(h, w)
+    huge = 8 * 1024 * 1024 * 1024
+    plan = zext.plan_prepare_once_extents(
+        n_frames=n, height=h, width=w, channels=c,
+        halo_px=2, reduction_block=(2, 3), column_batch=6,
+        ram_budget_bytes=huge, free_disk_bytes=huge,
+        rejection_sink=False,
+        preparation_resources=resources,
+    )
+    serial_peak = int(plan["ram"]["peak_bytes"])
+    two_peak = int(plan["two_producer_ram"]["peak_bytes"])
+    assert two_peak > serial_peak
+    max_bh, max_bw = plan["ram"]["block_hw"]
+    positions = int(
+        zext.resolve_column_batch(
+            6, interior_hw=(max_bh, max_bw), channels=c
+        )["batch_positions"]
+    )
+    probe_small = {
+        "available": True, "device": "fake0", "cupy_version": "fake",
+        "vram_total_bytes": 1024 * 1024 * 1024,
+        "vram_free_bytes": 512 * 1024 * 1024,
+    }
+    admission = zgx.plan_external_gpu(
+        requested=True, probe=probe_small,
+        host_phase_budget_bytes=serial_peak,
+        host_batch=positions, n_frames=n,
+        interior_hw=(max_bh, max_bw), channels=c, tile_size=1,
+        cells_in_flight=1, active_scheduler=True,
+    )
+    assert admission["admitted"] is True
+    assert int(admission["host"]["phase_budget_bytes"]) == serial_peak
+    old_root = tmp_path / "old"
+    old_root.mkdir()
+    oracle = zext.run_cell_streaming_external(
+        _make_provider(n, h, w, c), request_cpu,
+        tile_size=None, column_batch=6, spool_root=old_root,
+        fixed=fixed, rejection_sink=None, cell_id="cell", attempt_id="old",
+    )
+    orig_resolve = zext._resolve_backend
+    monkeypatch.setattr(
+        zext, "_resolve_backend",
+        lambda backend: (
+            "gpu" if str(backend).strip().lower() == "gpu"
+            else orig_resolve(backend)
+        ),
+    )
+    state = _new_producer_state()
+    rt, fb = {}, {}
+    (tmp_path / "parallel-gpu").mkdir()
+    result = zext.run_cell_prepare_once_external(
+        _make_provider(n, h, w, c), request_gpu,
+        spool_root=tmp_path / "parallel-gpu",
+        column_batch=6,
+        reduction_block=(2, 3),
+        preparation_resources=resources,
+        producers=2,
+        producer_factory=_make_test_factory(n, h, w, c, state),
+        live_ram_probe=lambda: huge,
+        cpu_count_probe=lambda: 4,
+        ram_budget_bytes=huge,
+        free_disk_bytes=huge,
+        fixed=fixed,
+        rejection_sink=None,
+        cell_id="cell",
+        attempt_id="gpu-parallel",
+        gpu_admission=admission,
+        gpu_probe=probe_small,
+        gpu_fallback_out=fb,
+        prepare_once_out=rt,
+    )
+    _assert_full_parity(oracle, result)
+    assert rt["producer_admission"]["effective_producers"] == 2
+    assert rt["gpu_admission_binding"]["ok"] is False
+    assert rt["gpu_admission_binding"]["reason"] == (
+        "gpu_admission_host_budget_insufficient"
+    )
+    assert rt["gpu_admission_binding"]["a1_host_peak_bytes"] == two_peak
+    assert rt["requested_backend"] == "gpu"
+    assert rt["effective_backend"] == "cpu"
+    assert rt["gpu_blocks"] == 0 and rt["cpu_blocks"] > 0
+    assert fb["effective_backend"] == "cpu"
+    assert fb["sticky_cpu"] is True
+    assert fb["device_fallback_reason"] == "gpu_admission_host_budget_insufficient"
+
+
+def test_product_seam_producers_two_guarded_options(tmp_path, monkeypatch):
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    n, h, w, c = 8, 5, 6, 1
+    fixed = _varying_fixed(n, c, seed=59)
+    config = types.SimpleNamespace(
+        normalization="none", weighting="none",
+        rejection="winsorized_sigma_clip", combine="median",
+        reference_index=0, taper="footprint", taper_px=1.0,
+        taper_floor=0.0, backend="cpu", equalize_rgb=False,
+        sigma_low=3.0, sigma_high=3.0,
+        winsor_limit_low=0.2, winsor_limit_high=0.2, max_iters=1,
+    )
+    patch = types.SimpleNamespace(
+        patch=types.SimpleNamespace(height=h, width=w), halo_px=2
+    )
+    old_make = zz._make_cell_provider
+    old_extract = zz.za.extract_minitile
+    old_resolve_m33 = zz._resolve_m33_preparation_pipeline
+    monkeypatch.setattr(
+        zz, "_make_cell_provider",
+        lambda *args, **kwargs: _make_provider(n, h, w, c),
+    )
+    monkeypatch.setattr(zz.za, "extract_minitile", lambda patch_, sres: sres)
+    try:
+        old_spool = tmp_path / "old-spool"
+        old_spool.mkdir()
+        info_old = {}
+        _, sres_old = zz._run_cell_external(
+            tmp_path / "cache-old", patch, config, None,
+            tile_size=2, column_batch=3,
+            spool_root=str(old_spool),
+            fixed=fixed, storage_info=info_old,
+            cell_id="cell", attempt_id="old",
+            required_free_bytes=0,
+        )
+        monkeypatch.setattr(
+            zz, "_resolve_m33_preparation_pipeline",
+            lambda **kwargs: (_ for _ in ()).throw(
+                AssertionError("M33 pipeline must be skipped in prepare-once")
+            ),
+        )
+        state = _new_producer_state()
+        new_spool = tmp_path / "new-spool"
+        new_spool.mkdir()
+        info_new = {}
+        _, sres_new = zz._run_cell_external(
+            tmp_path / "cache-new", patch, config, None,
+            tile_size=2, column_batch=3,
+            spool_root=str(new_spool),
+            fixed=fixed, storage_info=info_new,
+            cell_id="cell", attempt_id="prod2",
+            required_free_bytes=0,
+            prepare_once_options={
+                "ram_budget_bytes": 512 * 1024 * 1024,
+                "free_disk_bytes": 256 * 1024 * 1024,
+                "reduction_block": (2, 3),
+                "max_extent_rows": 2,
+                "preparation_resources": _resources(h, w),
+                "producers": 2,
+                "producer_factory": _make_test_factory(
+                    n, h, w, c, state
+                ),
+                "live_ram_probe": lambda: 8 * 1024 * 1024 * 1024,
+                "cpu_count_probe": lambda: 4,
+            },
+        )
+        _assert_full_parity(sres_old.result, sres_new.result)
+        po = info_new["prepare_once"]
+        assert po["producer_admission"]["effective_producers"] == 2
+        assert po["producer_admission"]["fallback"] is False
+        assert po["preparation_mode"] == "two_producer"
+        assert po["producer_runtime"]["two_producer_extents"] == po["extent_count"]
+        assert state["opens"] == 2 * po["extent_count"]
+        assert all(p.closed for p in state["providers"])
+        assert not (new_spool / "cell" / "prod2").exists()
+        assert "preparation_pipeline" not in info_new["external_spool"]
+    finally:
+        monkeypatch.setattr(zz, "_make_cell_provider", old_make)
+        monkeypatch.setattr(zz.za, "extract_minitile", old_extract)
+        monkeypatch.setattr(
+            zz, "_resolve_m33_preparation_pipeline", old_resolve_m33
+        )
+
+
+# ---------------------------------------------------------------------------
+# ZM-M45 A1-WIRING — product policy, real bundle handoff and legacy fallbacks
+# ---------------------------------------------------------------------------
+
+def _m45_wire_selection(
+    tmp_path, *, n=8, h=6, w=6, c=3, halo=2, tile=2,
+    budget=512 * 1024 * 1024, source_hw=None,
+):
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    root = tmp_path / "cache"
+    root.mkdir(parents=True, exist_ok=True)
+    selection = zz._select_external_fallback(
+        permitted_tiles=[int(tile)],
+        worst_patch_hw=(int(h), int(w)),
+        max_n_frames=int(n),
+        channels=int(c),
+        budget_bytes=int(budget),
+        halo_px=int(halo),
+        cache_root=root,
+        storage_profile="bounded",
+        observation_domain=rcontract.OBSERVATION_DOMAIN_NET_AVAILABLE,
+        equalize_rgb=False,
+        rejection="winsorized_sigma_clip",
+        combine="median",
+    )
+    assert selection.get("refused") is False, selection
+    return selection
+
+
+def _m45_wire(selection, *, tmp_path=None, source_hw=(12, 10),
+              output_dir=None, gauge_mode="global", **overrides):
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    kwargs = dict(
+        descs=[types.SimpleNamespace(shape_hw=tuple(source_hw))],
+        worst_patch_hw=(6, 6),
+        max_n_frames=8,
+        channels=3,
+        halo_px=2,
+        frozen_admission=None,
+        restored_geometry=None,
+        checkpoint_run_id=None,
+        output_dir=output_dir,
+        cell_gauge_mode=gauge_mode,
+        equalize_rgb=False,
+        rejection="winsorized_sigma_clip",
+        combine="median",
+        cpu_count=4,
+    )
+    kwargs.update(overrides)
+    return zz._wire_prepare_once_external_selection(selection, **kwargs)
+
+
+def test_wiring_policy_fresh_global_imported_gauge_and_frozen_fallbacks(
+    tmp_path, monkeypatch
+):
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    monkeypatch.setattr(zz, "_STACK_STORAGE_PROFILE", "bounded")
+    monkeypatch.setattr(zz, "_tile_checkpoints_requested", lambda: True)
+    out = tmp_path / "new-output"
+    sel = _m45_wire_selection(tmp_path, budget=512 * 1024 * 1024)
+    phase_before = int(sel["phase_budget_bytes"])
+    batch_before = int(sel["column_batch"])
+    sel = _m45_wire(
+        sel, tmp_path=tmp_path, output_dir=out, gauge_mode="global",
+        max_n_frames=8, channels=3, halo_px=2,
+    )
+    info = sel["prepare_once"]
+    assert info["schema"] == "zemosaic-prepare-once-external-policy-v1"
+    assert info["enabled"] is True, info
+    assert info["reason"] == "fresh_external_a1_admitted"
+    opts = info["options"]
+    assert opts["policy"] == "fresh_external_a1_v1"
+    assert opts["planned_mode"] == "whole_cell"
+    assert opts["planned_extent_count"] == 1
+    assert opts["reduction_block"] == int(sel["tile"])
+    assert opts["checkpoint_tile_size"] == int(sel["tile"])
+    assert opts["max_extent_rows"] is None
+    assert opts["ram_budget_bytes"] == int(sel["host_peak_bytes"])
+    assert opts["planned_host_peak_bytes"] == int(sel["host_peak_bytes"])
+    assert sel["phase_budget_bytes"] == phase_before
+    assert int(sel["column_batch"]) == batch_before
+    assert opts["preparation_resources"]["schema"] == (
+        zext.PREPARE_ONCE_RESOURCE_CONTRACT_SCHEMA
+    )
+    assert "preparation_resources" in opts
+    assert int(sel["host_components"]["peak_bytes"]) == int(
+        sel["host_peak_bytes"]
+    )
+    assert int(sel["pricing"]["ram"]["host_peak_bytes"]) == int(
+        sel["host_peak_bytes"]
+    )
+    assert int(sel["pricing"]["disk"]["total_peak_bytes"]) == int(
+        sel["disk_envelope_bytes"]
+    )
+
+    # A verified imported global gauge with a NEW output folder is a fresh
+    # run: it does not set frozen admission/restored geometry/run-id and must
+    # stay eligible for the conservative A1 branch.
+    sel_import = _m45_wire_selection(
+        tmp_path / "imported", budget=512 * 1024 * 1024
+    )
+    sel_import = _m45_wire(
+        sel_import, tmp_path=tmp_path / "imported",
+        output_dir=tmp_path / "new-output-imported", gauge_mode="global",
+    )
+    assert sel_import["prepare_once"]["enabled"] is True
+
+    # Frozen/durable resumes, restored geometry and explicit per-cell gauge
+    # stay on the old external route with explicit reasons.
+    cases = [
+        (
+            {"frozen_admission": {"backend": "cpu"}},
+            "frozen_resume_stays_legacy_external",
+        ),
+        (
+            {"restored_geometry": (object(), {}, {})},
+            "restored_geometry_stays_legacy_external",
+        ),
+        (
+            {"checkpoint_run_id": "frozen-run-id"},
+            "durable_resume_run_stays_legacy_external",
+        ),
+        (
+            {"cell_gauge_mode": "per_cell"},
+            "per_cell_gauge_conservative_legacy_fallback",
+        ),
+        (
+            {"cell_gauge_mode": "bogus"},
+            "unsupported_cell_gauge_mode:bogus",
+        ),
+    ]
+    for idx, (case, expected) in enumerate(cases):
+        base = _m45_wire_selection(
+            tmp_path / f"blocked-{idx}", budget=512 * 1024 * 1024
+        )
+        out_case = _m45_wire(
+            base, tmp_path=tmp_path / f"blocked-{idx}",
+            output_dir=tmp_path / f"blocked-out-{idx}", **case,
+        )
+        po = out_case["prepare_once"]
+        assert po["enabled"] is False, (case, po)
+        assert po["reason"] == expected, (case, po)
+        assert po["options"] is None
+
+    # An honest A1 plan refusal keeps the legacy selection untouched and
+    # publishes why (no silent A1 activation).
+    base = _m45_wire_selection(
+        tmp_path / "refused", budget=512 * 1024 * 1024
+    )
+    before_peak = int(base["host_peak_bytes"])
+    old_plan = zz.zext.plan_prepare_once_extents
+    monkeypatch.setattr(
+        zz.zext, "plan_prepare_once_extents",
+        lambda **kw: {
+            "refused": True,
+            "reason": "ram_and_disk_insufficient",
+            "smallest_unit": {
+                "ram": {"peak_bytes": 1},
+                "disk": {"disk_envelope_bytes": 2},
+            },
+        },
+    )
+    out_refused = _m45_wire(
+        base, tmp_path=tmp_path / "refused",
+        output_dir=tmp_path / "refused-out",
+    )
+    po_ref = out_refused["prepare_once"]
+    assert po_ref["enabled"] is False
+    assert po_ref["reason"] == (
+        "a1_plan_refused:ram_and_disk_insufficient"
+    )
+    assert int(out_refused["host_peak_bytes"]) == before_peak
+    assert old_plan is not None
+
+
+def test_wiring_real_bundle_handoff_and_per_cell_stays_legacy(
+    tmp_path, monkeypatch
+):
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    REAL_FLOORS = zal.ScientificFloors
+    monkeypatch.setattr(
+        zal, "ScientificFloors",
+        lambda **_kw: REAL_FLOORS(
+            min_patch_area_px=1, min_contributors=1,
+            max_halo_overhead=1e9,
+        ),
+    )
+
+    class _HugeInmem:
+        def predict_bound_bytes(self, n, area):
+            return 1 << 40
+
+        def predict_peak_bytes(self, n, area):
+            return 1 << 40
+
+    monkeypatch.setattr(zal, "FITTED_MEMORY_MODEL", _HugeInmem())
+    monkeypatch.setattr(
+        zz, "_estimate_streaming_bytes",
+        lambda n, hw, tile=zz.STREAM_TILE_SIZE, channels=3, **_kw: 1 << 40,
+    )
+    monkeypatch.setattr(zpar, "_PER_WORKER_BASELINE_BYTES", 0)
+    monkeypatch.setattr(rcontract, "PROCESS_BASELINE_BYTES", 0)
+    monkeypatch.setattr(zpar, "_CACHE_PER_WORKER_FOOTPRINT_BYTES", 0)
+    monkeypatch.setattr(zpar, "cache_footprint_bytes", lambda px: 0)
+    monkeypatch.setattr(zpar, "gauge_footprint_bytes", lambda px: 0)
+    monkeypatch.setattr(zz.os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(zz, "available_memory_bytes", lambda: 512 * 1024 * 1024)
+    monkeypatch.setattr(zz, "_STACK_STORAGE_PROFILE", "bounded")
+
+    def _make_tan(i, h, w, scale, ra_step, source_path):
+        from astropy.wcs import WCS
+
+        wcs = WCS(naxis=2)
+        wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        wcs.wcs.crval = [10.0 + i * ra_step, 30.0]
+        wcs.wcs.crpix = [w / 2.0, h / 2.0]
+        wcs.wcs.cd = np.array([[-1.0, 0.0], [0.0, 1.0]]) * scale
+        wcs.array_shape = (h, w)
+        return zg.FrameDescriptor(
+            frame_id=zg.FrameId(f"d{i}.fits"),
+            source_path=str(source_path),
+            shape_hw=(h, w),
+            wcs_header=wcs.to_header(relax=True).tostring(),
+            header_sha256="",
+            instrument="",
+        )
+
+    descs = []
+    for index in range(3):
+        path = tmp_path / f"d{index}.fits"
+        path.write_bytes((f"frame-{index}-" * 64).encode("utf-8"))
+        descs.append(_make_tan(index, 40, 40, 0.001, 0.004, path))
+    canvas = zg.build_canvas(descs)
+    raw = 375_000_000
+
+    def _bundle(gauge_mode):
+        return zz._build_execution_bundle(
+            canvas, descs, None,
+            raw_available_bytes=int(raw),
+            budget_bytes=rcontract.plan_budget_bytes(raw),
+            pinned_layout=(2, 2),
+            halo_px=4,
+            cpu_count=4,
+            cache_root=tmp_path / f"cache-{gauge_mode}",
+            output_dir=tmp_path / f"out-{gauge_mode}",
+            gpu_used=False,
+            vram_budget_bytes=None,
+            cell_gauge_mode=gauge_mode,
+        )
+
+    bundle = _bundle("global")
+    assert bundle.chosen_mode == "external"
+    assert bundle.stack_working_set == zz.WORKING_SET_EXTERNAL
+    contract = bundle.external_contract
+    po = contract["prepare_once"]
+    assert po["enabled"] is True, po
+    assert po["reason"] == "fresh_external_a1_admitted"
+    assert contract["prepare_once_options"] == po["options"]
+    assert contract["prepare_once_options"]["reduction_block"] == int(
+        contract["tile_size"]
+    )
+    assert contract["prepare_once_options"]["checkpoint_tile_size"] == int(
+        contract["tile_size"]
+    )
+    assert contract["prepare_once_options"]["preparation_resources"]
+    task = bundle.cell_tasks[0]
+    assert len(task) == 9 and task[8] == zz._CELL_INPUT_WINDOWED
+    ext_info = task[7]
+    assert ext_info["prepare_once"]["enabled"] is True
+    assert ext_info["prepare_once_options"] == po["options"]
+    assert bundle.envelope is not None
+    # F1: the A1 repricing must reach plan, envelope, external contract and
+    # task bound on the CPU external path, without expanding the PLAN budget.
+    _host_peak = int(contract["host_peak_bytes"])
+    assert int(bundle.plan["stack_total_bytes"]) == _host_peak
+    assert int(bundle.plan["aggregate_bytes"]) == _host_peak
+    assert int(bundle.plan["cache_total_bytes"]) == 0
+    assert int(bundle.envelope.stack_total_bytes) == _host_peak
+    assert int(bundle.envelope.aggregate_bytes) == _host_peak
+    assert int(bundle.per_cell_footprint) == _host_peak
+    assert int(task[5]) == _host_peak
+    assert int(bundle.envelope.aggregate_bytes) <= int(
+        bundle.envelope.budget_bytes
+    )
+    assert contract["checkpoint_root"] is not None
+    assert contract["checkpoint_disabled_reason"] is None
+    assert contract["prepare_once_options"]["checkpoint_tile_size"] == int(
+        contract["tile_size"]
+    )
+
+    # Explicit per-cell gauge stays legacy through the same real handoff.
+    bundle_pc = _bundle("per_cell")
+    po_pc = bundle_pc.external_contract["prepare_once"]
+    assert bundle_pc.chosen_mode == "external"
+    assert po_pc["enabled"] is False
+    assert po_pc["reason"] == "per_cell_gauge_conservative_legacy_fallback"
+    assert bundle_pc.external_contract["prepare_once_options"] is None
+    assert bundle_pc.cell_tasks[0][7]["prepare_once_options"] is None
+
+
+def test_wiring_selection_to_execution_a1_vs_legacy_exact_parity(
+    tmp_path, monkeypatch
+):
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    n, h, w, c = 8, 6, 6, 3
+    source_hw = (12, 10)
+    monkeypatch.setattr(zz, "_STACK_STORAGE_PROFILE", "bounded")
+    monkeypatch.setattr(zz, "_tile_checkpoints_requested", lambda: True)
+    selection = _m45_wire_selection(
+        tmp_path, n=n, h=h, w=w, c=c, halo=2, tile=2,
+        budget=512 * 1024 * 1024, source_hw=source_hw,
+    )
+    selection = _m45_wire(
+        selection, tmp_path=tmp_path,
+        output_dir=tmp_path / "new-output", gauge_mode="global",
+        max_n_frames=n, channels=c, halo_px=2,
+        worst_patch_hw=(h, w),
+        descs=[types.SimpleNamespace(shape_hw=source_hw)],
+    )
+    po = selection["prepare_once"]
+    assert po["enabled"] is True, po
+    options = dict(po["options"])
+    assert options["producers"] in (1, 2)
+
+    fixed = _varying_fixed(n, c, seed=71)
+    config = types.SimpleNamespace(
+        normalization="none", weighting="none",
+        rejection="winsorized_sigma_clip", combine="median",
+        reference_index=0, taper="footprint", taper_px=1.0,
+        taper_floor=0.0, backend="cpu", equalize_rgb=False,
+        sigma_low=3.0, sigma_high=3.0,
+        winsor_limit_low=0.2, winsor_limit_high=0.2, max_iters=1,
+    )
+    patch = types.SimpleNamespace(
+        patch=types.SimpleNamespace(height=h, width=w), halo_px=2,
+    )
+    old_make = zz._make_cell_provider
+    old_extract = zz.za.extract_minitile
+    old_resolve = zz._resolve_m33_preparation_pipeline
+    old_probe = zz.zrec.default_capacity_probe
+    monkeypatch.setattr(
+        zz, "_make_cell_provider",
+        lambda *args, **kwargs: _make_provider(n, h, w, c),
+    )
+    monkeypatch.setattr(
+        zz.za, "extract_minitile", lambda patch_, sres: sres
+    )
+    monkeypatch.setattr(
+        zz.zrec, "default_capacity_probe",
+        lambda: {"raw_available_bytes": 8 * 1024 ** 3},
+    )
+    state = _new_producer_state()
+    monkeypatch.setattr(
+        zz._CellSourceContext, "pipeline_provider_factory",
+        lambda self, **kwargs: _make_test_factory(n, h, w, c, state),
+    )
+    source_context = zz._CellSourceContext(
+        planned=(
+            (
+                types.SimpleNamespace(shape_hw=source_hw),
+                types.SimpleNamespace(y0=0, y1=h, x0=0, x1=w),
+            ),
+        ),
+        patch_wcs_header="synthetic-header",
+        patch_hw=(h, w),
+    )
+    try:
+        legacy_spool = tmp_path / "legacy-spool"
+        legacy_spool.mkdir()
+        info_legacy = {}
+        _, legacy_res = zz._run_cell_external(
+            tmp_path / "cache-legacy", patch, config, None,
+            tile_size=int(selection["tile"]),
+            column_batch=int(selection["column_batch"]),
+            spool_root=str(legacy_spool),
+            fixed=fixed, storage_info=info_legacy,
+            storage_profile="bounded",
+            cell_id="cell", attempt_id="legacy",
+            required_free_bytes=0,
+        )
+        assert "prepare_once" not in info_legacy
+        assert "prepare_once" not in info_legacy["external"]
+        monkeypatch.setattr(
+            zz, "_resolve_m33_preparation_pipeline",
+            lambda **kwargs: (_ for _ in ()).throw(
+                AssertionError("A1 must not enter M33 preparation pipeline")
+            ),
+        )
+
+        a1_spool = tmp_path / "a1-spool"
+        a1_spool.mkdir()
+        info_a1 = {}
+        cache_budget = max(
+            0, int(selection["reduction_budget_bytes"])
+            - int(selection["host_peak_bytes"])
+        )
+        _, a1_res = zz._run_cell_external(
+            tmp_path / "cache-a1", patch, config, None,
+            tile_size=int(selection["tile"]),
+            column_batch=int(selection["column_batch"]),
+            spool_root=str(a1_spool),
+            fixed=fixed, storage_info=info_a1,
+            storage_profile="bounded",
+            cell_id="cell", attempt_id="a1",
+            required_free_bytes=0,
+            cache_budget_bytes=cache_budget,
+            source_context=source_context,
+            prepare_once_options=options,
+            gauge_mode="global",
+        )
+        _assert_full_parity(legacy_res.result, a1_res.result)
+        runtime = info_a1["prepare_once"]
+        assert runtime["schema"] == zext.PREPARE_ONCE_RUNTIME_SCHEMA
+        assert runtime["mode"] == "whole_cell"
+        assert runtime["preparations_match"] is True
+        assert runtime["preparations"] == n * int(runtime["extent_count"])
+        assert runtime["reduction_blocks"] == runtime[
+            "reduction_blocks_expected"
+        ]
+        assert runtime["requested_backend"] == "cpu"
+        assert runtime["effective_backend"] == "cpu"
+        assert info_a1["external"]["tile_size"] == int(selection["tile"])
+        assert info_a1["external"]["executed_batch_positions"] == runtime[
+            "executed_batch"
+        ]["max_block_positions"]
+        adm = runtime["producer_admission"]
+        assert adm["requested_producers"] == int(options["producers"])
+        assert runtime["producer_runtime"]["requested_producers"] == int(
+            options["producers"]
+        )
+        assert adm["effective_producers"] in (1, 2)
+        if int(options["producers"]) == 2:
+            assert adm["effective_producers"] == 2
+            assert adm["fallback"] is False
+            assert state["opens"] == 2 * int(runtime["extent_count"])
+            assert all(p.closed for p in state["providers"])
+        assert info_a1["external"]["prepare_once"]["preparations"] == (
+            runtime["preparations"]
+        )
+        # Explicit per_cell gauge takes the explicit legacy fallback and its
+        # published batch/geometry telemetry is the LEGACY executed one, never
+        # the raw requested option or empty A1 fields.
+        percell_spool = tmp_path / "percell-spool"
+        percell_spool.mkdir()
+        info_percell = {}
+        _, percell_res = zz._run_cell_external(
+            tmp_path / "cache-percell", patch, config, None,
+            tile_size=int(selection["tile"]),
+            column_batch=int(selection["column_batch"]),
+            spool_root=str(percell_spool),
+            fixed=fixed, storage_info=info_percell,
+            storage_profile="bounded",
+            cell_id="cell", attempt_id="percell",
+            required_free_bytes=0,
+            cache_budget_bytes=cache_budget,
+            source_context=source_context,
+            prepare_once_options=options,
+            gauge_mode="per_cell",
+        )
+        _assert_full_parity(legacy_res.result, percell_res.result)
+        percell_fallback = info_percell["external"]["prepare_once"]
+        assert percell_fallback["fallback"] is True
+        assert percell_fallback["reason"] == (
+            "per_cell_gauge_legacy_fallback"
+        )
+        for _key in (
+            "tile_size", "column_batch", "requested_column_batch",
+            "effective_column_batch", "column_batch_clamped",
+            "executed_column_batch", "executed_rows_per_batch",
+            "executed_cols_per_batch", "executed_batch_positions",
+            "executed_column_batch_clamped_by_tile",
+        ):
+            assert info_percell["external"][_key] == (
+                info_legacy["external"][_key]
+            ), _key
+        assert (
+            info_percell["external"]["executed_rows_per_batch"] is not None
+        )
+        assert (
+            info_percell["external"]["executed_cols_per_batch"] is not None
+        )
+        assert info_percell["external"]["executed_batch_positions"] > 0
+
+        # Live capacity guard: the SAME wired two-producer request falls back
+        # to ONE producer when live available RAM is below its bound.
+        if int(options["producers"]) == 2:
+            low_spool = tmp_path / "a1-low-spool"
+            low_spool.mkdir()
+            info_low = {}
+            monkeypatch.setattr(
+                zz.zrec, "default_capacity_probe",
+                lambda: {"raw_available_bytes": 1},
+            )
+            _, low_res = zz._run_cell_external(
+                tmp_path / "cache-a1-low", patch, config, None,
+                tile_size=int(selection["tile"]),
+                column_batch=int(selection["column_batch"]),
+                spool_root=str(low_spool),
+                fixed=fixed, storage_info=info_low,
+                storage_profile="bounded",
+                cell_id="cell", attempt_id="a1-low",
+                required_free_bytes=0,
+                cache_budget_bytes=cache_budget,
+                source_context=source_context,
+                prepare_once_options=options,
+                gauge_mode="global",
+            )
+            _assert_full_parity(legacy_res.result, low_res.result)
+            low_po = info_low["prepare_once"]
+            low_adm = low_po["producer_admission"]
+            assert low_adm["requested_producers"] == 2
+            assert low_adm["effective_producers"] == 1
+            assert low_adm["fallback"] is True
+            assert low_adm["reason"] == "live_ram_below_two_producer_bound"
+            assert low_po["preparation_mode"] == "serial"
+            assert low_po["producer_runtime"]["serial_extents"] == int(
+                low_po["extent_count"]
+            )
+    finally:
+        monkeypatch.setattr(zz, "_make_cell_provider", old_make)
+        monkeypatch.setattr(zz.za, "extract_minitile", old_extract)
+        monkeypatch.setattr(
+            zz, "_resolve_m33_preparation_pipeline", old_resolve
+        )
+        monkeypatch.setattr(
+            zz.zrec, "default_capacity_probe", old_probe
+        )
+
+
+def test_wiring_durable_checkpoint_whole_cell_reuse_and_banded_fallback(
+    tmp_path, monkeypatch
+):
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    n, h, w, c = 8, 5, 6, 1
+    fixed = _varying_fixed(n, c, seed=73)
+    config = types.SimpleNamespace(
+        normalization="none", weighting="none",
+        rejection="winsorized_sigma_clip", combine="median",
+        reference_index=0, taper="footprint", taper_px=1.0,
+        taper_floor=0.0, backend="cpu", equalize_rgb=False,
+        sigma_low=3.0, sigma_high=3.0,
+        winsor_limit_low=0.2, winsor_limit_high=0.2, max_iters=1,
+    )
+    patch = types.SimpleNamespace(
+        patch=types.SimpleNamespace(height=h, width=w), halo_px=2,
+    )
+    old_make = zz._make_cell_provider
+    old_extract = zz.za.extract_minitile
+    old_resolve = zz._resolve_m33_preparation_pipeline
+    monkeypatch.setattr(
+        zz, "_make_cell_provider",
+        lambda *args, **kwargs: _make_provider(n, h, w, c),
+    )
+    monkeypatch.setattr(
+        zz.za, "extract_minitile", lambda patch_, sres: sres
+    )
+    try:
+        cp_root = tmp_path / "checkpoints"
+        legacy_spool = tmp_path / "legacy-cp-spool"
+        legacy_spool.mkdir()
+        info_legacy = {}
+        _, legacy_res = zz._run_cell_external(
+            tmp_path / "cache-legacy-cp", patch, config, None,
+            tile_size=2, column_batch=3,
+            spool_root=str(legacy_spool),
+            fixed=fixed, storage_info=info_legacy,
+            storage_profile="bounded",
+            cell_id="cell", attempt_id="legacy-cp",
+            required_free_bytes=0,
+            checkpoint_root=str(cp_root),
+            checkpoint_source_digest="d" * 64,
+        )
+        cp_legacy = info_legacy["tile_checkpoints"]
+        assert cp_legacy["tile_total"] == 9
+        assert cp_legacy["saved_tiles"] == 9
+        monkeypatch.setattr(
+            zz, "_resolve_m33_preparation_pipeline",
+            lambda **kwargs: (_ for _ in ()).throw(
+                AssertionError("A1 must not enter M33 preparation pipeline")
+            ),
+        )
+
+        a1_spool = tmp_path / "a1-cp-spool"
+        a1_spool.mkdir()
+        info_a1 = {}
+        _, a1_res = zz._run_cell_external(
+            tmp_path / "cache-a1-cp", patch, config, None,
+            tile_size=2, column_batch=3,
+            spool_root=str(a1_spool),
+            fixed=fixed, storage_info=info_a1,
+            storage_profile="bounded",
+            cell_id="cell", attempt_id="a1-cp",
+            required_free_bytes=0,
+            checkpoint_root=str(cp_root),
+            checkpoint_source_digest="d" * 64,
+            prepare_once_options={
+                "ram_budget_bytes": 512 * 1024 * 1024,
+                "free_disk_bytes": 64 * 1024 * 1024,
+                "reduction_block": 2,
+                "max_extent_rows": None,
+                "producers": 1,
+                "checkpoint_tile_size": 2,
+                "preparation_resources": _resources(h, w),
+            },
+            gauge_mode="global",
+        )
+        _assert_full_parity(legacy_res.result, a1_res.result)
+        cp_a1 = info_a1["tile_checkpoints"]
+        assert cp_a1["tile_total"] == 9
+        assert cp_a1["reused_tiles"] == 9, cp_a1
+        assert cp_a1["recomputed_tiles"] == 0
+        assert info_a1["prepare_once"]["mode"] == "whole_cell"
+        assert info_a1["prepare_once"]["reduction_blocks"] == 9
+
+        # A banded A1 plan cannot preserve the legacy tile grid identity:
+        # checkpointing stays ON via an explicit legacy fallback, never
+        # silently disabled, and the science is identical.
+        cp_band = tmp_path / "checkpoints-band"
+        band_spool = tmp_path / "band-spool"
+        band_spool.mkdir()
+        info_band = {}
+        _, band_res = zz._run_cell_external(
+            tmp_path / "cache-band", patch, config, None,
+            tile_size=2, column_batch=3,
+            spool_root=str(band_spool),
+            fixed=fixed, storage_info=info_band,
+            storage_profile="bounded",
+            cell_id="cell", attempt_id="band-cp",
+            required_free_bytes=0,
+            checkpoint_root=str(cp_band),
+            checkpoint_source_digest="e" * 64,
+            prepare_once_options={
+                "ram_budget_bytes": 512 * 1024 * 1024,
+                "free_disk_bytes": 64 * 1024 * 1024,
+                "reduction_block": 2,
+                "max_extent_rows": 2,
+                "producers": 1,
+                "checkpoint_tile_size": 2,
+                "preparation_resources": _resources(h, w),
+            },
+            gauge_mode="global",
+        )
+        _assert_full_parity(legacy_res.result, band_res.result)
+        po_band = info_band["external"]["prepare_once"]
+        assert po_band["fallback"] is True
+        assert po_band["reason"] == "prepare_once_checkpoint_unsupported"
+        assert info_band["tile_checkpoints"]["saved_tiles"] == 9
+        for _key in (
+            "tile_size", "column_batch", "requested_column_batch",
+            "effective_column_batch", "column_batch_clamped",
+            "executed_column_batch", "executed_rows_per_batch",
+            "executed_cols_per_batch", "executed_batch_positions",
+            "executed_column_batch_clamped_by_tile",
+        ):
+            assert info_band["external"][_key] == (
+                info_legacy["external"][_key]
+            ), _key
+        assert info_band["external"]["executed_rows_per_batch"] is not None
+        assert info_band["external"]["executed_cols_per_batch"] is not None
+        assert info_band["external"]["executed_batch_positions"] > 0
+        cell_dir = band_spool / "cell"
+        assert not cell_dir.exists() or list(cell_dir.iterdir()) == []
+    finally:
+        monkeypatch.setattr(zz, "_make_cell_provider", old_make)
+        monkeypatch.setattr(zz.za, "extract_minitile", old_extract)
+        monkeypatch.setattr(
+            zz, "_resolve_m33_preparation_pipeline", old_resolve
+        )
+
+
+def test_wiring_external_gpu_block_survives_global_max_n_prefilter(
+    tmp_path, monkeypatch
+):
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    n, h, w, c = 20000, 4, 4, 3
+    monkeypatch.setattr(zz, "_STACK_STORAGE_PROFILE", "bounded")
+    monkeypatch.setattr(zz, "_tile_checkpoints_requested", lambda: False)
+    selection = _m45_wire_selection(
+        tmp_path, n=n, h=h, w=w, c=c, halo=2, tile=2,
+        budget=1024 * 1024 * 1024, source_hw=(h, w),
+    )
+    vram = 2 * 1024 ** 3
+    probe = {
+        "available": True,
+        "device": "synthetic-gpu",
+        "cupy_version": "synthetic",
+        "vram_total_bytes": vram,
+        "vram_free_bytes": vram,
+        "reason": None,
+    }
+    rec = zz._external_gpu_admission(
+        selection,
+        requested=True,
+        probe=probe,
+        n_frames=n,
+        patch_hw=(h, w),
+        channels=c,
+        halo=2,
+        cells_in_flight=1,
+        active_scheduler=True,
+        frozen_backend=None,
+    )
+    assert rec["admitted"] is True, rec
+    assert rec["selected_backend"] == "gpu"
+    assert rec["effective_backend"] == "gpu"
+    assert rec["batch"]["positions"] == rec["batch"]["selected"]
+    dense_tile = zgpu.choose_gpu_tile_size(
+        n, 3, (h, w), vram
+    )
+    assert dense_tile is not None
+    assert int(dense_tile) < int(zz.GPU_STREAMING_TILE_MINIMUM)
+
+    selection = _m45_wire(
+        selection, tmp_path=tmp_path, source_hw=(h, w),
+        output_dir=None, gauge_mode="global",
+        max_n_frames=n, channels=c, halo_px=2,
+        worst_patch_hw=(h, w),
+        descs=[types.SimpleNamespace(shape_hw=(h, w))],
+    )
+    po = selection["prepare_once"]
+    assert po["enabled"] is True, po
+    opts = po["options"]
+    plan = po["plan"]
+    max_bh = max(
+        int(e["reduction_block_hw"][0]) for e in plan["extents"]
+    )
+    max_bw = max(
+        int(e["reduction_block_hw"][1]) for e in plan["extents"]
+    )
+    positions = int(
+        zext.resolve_column_batch(
+            int(selection["column_batch"]),
+            interior_hw=(max_bh, max_bw),
+            channels=c,
+        )["batch_positions"]
+    )
+    binding = zext.validate_prepare_once_gpu_admission(
+        rec,
+        n_frames=n,
+        channels=c,
+        actual_positions=positions,
+        actual_interior_hw=(max_bh, max_bw),
+        a1_host_peak_bytes=int(opts["ram_budget_bytes"]),
+        a1_ram_budget_bytes=int(selection["phase_budget_bytes"]),
+    )
+    assert binding["ok"] is True, binding
+    assert binding["cap_not_enlarged"] is True
+    assert binding["original_device_budget_bytes"] == int(
+        rec["device"]["budget_bytes"]
+    )
+    # The binding never enlarges the originally admitted device cap.
+    tight = dict(rec)
+    tight["device"] = dict(rec["device"])
+    tight["device"]["budget_bytes"] = 1
+    tight["device"]["block_budget_bytes"] = 1
+    declined = zext.validate_prepare_once_gpu_admission(
+        tight,
+        n_frames=n,
+        channels=c,
+        actual_positions=positions,
+        actual_interior_hw=(max_bh, max_bw),
+        a1_host_peak_bytes=int(opts["ram_budget_bytes"]),
+        a1_ram_budget_bytes=int(selection["phase_budget_bytes"]),
+    )
+    assert declined["ok"] is False
+    assert declined["reason"] == "gpu_admission_exceeds_device_cap"
+
+
+def test_wiring_quarantine_preserved_blocks_cleanup_and_redispatch(tmp_path):
+    root = tmp_path / "spool"
+    root.mkdir()
+    spool = zext.ExternalSpool(
+        zext.ExternalSpoolSpec(
+            root=str(root), n_frames=4, height=2, width=2, channels=1,
+            halo_px=0, tile_size=None, cell_id="cell",
+            attempt_id="quarantined", owner_token="tok",
+        )
+    )
+    marker_path = spool.attempt_dir / zext.QUARANTINE_MARKER_NAME
+    marker_path.write_text(
+        '{"schema":"zemosaic-a1-quarantine-v1",'
+        '"reason":"preparation_drain_incomplete"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(zext.ExternalSpoolLiveOwnerError):
+        spool.cleanup()
+    assert spool.attempt_dir.is_dir()
+    report = zext.discard_stale_for_cell(
+        root, "cell", owner_token="tok"
+    )
+    assert report["attempts_seen"] == 1
+    assert report["quarantine_preserved"] == 1
+    assert report["discarded_stale"] == 0
+    assert report["discarded_same_owner"] == 0
+    assert spool.attempt_dir.is_dir()
+    cleanup = zext.cleanup_after_commit(root, "cell", owner_token="tok")
+    assert cleanup["quarantine_preserved"] == 1
+    assert cleanup["cleaned_committed"] == 0
+    assert spool.attempt_dir.is_dir()
+    with pytest.raises(zext.ExternalSpoolLiveOwnerError):
+        zext.ExternalSpool(
+            zext.ExternalSpoolSpec(
+                root=str(root), n_frames=4, height=2, width=2, channels=1,
+                halo_px=0, tile_size=None, cell_id="cell",
+                attempt_id="retry", owner_token="tok",
+            )
+        )
+    assert not (root / "cell" / "retry").exists()
+
+
+def test_wiring_default_checkpoints_banded_plan_falls_back_legacy(
+    tmp_path, monkeypatch
+):
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    monkeypatch.setattr(zz, "_STACK_STORAGE_PROFILE", "bounded")
+    monkeypatch.delenv(zz._TILE_CHECKPOINT_ENV, raising=False)
+    assert zz._tile_checkpoints_requested() is True
+    kw = dict(
+        n=20, h=512, w=512, c=3, halo=4, tile=128,
+        budget=300 * 1024 * 1024, source_hw=(512, 512),
+    )
+    first = _m45_wire_selection(tmp_path / "banded-on", **kw)
+    phase_before = int(first["phase_budget_bytes"])
+    host_before = int(first["host_peak_bytes"])
+    first = _m45_wire(
+        first, tmp_path=tmp_path / "banded-on",
+        output_dir=tmp_path / "out-banded-on", gauge_mode="global",
+        max_n_frames=20, channels=3, halo_px=4,
+        worst_patch_hw=(512, 512),
+        descs=[types.SimpleNamespace(shape_hw=(512, 512))],
+    )
+    po = first["prepare_once"]
+    assert po["enabled"] is False, po
+    assert po["reason"] == (
+        "durable_tile_checkpoints_require_whole_cell_prepare_once"
+    )
+    assert po["options"] is None
+    assert int(first["phase_budget_bytes"]) == phase_before
+    assert int(first["host_peak_bytes"]) == host_before
+
+    # Same real planner without the checkpoint requirement proves the plan is
+    # genuinely banded (so the default-checkpoint fallback is the only reason
+    # A1 is not selected here).
+    second = _m45_wire_selection(tmp_path / "banded-off", **kw)
+    second = _m45_wire(
+        second, tmp_path=tmp_path / "banded-off",
+        output_dir=None, gauge_mode="global",
+        max_n_frames=20, channels=3, halo_px=4,
+        worst_patch_hw=(512, 512),
+        descs=[types.SimpleNamespace(shape_hw=(512, 512))],
+    )
+    po2 = second["prepare_once"]
+    assert po2["enabled"] is True, po2
+    assert po2["options"]["planned_mode"] == "banded"
+    assert po2["options"]["planned_extent_count"] > 1
+    assert po2["options"]["max_extent_rows"] == int(
+        po2["plan"]["band_rows"]
+    )
+    assert po2["options"]["checkpoint_tile_size"] is None
+    assert int(second["host_peak_bytes"]) <= int(
+        second["phase_budget_bytes"]
+    )
+
+
+def test_wiring_real_bundle_gpu_admitted_and_declined_bounds(
+    tmp_path, monkeypatch
+):
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    REAL_FLOORS = zal.ScientificFloors
+    monkeypatch.setattr(
+        zal, "ScientificFloors",
+        lambda **_kw: REAL_FLOORS(
+            min_patch_area_px=1, min_contributors=1,
+            max_halo_overhead=1e9,
+        ),
+    )
+
+    class _HugeInmem:
+        def predict_bound_bytes(self, n, area):
+            return 1 << 40
+
+        def predict_peak_bytes(self, n, area):
+            return 1 << 40
+
+    monkeypatch.setattr(zal, "FITTED_MEMORY_MODEL", _HugeInmem())
+    monkeypatch.setattr(
+        zz, "_estimate_streaming_bytes",
+        lambda n, hw, tile=zz.STREAM_TILE_SIZE, channels=3, **_kw: 1 << 40,
+    )
+    monkeypatch.setattr(zpar, "_PER_WORKER_BASELINE_BYTES", 0)
+    monkeypatch.setattr(rcontract, "PROCESS_BASELINE_BYTES", 0)
+    monkeypatch.setattr(zpar, "_CACHE_PER_WORKER_FOOTPRINT_BYTES", 0)
+    monkeypatch.setattr(zpar, "cache_footprint_bytes", lambda px: 0)
+    monkeypatch.setattr(zpar, "gauge_footprint_bytes", lambda px: 0)
+    monkeypatch.setattr(zz.os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(zz, "available_memory_bytes", lambda: 512 * 1024 * 1024)
+    monkeypatch.setattr(zz, "_STACK_STORAGE_PROFILE", "bounded")
+    monkeypatch.delenv(zz._TILE_CHECKPOINT_ENV, raising=False)
+
+    def _make_tan(i, h, w, scale, ra_step, source_path):
+        from astropy.wcs import WCS
+
+        wcs = WCS(naxis=2)
+        wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        wcs.wcs.crval = [10.0 + i * ra_step, 30.0]
+        wcs.wcs.crpix = [w / 2.0, h / 2.0]
+        wcs.wcs.cd = np.array([[-1.0, 0.0], [0.0, 1.0]]) * scale
+        wcs.array_shape = (h, w)
+        return zg.FrameDescriptor(
+            frame_id=zg.FrameId(f"d{i}.fits"),
+            source_path=str(source_path),
+            shape_hw=(h, w),
+            wcs_header=wcs.to_header(relax=True).tostring(),
+            header_sha256="",
+            instrument="",
+        )
+
+    descs = []
+    for index in range(3):
+        path = tmp_path / f"g{index}.fits"
+        path.write_bytes((f"gpu-frame-{index}-" * 64).encode("utf-8"))
+        descs.append(_make_tan(index, 40, 40, 0.001, 0.004, path))
+    canvas = zg.build_canvas(descs)
+    raw = 375_000_000
+    vram = 2 * 1024 ** 3
+    probe = {
+        "available": True,
+        "device": "synthetic-gpu",
+        "cupy_version": "synthetic",
+        "vram_total_bytes": vram,
+        "vram_free_bytes": vram,
+        "reason": None,
+    }
+
+    def _bundle(tag):
+        return zz._build_execution_bundle(
+            canvas, descs, None,
+            raw_available_bytes=int(raw),
+            budget_bytes=rcontract.plan_budget_bytes(raw),
+            pinned_layout=(2, 2),
+            halo_px=4,
+            cpu_count=4,
+            cache_root=tmp_path / f"cache-{tag}",
+            output_dir=tmp_path / f"out-{tag}",
+            gpu_used=True,
+            gpu_requested=True,
+            gpu_probe=dict(probe),
+            vram_budget_bytes=vram,
+            active_scheduler=True,
+            cell_gauge_mode="global",
+        )
+
+    def _assert_consistent(bundle, host_peak):
+        contract = bundle.external_contract
+        assert int(contract["host_peak_bytes"]) == int(host_peak)
+        assert int(bundle.plan["stack_total_bytes"]) == int(host_peak)
+        assert int(bundle.plan["aggregate_bytes"]) == int(host_peak)
+        assert int(bundle.plan["cache_total_bytes"]) == 0
+        assert int(bundle.envelope.stack_total_bytes) == int(host_peak)
+        assert int(bundle.envelope.aggregate_bytes) == int(host_peak)
+        assert int(bundle.per_cell_footprint) == int(host_peak)
+        assert int(bundle.cell_tasks[0][5]) == int(host_peak)
+        assert int(bundle.envelope.aggregate_bytes) <= int(
+            bundle.envelope.budget_bytes
+        )
+
+    bundle_gpu = _bundle("gpu")
+    assert bundle_gpu.chosen_mode == "external"
+    assert bundle_gpu.gpu_used is True
+    assert bundle_gpu.gpu_pre_execution_fallback["reason"] == (
+        "gpu_stream_host_ram_infeasible"
+    )
+    contract_gpu = bundle_gpu.external_contract
+    assert contract_gpu["backend"] == "gpu"
+    assert bundle_gpu.external_gpu["admitted"] is True
+    assert contract_gpu["checkpoint_root"] is not None
+    assert contract_gpu["prepare_once"]["enabled"] is True
+    assert contract_gpu["prepare_once"][
+        "gpu_admission_binding"
+    ]["ok"] is True
+    _assert_consistent(
+        bundle_gpu, int(contract_gpu["host_peak_bytes"])
+    )
+
+    # GPU-declined branch: the real A1 binding is stubbed to decline; the
+    # bundle must truthfully record effective CPU, keep A1 enabled on CPU and
+    # still carry the SAME A1 host peak through plan/envelope/contract/task.
+    monkeypatch.setattr(
+        zz.zext, "validate_prepare_once_gpu_admission",
+        lambda *args, **kwargs: {
+            "schema": "zemosaic-prepare-once-gpu-admission-binding-v1",
+            "ok": False,
+            "reason": "gpu_admission_exceeds_device_cap",
+            "detail": "synthetic cap decline",
+            "cap_not_enlarged": True,
+        },
+    )
+    bundle_declined = _bundle("gpu-declined")
+    assert bundle_declined.chosen_mode == "external"
+    assert bundle_declined.gpu_used is False
+    contract_declined = bundle_declined.external_contract
+    assert contract_declined["backend"] == "cpu"
+    assert bundle_declined.external_gpu["admitted"] is False
+    assert bundle_declined.external_gpu["selected_backend"] == "cpu"
+    assert bundle_declined.external_gpu["effective_backend"] == "cpu"
+    assert bundle_declined.external_gpu["reason"] == (
+        "gpu_admission_exceeds_device_cap"
+    )
+    assert bundle_declined.gpu_pre_execution_fallback["reason"] == (
+        "gpu_admission_exceeds_device_cap"
+    )
+    assert contract_declined["checkpoint_root"] is not None
+    assert contract_declined["prepare_once"]["enabled"] is True
+    assert contract_declined["prepare_once"][
+        "gpu_admission_binding"
+    ]["ok"] is False
+    _assert_consistent(
+        bundle_declined, int(contract_declined["host_peak_bytes"])
+    )

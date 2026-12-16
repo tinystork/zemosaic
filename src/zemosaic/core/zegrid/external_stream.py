@@ -134,6 +134,11 @@ __all__ = [
     "largest_admissible_column_batch",
     "shrink_frozen_column_batch",
     "reduce_spooled_tile",
+    "reduce_spooled_extent_block",
+    "plan_prepare_once_extents",
+    "run_cell_prepare_once_external",
+    "validate_prepare_once_gpu_admission",
+    "PREPARE_ONCE_RESOURCE_CONTRACT_SCHEMA",
     "run_cell_streaming_external",
 ]
 
@@ -145,6 +150,7 @@ WEIGHTS_NAME = "weights.npy"
 # ZM-ZEGRID-EXTERNAL-REDUCE-HANG: per-cell phase breadcrumb inside the SAME
 # spool attempt dir, so a HUNG cell still shows its last completed phase on disk.
 PHASE_LOG_NAME = "phases.log"
+QUARANTINE_MARKER_NAME = "QUARANTINED.json"
 
 #: Transactional attempt states (M4). The spool is never reusable as a
 #: completed Cell until the durable store commit exists; the caller marks it.
@@ -331,6 +337,10 @@ class ExternalSpoolCommittedError(ExternalSpoolError):
 
 class ExternalBudgetError(ExternalSpoolError, ValueError):
     """No admissible column batch fits the requested memory budget."""
+
+
+class PrepareOnceCheckpointUnsupported(ExternalSpoolError):
+    """A1 cannot preserve the legacy durable tile-checkpoint contract here."""
 
 
 # ---------------------------------------------------------------------------
@@ -622,6 +632,7 @@ def discard_stale_for_cell(
         "discarded_same_owner": 0,
         "cleaned_committed": 0,
         "live_skipped": 0,
+        "quarantine_preserved": 0,
         "bytes_freed": 0,
         "failures": [],
     }
@@ -629,6 +640,11 @@ def discard_stale_for_cell(
         return report
     for attempt in sorted(p for p in cell_dir.iterdir() if p.is_dir()):
         report["attempts_seen"] += 1
+        if (attempt / QUARANTINE_MARKER_NAME).exists():
+            # NEVER delete or recycle an attempt whose producer set was
+            # quarantined while a provider thread may still hold references.
+            report["quarantine_preserved"] += 1
+            continue
         info = classify_attempt(attempt, owner_liveness=owner_liveness)
         state = info["state"]
         is_committed = bool(info["committed"] or report["committed_cell"])
@@ -695,6 +711,7 @@ def scan_spool_root(
         "discarded_same_owner": 0,
         "cleaned_committed": 0,
         "live_skipped": 0,
+        "quarantine_preserved": 0,
         "bytes_freed": 0,
         "failures": [],
     }
@@ -714,7 +731,8 @@ def scan_spool_root(
         )
         for key in (
             "attempts_seen", "discarded_stale", "discarded_same_owner",
-            "cleaned_committed", "live_skipped", "bytes_freed",
+            "cleaned_committed", "live_skipped", "quarantine_preserved",
+            "bytes_freed",
         ):
             totals[key] += int(report.get(key, 0))
         totals["failures"].extend(report.get("failures", []))
@@ -976,6 +994,16 @@ class ExternalSpool:
 
         cell_dir = _confined_child(self.root, self.cell_id)
         self.cell_dir = cell_dir
+        if cell_dir.is_dir():
+            for _sibling in cell_dir.iterdir():
+                if (
+                    _sibling.is_dir()
+                    and (_sibling / QUARANTINE_MARKER_NAME).exists()
+                ):
+                    raise ExternalSpoolLiveOwnerError(
+                        "refusing to create/retry a cell spool attempt while "
+                        f"a quarantined sibling attempt exists: {_sibling}"
+                    )
         attempt_dir = _confined_child(cell_dir, self.attempt_id)
         if attempt_dir.exists():
             if any(attempt_dir.iterdir()):
@@ -1119,6 +1147,11 @@ class ExternalSpool:
         if self.root not in target.parents:
             raise ExternalSpoolPathError(
                 f"refusing to delete {target}: outside spool root {self.root}"
+            )
+        if (target / QUARANTINE_MARKER_NAME).exists():
+            raise ExternalSpoolLiveOwnerError(
+                "refusing to clean a quarantined attempt whose producer set "
+                f"may still be live: {target}"
             )
         shutil.rmtree(target, ignore_errors=False)
         self._cleaned = True
@@ -2015,42 +2048,37 @@ def _gather_block(
         )
     return img, wt
 
-def reduce_spooled_tile(
-    tile: TileSpool,
+def _reduce_spooled_payload(
+    images,
+    weights,
     p1: _Phase1,
     request: CanonicalStackRequest,
     *,
+    iy0: int,
+    ix0: int,
+    h_int: int,
+    w_int: int,
+    out_th: int,
+    out_tw: int,
+    global_y0: int,
+    global_x0: int,
     column_batch: int,
     rejection_sink=None,
     rejection_mask=None,
     backend: str = "cpu",
     block_probe=None,
 ) -> dict:
-    """Reduce ONE spooled tile with exact contiguous row micro-batches.
+    """Shared exact all-N reducer over one already-open spooled payload.
 
-    Returns the tile-local planes and this tile's scalar diagnostics. Only the
-    INTERIOR is reduced (the RAM path writes/counts only the interior); the
-    extended border exists solely for the taper and is never consumed.
-
-    ``block_probe`` (ZM-CELL-LIVE-OBS, optional) is ``callable(done, total)``
-    invoked after each executed micro-block with two plain integers. It carries
-    NO image/array/dtype and every failure is swallowed: it exists so a long
-    reduction can say ``block=j/m`` instead of going silent, and it can never
-    change the reduction.
+    ``images``/``weights`` are ``(N, out_th, out_tw, C)`` /
+    ``(N, out_th, out_tw)`` arrays (or memmap VIEWS of them). The reduced
+    interior is ``[iy0, iy0 + h_int) x [ix0, ix0 + w_int)`` inside that
+    payload; ``global_y0/global_x0`` locate its upper-left pixel in the Cell
+    for the rejection sink. Output planes are allocated at ``(out_th, out_tw)``
+    exactly as the historical tile reducer did. This is the ONE authoritative
+    reduction body shared by the per-tile route and the prepare-once extent
+    route, so both execute identical arithmetic, N order and block bounds.
     """
-    validate_tile(tile)
-    images = np.load(tile.images_path, mmap_mode="r")
-    weights = np.load(tile.weights_path, mmap_mode="r")
-    n = int(p1.n_frames)
-    c = int(p1.channels)
-    th, tw = int(tile.th), int(tile.tw)
-    iy0 = int(tile.y0 - tile.ey0)
-    ix0 = int(tile.x0 - tile.ex0)
-    h_int = int(tile.y1 - tile.y0)
-    w_int = int(tile.x1 - tile.x0)
-    if h_int <= 0 or w_int <= 0:
-        raise ExternalSpoolCorruptError("tile interior is empty")
-
     reject_token = _resolve_reject_token(request.rejection)
     combine_token = _resolve_method_token(
         request.combine, _COMBINE_METHODS, "combine"
@@ -2073,6 +2101,9 @@ def reduce_spooled_tile(
     backend_token = _resolve_backend(backend)
     xp = _get_xp(backend_token)
 
+    n = int(p1.n_frames)
+    c = int(p1.channels)
+    th, tw = int(out_th), int(out_tw)
     active = np.asarray(p1.weight_active, dtype=bool)
     q = np.asarray(p1.weights, dtype=np.float64)
 
@@ -2218,9 +2249,15 @@ def reduce_spooled_tile(
 
             block = rejection_b.reshape(n, b - a, x1 - x0, c)
             if rejection_sink is not None:
-                rejection_sink[:, tile.y0 + a:tile.y0 + b, tile.x0 + x0:tile.x0 + x1, :] = block
+                rejection_sink[
+                    :, global_y0 + a:global_y0 + b,
+                    global_x0 + x0:global_x0 + x1, :,
+                ] = block
             else:
-                rejection_mask[:, tile.y0 + a:tile.y0 + b, tile.x0 + x0:tile.x0 + x1, :] = block
+                rejection_mask[
+                    :, global_y0 + a:global_y0 + b,
+                    global_x0 + x0:global_x0 + x1, :,
+                ] = block
 
             init_sum = initial_b.sum(axis=0)
             initial_count += int(init_sum.sum())
@@ -2255,6 +2292,2755 @@ def reduce_spooled_tile(
             "max_block_positions": int(max_block_positions),
         },
     }
+
+
+def reduce_spooled_tile(
+    tile: TileSpool,
+    p1: _Phase1,
+    request: CanonicalStackRequest,
+    *,
+    column_batch: int,
+    rejection_sink=None,
+    rejection_mask=None,
+    backend: str = "cpu",
+    block_probe=None,
+) -> dict:
+    """Reduce ONE spooled tile with exact contiguous row micro-batches.
+
+    Returns the tile-local planes and this tile's scalar diagnostics. Only the
+    INTERIOR is reduced (the RAM path writes/counts only the interior); the
+    extended border exists solely for the taper and is never consumed.
+
+    ``block_probe`` (ZM-CELL-LIVE-OBS, optional) is ``callable(done, total)``
+    invoked after each executed micro-block with two plain integers. It carries
+    NO image/array/dtype and every failure is swallowed: it exists so a long
+    reduction can say ``block=j/m`` instead of going silent, and it can never
+    change the reduction.
+    """
+    validate_tile(tile)
+    images = np.load(tile.images_path, mmap_mode="r")
+    weights = np.load(tile.weights_path, mmap_mode="r")
+    th, tw = int(tile.th), int(tile.tw)
+    iy0 = int(tile.y0 - tile.ey0)
+    ix0 = int(tile.x0 - tile.ex0)
+    h_int = int(tile.y1 - tile.y0)
+    w_int = int(tile.x1 - tile.x0)
+    if h_int <= 0 or w_int <= 0:
+        raise ExternalSpoolCorruptError("tile interior is empty")
+    return _reduce_spooled_payload(
+        images, weights, p1, request,
+        iy0=iy0, ix0=ix0, h_int=h_int, w_int=w_int,
+        out_th=th, out_tw=tw,
+        global_y0=int(tile.y0), global_x0=int(tile.x0),
+        column_batch=column_batch,
+        rejection_sink=rejection_sink,
+        rejection_mask=rejection_mask,
+        backend=backend,
+        block_probe=block_probe,
+    )
+
+
+def reduce_spooled_extent_block(
+    extent: TileSpool,
+    p1: _Phase1,
+    request: CanonicalStackRequest,
+    *,
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+    column_batch: int,
+    rejection_sink=None,
+    rejection_mask=None,
+    backend: str = "cpu",
+    block_probe=None,
+    images=None,
+    weights=None,
+) -> dict:
+    """Reduce ONE spatial block inside a prepared preparation extent.
+
+    The prepared extent is a full-N spool payload covering its interior
+    ``[extent.y0, extent.y1) x [extent.x0, extent.x1)`` plus the taper halo.
+    This reduces the sub-block ``[y0, y1) x [x0, x1)`` (which must lie inside
+    that interior) through the SAME :func:`_reduce_spooled_payload` body used by
+    :func:`reduce_spooled_tile`. Only zero-copy memmap views of the block are
+    passed to the reducer: no duplicate disk staging, no N-axis split, and the
+    returned planes are block-local (shape ``(y1-y0, x1-x0, C)`` for science/
+    weight_sum/valid_mask/surviving and ``(y1-y0, x1-x0)`` for support_w1/w2).
+    ``images``/``weights`` may be already-open read-only memmaps of the extent
+    payload (shared across its blocks) to avoid reopening them per block.
+    """
+    y0, y1, x0, x1 = (int(y0), int(y1), int(x0), int(x1))
+    if y0 < int(extent.y0) or y1 > int(extent.y1) or x0 < int(extent.x0) or x1 > int(extent.x1):
+        raise ExternalSpoolCorruptError(
+            f"reduction block [{y0},{y1})x[{x0},{x1}) is outside extent "
+            f"interior [{extent.y0},{extent.y1})x[{extent.x0},{extent.x1})"
+        )
+    bh = int(y1 - y0)
+    bw = int(x1 - x0)
+    if bh <= 0 or bw <= 0:
+        raise ExternalSpoolCorruptError("reduction block interior is empty")
+    if images is None or weights is None:
+        validate_tile(extent)
+        images = np.load(extent.images_path, mmap_mode="r")
+        weights = np.load(extent.weights_path, mmap_mode="r")
+    iy0 = int(y0 - int(extent.ey0))
+    ix0 = int(x0 - int(extent.ex0))
+    if (
+        iy0 < 0 or ix0 < 0
+        or iy0 + bh > int(images.shape[1])
+        or ix0 + bw > int(images.shape[2])
+        or int(images.shape[3]) != int(p1.channels)
+        or int(weights.shape[1]) != int(images.shape[1])
+        or int(weights.shape[2]) != int(images.shape[2])
+    ):
+        raise ExternalSpoolCorruptError(
+            "reduction block is outside the extent payload geometry"
+        )
+    img_view = images[:, iy0:iy0 + bh, ix0:ix0 + bw, :]
+    w_view = weights[:, iy0:iy0 + bh, ix0:ix0 + bw]
+    return _reduce_spooled_payload(
+        img_view, w_view, p1, request,
+        iy0=0, ix0=0, h_int=bh, w_int=bw,
+        out_th=bh, out_tw=bw,
+        global_y0=y0, global_x0=x0,
+        column_batch=column_batch,
+        rejection_sink=rejection_sink,
+        rejection_mask=rejection_mask,
+        backend=backend,
+        block_probe=block_probe,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Prepare-once A1 — preparation extent plan and honest resource pricing
+# ---------------------------------------------------------------------------
+
+PREPARE_ONCE_PLAN_SCHEMA = "zemosaic-prepare-once-plan-v1"
+PREPARE_ONCE_RUNTIME_SCHEMA = "zemosaic-prepare-once-runtime-v1"
+PREPARE_ONCE_RESOURCE_CONTRACT_SCHEMA = (
+    "zemosaic-prepare-once-preparation-resources-v1"
+)
+#: Conservative allowance for the two ``.npy`` headers of one extent payload
+#: (images + weights). The payload shape/bytes remain exact; headers are tiny
+#: but never silently assumed to be zero.
+_NPY_HEADER_ALLOWANCE_BYTES = 256
+
+
+def _normalize_reduction_block(reduction_block, height: int, width: int):
+    """Resolve a reduction block extent to positive ``(block_h, block_w)``."""
+    if reduction_block is None:
+        return int(height), int(width)
+    if isinstance(reduction_block, (int, np.integer)) and not isinstance(
+        reduction_block, bool
+    ):
+        bh = bw = int(reduction_block)
+    else:
+        try:
+            bh, bw = (int(reduction_block[0]), int(reduction_block[1]))
+        except Exception as exc:  # noqa: BLE001 - typed validation error
+            raise CanonicalStackValidationError(
+                "reduction_block must be None, a positive int, or a (h, w) pair"
+            ) from exc
+    if bh < 1 or bw < 1:
+        raise CanonicalStackValidationError(
+            f"reduction_block must be positive, got {(bh, bw)!r}"
+        )
+    return int(bh), int(bw)
+
+
+def _normalize_prepare_once_resources(resources) -> dict:
+    """Validate the explicit truthful A1 preparation resource contract.
+
+    The prepare-once host model must never guess that a provider only holds the
+    extent window, nor omit the real source decode/reproject workspace,
+    full-frame fallback, cache residency or O(N) metadata. The caller (product
+    source context or an explicit internal test contract) supplies these
+    facts. Anything missing/malformed fails closed before planning.
+    """
+    if resources is None:
+        raise ExternalBudgetError(
+            "prepare-once requires an explicit truthful "
+            "preparation_resources contract (source_hw, source_roi_hw, "
+            "provider_cache_bytes); refusing to guess provider footprint"
+        )
+    if not isinstance(resources, dict):
+        raise ExternalBudgetError(
+            "prepare-once preparation_resources must be a mapping"
+        )
+    schema = resources.get("schema")
+    if schema != PREPARE_ONCE_RESOURCE_CONTRACT_SCHEMA:
+        raise ExternalBudgetError(
+            "unsupported prepare-once preparation_resources schema "
+            f"{schema!r}; expected {PREPARE_ONCE_RESOURCE_CONTRACT_SCHEMA!r}"
+        )
+
+    def _pair(name: str) -> tuple[int, int]:
+        value = resources.get(name)
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            raise ExternalBudgetError(
+                f"preparation_resources.{name} must be a (height, width) pair"
+            )
+        out = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, int) or item < 1:
+                raise ExternalBudgetError(
+                    f"preparation_resources.{name} entries must be positive "
+                    f"integers, got {value!r}"
+                )
+            out.append(int(item))
+        return out[0], out[1]
+
+    source_hw = _pair("source_hw")
+    source_roi_hw = _pair("source_roi_hw")
+    if source_roi_hw[0] > source_hw[0] or source_roi_hw[1] > source_hw[1]:
+        raise ExternalBudgetError(
+            "preparation_resources.source_roi_hw cannot exceed source_hw: "
+            f"{source_roi_hw!r} > {source_hw!r}"
+        )
+    cache = resources.get("provider_cache_bytes")
+    if isinstance(cache, bool) or not isinstance(cache, int) or cache < 0:
+        raise ExternalBudgetError(
+            "preparation_resources.provider_cache_bytes must be a "
+            f"non-negative integer, got {cache!r}"
+        )
+    producer_cache = resources.get("producer_cache_bytes", 0)
+    if (
+        isinstance(producer_cache, bool)
+        or not isinstance(producer_cache, int)
+        or producer_cache < 0
+    ):
+        raise ExternalBudgetError(
+            "preparation_resources.producer_cache_bytes must be a "
+            f"non-negative integer, got {producer_cache!r}"
+        )
+    return {
+        "schema": PREPARE_ONCE_RESOURCE_CONTRACT_SCHEMA,
+        "source_hw": [int(source_hw[0]), int(source_hw[1])],
+        "source_roi_hw": [int(source_roi_hw[0]), int(source_roi_hw[1])],
+        "provider_cache_bytes": int(cache),
+        "producer_cache_bytes": int(producer_cache),
+        "contract_policy": {
+            "provider_window": "full_patch_conservative",
+            "cfa_prescan": True,
+            "full_frame_fallback": True,
+            "metadata_bounds": "existing_preparation_grant_components",
+        },
+    }
+
+
+def _preparation_grant_for_extent(
+    resources: dict,
+    *,
+    n_frames: int,
+    patch_hw,
+    extent_hw,
+    channels: int,
+) -> dict:
+    """Existing geometry-based preparation grant for ONE serial extent frame."""
+    from . import prepare_pipeline as _prepare_pipeline
+
+    grant = _prepare_pipeline.preparation_grant_components(
+        patch_hw=(int(patch_hw[0]), int(patch_hw[1])),
+        tile_hw=(int(extent_hw[0]), int(extent_hw[1])),
+        source_hw=(int(resources["source_hw"][0]),
+                   int(resources["source_hw"][1])),
+        channels=int(channels),
+        n_frames=int(n_frames),
+        source_roi_hw=(int(resources["source_roi_hw"][0]),
+                       int(resources["source_roi_hw"][1])),
+        cfa_prescan=True,
+        full_frame_fallback=True,
+        provider_window=True,
+    )
+    if grant.get("unqualified_terms"):
+        raise ExternalBudgetError(
+            "prepare-once preparation grant has unqualified terms: "
+            f"{grant['unqualified_terms']!r}"
+        )
+    return grant
+
+
+def _prepare_once_host_components(
+    *,
+    n_frames: int,
+    patch_hw,
+    extent_hw,
+    block_hw,
+    channels: int,
+    column_batch: int,
+    preparation_grant: dict,
+    provider_cache_bytes: int,
+    producer_count: int = 1,
+    producer_cache_bytes: int = 0,
+    rejection_sink: bool = True,
+    equalize_rgb: bool = False,
+    rejection: str = "winsorized_sigma_clip",
+    combine: str = "mean",
+) -> dict:
+    """Explicit owned-host-RAM model for prepare-once (extent write + block reduce).
+
+    * write phase: persistent cell planes + the explicit provider cache lifetime
+      budget + the existing geometry-based preparation grant for the EXTENT
+      (full-patch provider window by default, real source decode/reproject,
+      full-frame fallback, CFA prescan and O(N) metadata bounds);
+    * reduce phase: persistent cell planes + the provider cache lifetime budget
+      + the REDUCTION-BLOCK output planes + the exact all-N batch workspace for
+      the block (same coefficients as :func:`external_cell_host_components`);
+    * finalize phase: persistent cell planes + the provider cache lifetime
+      budget + the bounded n_eff/equalize workspace over the full patch.
+    The provider owns its decoded-frame cache until outer ``close()``, so the
+    explicit cache budget is retained in ALL THREE sequential phases.
+    Every sub-phase is sequential; the peak is their maximum.
+    """
+    n = _require_int(n_frames, "n_frames", minimum=1)
+    c = _require_int(channels, "channels", minimum=1)
+    ph, pw = int(patch_hw[0]), int(patch_hw[1])
+    eh, ew = int(extent_hw[0]), int(extent_hw[1])
+    bh, bw = int(block_hw[0]), int(block_hw[1])
+    cache = _require_int(
+        provider_cache_bytes, "provider_cache_bytes", minimum=0
+    )
+    if isinstance(producer_count, bool) or int(producer_count) not in (1, 2):
+        raise ExternalBudgetError(
+            f"prepare-once host model producer_count must be 1 or 2, got {producer_count!r}"
+        )
+    producers = int(producer_count)
+    producer_cache = _require_int(
+        producer_cache_bytes, "producer_cache_bytes", minimum=0
+    )
+    for name, value in (
+        ("patch_h", ph), ("patch_w", pw),
+        ("extent_h", eh), ("extent_w", ew),
+        ("block_h", bh), ("block_w", bw),
+    ):
+        if value < 1:
+            raise ExternalBudgetError(
+                f"prepare-once host model requires a positive {name}, got {value}"
+            )
+    patch_px = ph * pw
+    block_px = bh * bw
+    sink = bool(rejection_sink)
+    persistent = patch_px * (
+        c * RESULT_PLANE_BYTES_PER_POSITION + RESULT_SUPPORT_BYTES_PER_PIXEL
+    )
+    dense_rejection = (
+        0 if sink else n * patch_px * c * REJECTION_MASK_BYTES_PER_POSITION_FRAME
+    )
+    persistent += dense_rejection
+    finalize_total = patch_px * (
+        FINALIZE_WORKING_BYTES_PER_PIXEL
+        + (EQUALIZE_RGB_BYTES_PER_PIXEL if bool(equalize_rgb) else 0)
+        + (4 if c == 1 else 0)
+    )
+    if not isinstance(preparation_grant, dict):
+        raise ExternalBudgetError(
+            "prepare-once host model requires the preparation grant record"
+        )
+    prep_peak = _require_int(
+        preparation_grant.get("peak_bytes"),
+        "preparation_grant.peak_bytes",
+        minimum=0,
+    )
+    prep_components = dict(preparation_grant.get("components") or {})
+    provider_window_bytes = _require_int(
+        prep_components.get("provider_window_bytes", 0),
+        "preparation_grant.provider_window_bytes",
+        minimum=0,
+    )
+    metadata_bytes = _require_int(
+        prep_components.get("metadata_cache_bytes", 0),
+        "preparation_grant.metadata_cache_bytes",
+        minimum=0,
+    )
+    reduce_tile = block_px * (
+        c * RESULT_PLANE_BYTES_PER_POSITION + RESULT_SUPPORT_BYTES_PER_PIXEL
+    )
+    resolved = resolve_column_batch(
+        int(column_batch), interior_hw=(bh, bw), channels=c
+    )
+    batch = external_batch_bytes(n, int(resolved["batch_positions"]))
+    producer_provider_caches = producers * producer_cache if producers > 1 else 0
+    base_provider_window = provider_window_bytes
+    writer_state = metadata_bytes
+    grant_total = producers * prep_peak
+    if producers == 1:
+        # Accepted serial model (r2): the single base provider IS the writer's
+        # producer, so its window is already inside prep_peak. Serial geometry
+        # selection stays unchanged.
+        write_phase = persistent + cache + prep_peak
+        reduce_phase = persistent + cache + reduce_tile + batch
+        finalize = persistent + cache + finalize_total
+    else:
+        # Two independent factory producers PLUS the base provider/cache,
+        # writer/state, producer-provider cache lifetime, persistent result
+        # planes and the reduction/finalize workspaces. Producer providers are
+        # closed by the pipeline before reduce; the base provider remains live
+        # until the caller's outer close().
+        write_phase = (
+            persistent + cache + grant_total + producer_provider_caches
+            + base_provider_window + writer_state
+        )
+        reduce_phase = (
+            persistent + cache + base_provider_window + writer_state
+            + reduce_tile + batch
+        )
+        finalize = (
+            persistent + cache + base_provider_window + writer_state
+            + finalize_total
+        )
+    peak = max(write_phase, reduce_phase, finalize)
+    return {
+        "schema": "zemosaic-prepare-once-host-v3",
+        "n_frames": n,
+        "patch_hw": [ph, pw],
+        "extent_hw": [eh, ew],
+        "block_hw": [bh, bw],
+        "channels": c,
+        "column_batch": int(column_batch),
+        "requested_column_batch": int(resolved["requested_column_batch"]),
+        "effective_column_batch": int(resolved["effective_column_batch"]),
+        "column_batch_clamped": bool(resolved["column_batch_clamped"]),
+        "rows_per_batch": int(resolved["rows_per_batch"]),
+        "cols_per_batch": int(resolved["cols_per_batch"]),
+        "batch_positions": int(resolved["batch_positions"]),
+        "batch_bytes_per_position_frame": int(
+            EXTERNAL_BATCH_BYTES_PER_POSITION_FRAME
+        ),
+        "fixed_position_bytes": int(EXTERNAL_BATCH_FIXED_POSITION_BYTES),
+        "rejection": str(rejection),
+        "combine": str(combine),
+        "batch_live_bound_bytes_per_position_frame": int(
+            external_batch_live_bytes_per_position_frame(rejection, combine)
+        ),
+        "persistent_result_bytes": int(persistent),
+        "dense_rejection_mask_bytes": int(dense_rejection),
+        "finalize_total_bytes": int(finalize_total),
+        "preparation_grant_peak_bytes": int(prep_peak),
+        "preparation_grant": dict(preparation_grant),
+        "preparation_grant_components": {
+            str(k): int(v) for k, v in prep_components.items()
+        },
+        "provider_window_bytes": int(provider_window_bytes),
+        "metadata_cache_bytes": int(metadata_bytes),
+        "provider_cache_bytes": int(cache),
+        "provider_cache_retained_through": ["write", "reduce", "finalize"],
+        "producer_count": int(producers),
+        "producer_cache_bytes": int(producer_cache),
+        "producer_provider_cache_total_bytes": int(producer_provider_caches),
+        "preparation_grant_total_bytes": int(grant_total),
+        "base_provider_window_bytes": int(base_provider_window),
+        "writer_state_bytes": int(writer_state),
+        "reduce_tile_outputs_bytes": int(reduce_tile),
+        "batch_total_bytes": int(batch),
+        "phases": {
+            "write": int(write_phase),
+            "reduce": int(reduce_phase),
+            "finalize": int(finalize),
+        },
+        "peak_bytes": int(peak),
+        "priced_domain": "owned_anonymous_live_arrays",
+        "mapped_pages_in_host_peak": 0,
+        "disk_bytes_in_host_peak": 0,
+    }
+
+
+def _price_prepare_once_producers_for_extents(
+    *,
+    extents,
+    n_frames: int,
+    height: int,
+    width: int,
+    channels: int,
+    column_batch: int,
+    rejection_sink: bool,
+    equalize_rgb: bool,
+    rejection: str,
+    combine: str,
+    preparation_resources,
+    producer_count: int = 2,
+    producer_cache_bytes: int = 0,
+) -> dict:
+    """Price the concurrent-producer host model on the ACTUAL planned extents."""
+    resources = _normalize_prepare_once_resources(preparation_resources)
+    if isinstance(producer_count, bool) or int(producer_count) not in (1, 2):
+        raise ExternalBudgetError(
+            f"producer_count must be 1 or 2, got {producer_count!r}"
+        )
+    producers = int(producer_count)
+    pcache = _require_int(producer_cache_bytes, "producer_cache_bytes", minimum=0)
+    worst_host = None
+    worst_peak = -1
+    grant_by_extent = []
+    max_ext_hw = [0, 0]
+    max_block_hw = [0, 0]
+    for extent in extents:
+        th, tw = (int(extent["extended_hw"][0]), int(extent["extended_hw"][1]))
+        bh, bw = (
+            int(extent["reduction_block_hw"][0]),
+            int(extent["reduction_block_hw"][1]),
+        )
+        max_ext_hw = [max(max_ext_hw[0], th), max(max_ext_hw[1], tw)]
+        max_block_hw = [max(max_block_hw[0], bh), max(max_block_hw[1], bw)]
+        grant = _preparation_grant_for_extent(
+            resources,
+            n_frames=int(n_frames),
+            patch_hw=(int(height), int(width)),
+            extent_hw=(th, tw),
+            channels=int(channels),
+        )
+        grant_by_extent.append(int(grant["peak_bytes"]))
+        host = _prepare_once_host_components(
+            n_frames=int(n_frames),
+            patch_hw=(int(height), int(width)),
+            extent_hw=(th, tw),
+            block_hw=(bh, bw),
+            channels=int(channels),
+            column_batch=int(column_batch),
+            preparation_grant=grant,
+            provider_cache_bytes=int(resources["provider_cache_bytes"]),
+            producer_count=producers,
+            producer_cache_bytes=int(pcache),
+            rejection_sink=bool(rejection_sink),
+            equalize_rgb=bool(equalize_rgb),
+            rejection=str(rejection),
+            combine=str(combine),
+        )
+        if int(host["peak_bytes"]) > worst_peak:
+            worst_peak = int(host["peak_bytes"])
+            worst_host = host
+    if worst_host is None:
+        raise ExternalBudgetError("producer host pricing requires at least one extent")
+    return {
+        "schema": "zemosaic-prepare-once-producer-host-v1",
+        "producer_count": int(producers),
+        "producer_cache_bytes": int(pcache),
+        "extent_count": int(len(extents)),
+        "grant_bytes_by_extent": [int(v) for v in grant_by_extent],
+        "max_grant_bytes": int(max(grant_by_extent)),
+        "preparation_grant_total_bytes": int(
+            worst_host["preparation_grant_total_bytes"]
+        ),
+        "producer_provider_cache_total_bytes": int(
+            worst_host["producer_provider_cache_total_bytes"]
+        ),
+        "base_provider_window_bytes": int(
+            worst_host["base_provider_window_bytes"]
+        ),
+        "writer_state_bytes": int(worst_host["writer_state_bytes"]),
+        "max_extent_extended_hw": [int(max_ext_hw[0]), int(max_ext_hw[1])],
+        "max_extent_reduction_block_hw": [int(max_block_hw[0]), int(max_block_hw[1])],
+        "peak_bytes": int(worst_peak),
+        "phases": dict(worst_host["phases"]),
+        "host": dict(worst_host),
+    }
+
+
+def _price_prepare_once_candidate(
+    *,
+    band_rows: int,
+    n_frames: int,
+    height: int,
+    width: int,
+    channels: int,
+    halo_px: int,
+    reduction_block,
+    column_batch: int,
+    ram_budget_bytes: int,
+    free_disk_bytes: int,
+    resident_unit_bytes: int,
+    result_unit_bytes: int,
+    rejection_sink: bool,
+    equalize_rgb: bool,
+    rejection: str,
+    combine: str,
+    preparation_resources: dict,
+) -> dict:
+    n = int(n_frames)
+    h = int(height)
+    w = int(width)
+    c = int(channels)
+    halo = int(halo_px)
+    rows_per_band = int(band_rows)
+    if rows_per_band < 1 or rows_per_band > h:
+        raise ValueError(f"band_rows {band_rows!r} outside [1, {h}]")
+    rb_h, rb_w = _normalize_reduction_block(reduction_block, h, w)
+    per_px_frame = 4 * c + 4
+    base_payload = n * h * w * per_px_frame
+    cache_bytes = int(preparation_resources["provider_cache_bytes"])
+    extents = []
+    cumulative_payload = 0
+    cumulative_file = 0
+    worst_host = None
+    worst_peak = -1
+    for index, by0 in enumerate(range(0, h, rows_per_band)):
+        by1 = min(h, by0 + rows_per_band)
+        ey0 = max(0, by0 - halo)
+        ey1 = min(h, by1 + halo)
+        ex0 = max(0, 0 - halo)
+        ex1 = min(w, w + halo)
+        th = int(ey1 - ey0)
+        tw = int(ex1 - ex0)
+        payload = int(n * th * tw * per_px_frame)
+        file_bytes = int(payload + 2 * _NPY_HEADER_ALLOWANCE_BYTES)
+        block_h = min(rb_h, int(by1 - by0))
+        block_w = min(rb_w, int(w))
+        prep_grant = _preparation_grant_for_extent(
+            preparation_resources,
+            n_frames=n,
+            patch_hw=(h, w),
+            extent_hw=(th, tw),
+            channels=c,
+        )
+        host = _prepare_once_host_components(
+            n_frames=n,
+            patch_hw=(h, w),
+            extent_hw=(th, tw),
+            block_hw=(block_h, block_w),
+            channels=c,
+            column_batch=int(column_batch),
+            preparation_grant=prep_grant,
+            provider_cache_bytes=cache_bytes,
+            rejection_sink=bool(rejection_sink),
+            equalize_rgb=bool(equalize_rgb),
+            rejection=str(rejection),
+            combine=str(combine),
+        )
+        # Number of reduction blocks for this extent (row-major partition of its
+        # interior by the reduction block extent).
+        blocks_h = (int(by1 - by0) + block_h - 1) // block_h
+        blocks_w = (int(w) + block_w - 1) // block_w
+        cumulative_payload += payload
+        cumulative_file += file_bytes
+        if int(host["peak_bytes"]) > worst_peak:
+            worst_peak = int(host["peak_bytes"])
+            worst_host = host
+        extents.append({
+            "index": int(index),
+            "y0": int(by0), "y1": int(by1),
+            "x0": 0, "x1": int(w),
+            "ey0": int(ey0), "ey1": int(ey1),
+            "ex0": int(ex0), "ex1": int(ex1),
+            "interior_hw": [int(by1 - by0), int(w)],
+            "extended_hw": [th, tw],
+            "payload_bytes": int(payload),
+            "file_bytes": int(file_bytes),
+            "reduction_block_hw": [int(block_h), int(block_w)],
+            "reduction_block_count": int(blocks_h * blocks_w),
+            "preparation_grant_peak_bytes": int(prep_grant["peak_bytes"]),
+        })
+    peak_file = max(int(e["file_bytes"]) for e in extents)
+    cleanup_margin = max(
+        _CLEANUP_MARGIN_MIN_BYTES,
+        (peak_file * _CLEANUP_MARGIN_NUM) // _CLEANUP_MARGIN_DEN,
+    )
+    halo_overlap = int(max(0, cumulative_payload - base_payload))
+    amplification = (
+        float(cumulative_payload) / float(base_payload) if base_payload else 1.0
+    )
+    envelope = int(
+        peak_file
+        + cleanup_margin
+        + int(resident_unit_bytes)
+        + int(result_unit_bytes)
+    )
+    fits_disk = bool(envelope <= int(free_disk_bytes))
+    fits_ram = bool(int(worst_peak) <= int(ram_budget_bytes))
+    reasons = []
+    if not fits_ram:
+        reasons.append("ram_budget_insufficient")
+    if not fits_disk:
+        reasons.append("disk_envelope_unavailable")
+    return {
+        "band_rows": int(rows_per_band),
+        "mode": "whole_cell" if len(extents) == 1 else "banded",
+        "extent_count": int(len(extents)),
+        "extents": extents,
+        "admitted": bool(fits_ram and fits_disk),
+        "reasons": reasons,
+        "base_cell_payload_bytes": int(base_payload),
+        "cumulative_payload_bytes": int(cumulative_payload),
+        "cumulative_file_bytes": int(cumulative_file),
+        "halo_overlap_bytes": int(halo_overlap),
+        "amplification": float(amplification),
+        "disk": {
+            "schema": "zemosaic-prepare-once-disk-v1",
+            "payload_peak_bytes": int(peak_file - 2 * _NPY_HEADER_ALLOWANCE_BYTES),
+            "peak_extent_file_bytes": int(peak_file),
+            "npy_header_allowance_bytes": int(2 * _NPY_HEADER_ALLOWANCE_BYTES),
+            "cleanup_margin_bytes": int(cleanup_margin),
+            "resident_unit_bytes": int(resident_unit_bytes),
+            "result_unit_bytes": int(result_unit_bytes),
+            "disk_envelope_bytes": int(envelope),
+            "free_bytes": int(free_disk_bytes),
+            "fits": bool(fits_disk),
+            "cumulative_payload_bytes": int(cumulative_payload),
+            "cumulative_file_bytes": int(cumulative_file),
+            "cumulative_read_bytes": int(cumulative_payload),
+            "read_amplification": float(amplification),
+            "live_spool_policy": "one extent live at a time; discarded after its reduction blocks",
+            "unknown_terms": list(_UNKNOWN_DISK_TERMS),
+            "unknown_bytes": None,
+        },
+        "ram": {
+            **dict(worst_host),
+            "budget_bytes": int(ram_budget_bytes),
+            "fits": bool(fits_ram),
+        },
+        "expected_preparations": int(n * len(extents)),
+    }
+
+
+def plan_prepare_once_extents(
+    *,
+    n_frames: int,
+    height: int,
+    width: int,
+    channels: int = 3,
+    halo_px: int = 0,
+    reduction_block=None,
+    column_batch: int,
+    ram_budget_bytes: int,
+    free_disk_bytes: int,
+    resident_unit_bytes: int = 0,
+    result_unit_bytes: int = 0,
+    rejection_sink: bool = True,
+    equalize_rgb: bool = False,
+    rejection: str = "winsorized_sigma_clip",
+    combine: str = "mean",
+    max_extent_rows: int | None = None,
+    preparation_resources=None,
+) -> dict:
+    """Choose the widest admissible preparation extent(s), or refuse honestly.
+
+    Candidate policy: the WHOLE Cell when its disk envelope and modelled host
+    peak fit; otherwise the widest band height (<= ``max_extent_rows`` when
+    given) whose own envelope and peak fit. Every candidate prices the real
+    extended (halo-inclusive) payloads, per-extent ``.npy`` headers, cleanup
+    margin, explicit resident/result disk units, cumulative write amplification
+    from halo overlap and the sequential write/reduce/finalize host phases.
+    No directory, provider or spool file is touched here.
+    """
+    n = _require_int(n_frames, "n_frames", minimum=1)
+    h = _require_int(height, "height", minimum=1)
+    w = _require_int(width, "width", minimum=1)
+    c = _require_int(channels, "channels", minimum=1)
+    halo = _require_int(halo_px, "halo_px", minimum=0)
+    cb = _require_int(column_batch, "column_batch", minimum=1)
+    ram_budget = _require_int(ram_budget_bytes, "ram_budget_bytes", minimum=1)
+    free_disk = _require_int(free_disk_bytes, "free_disk_bytes", minimum=0)
+    resident = _require_int(resident_unit_bytes, "resident_unit_bytes", minimum=0)
+    result_unit = _require_int(result_unit_bytes, "result_unit_bytes", minimum=0)
+    resources = _normalize_prepare_once_resources(preparation_resources)
+    # Validate the reduction block even when it is only used inside candidates.
+    _normalize_reduction_block(reduction_block, h, w)
+    max_rows = h
+    if max_extent_rows is not None:
+        max_rows = _require_int(max_extent_rows, "max_extent_rows", minimum=1)
+        max_rows = min(h, max_rows)
+
+    def _ev(rows):
+        return _price_prepare_once_candidate(
+            band_rows=int(rows),
+            n_frames=n, height=h, width=w, channels=c, halo_px=halo,
+            reduction_block=reduction_block, column_batch=cb,
+            ram_budget_bytes=ram_budget, free_disk_bytes=free_disk,
+            resident_unit_bytes=resident, result_unit_bytes=result_unit,
+            rejection_sink=bool(rejection_sink),
+            equalize_rgb=bool(equalize_rgb),
+            rejection=str(rejection), combine=str(combine),
+            preparation_resources=resources,
+        )
+
+    trials = []
+    chosen = None
+    whole_allowed = bool(max_extent_rows is None or max_rows >= h)
+    if whole_allowed:
+        whole = _ev(h)
+        trials.append({
+            "band_rows": h, "mode": whole["mode"],
+            "admitted": whole["admitted"], "reasons": list(whole["reasons"]),
+            "disk_envelope_bytes": whole["disk"]["disk_envelope_bytes"],
+            "ram_peak_bytes": whole["ram"]["peak_bytes"],
+        })
+        if whole["admitted"]:
+            chosen = whole
+    if chosen is None:
+        hi = min(max_rows, h - 1) if whole_allowed else max_rows
+        lo = 1
+        best = None
+        smallest = None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = _ev(mid)
+            trials.append({
+                "band_rows": mid, "mode": cand["mode"],
+                "admitted": cand["admitted"], "reasons": list(cand["reasons"]),
+                "disk_envelope_bytes": cand["disk"]["disk_envelope_bytes"],
+                "ram_peak_bytes": cand["ram"]["peak_bytes"],
+            })
+            if mid == 1:
+                smallest = cand
+            if cand["admitted"]:
+                best = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best is None and smallest is None:
+            # max_rows could be < 1 only if h == 1 and whole failed; use whole.
+            smallest = whole if whole_allowed else _ev(1)
+        chosen = best
+        if chosen is None:
+            assert smallest is not None
+            reasons = list(smallest["reasons"])
+            if len(reasons) > 1:
+                reason = "ram_and_disk_insufficient"
+            elif reasons:
+                reason = reasons[0]
+            else:
+                reason = "no_admissible_extent"
+            return {
+                "schema": PREPARE_ONCE_PLAN_SCHEMA,
+                "refused": True,
+                "reason": str(reason),
+                "reasons": reasons,
+                "mode": None,
+                "band_rows": None,
+                "extent_count": 0,
+                "extents": [],
+                "smallest_unit": smallest,
+                "trials": trials,
+                "requested": {
+                    "n_frames": n, "height": h, "width": w,
+                    "channels": c, "halo_px": halo,
+                    "reduction_block": reduction_block,
+                    "column_batch": cb,
+                    "ram_budget_bytes": ram_budget,
+                    "free_disk_bytes": free_disk,
+                    "resident_unit_bytes": resident,
+                    "result_unit_bytes": result_unit,
+                    "max_extent_rows": max_extent_rows,
+                    "rejection_sink": bool(rejection_sink),
+                    "equalize_rgb": bool(equalize_rgb),
+                    "rejection": str(rejection),
+                    "combine": str(combine),
+                    "preparation_resources": dict(resources),
+                },
+            }
+    assert chosen is not None
+    _two_producer_ram = _price_prepare_once_producers_for_extents(
+        extents=chosen["extents"],
+        n_frames=n, height=h, width=w, channels=c,
+        column_batch=cb,
+        rejection_sink=bool(rejection_sink),
+        equalize_rgb=bool(equalize_rgb),
+        rejection=str(rejection), combine=str(combine),
+        preparation_resources=resources,
+        producer_count=2,
+        producer_cache_bytes=int(resources.get("producer_cache_bytes", 0)),
+    )
+    return {
+        "schema": PREPARE_ONCE_PLAN_SCHEMA,
+        "refused": False,
+        "reason": None,
+        "reasons": [],
+        "mode": str(chosen["mode"]),
+        "band_rows": int(chosen["band_rows"]),
+        "extent_count": int(chosen["extent_count"]),
+        "extents": list(chosen["extents"]),
+        "base_cell_payload_bytes": int(chosen["base_cell_payload_bytes"]),
+        "cumulative_payload_bytes": int(chosen["cumulative_payload_bytes"]),
+        "cumulative_file_bytes": int(chosen["cumulative_file_bytes"]),
+        "halo_overlap_bytes": int(chosen["halo_overlap_bytes"]),
+        "amplification": float(chosen["amplification"]),
+        "expected_preparations": int(n * chosen["extent_count"]),
+        "disk": dict(chosen["disk"]),
+        "ram": dict(chosen["ram"]),
+        "two_producer_ram": _two_producer_ram,
+        "trials": trials,
+        "preparation_resources": dict(resources),
+        "requested": {
+            "n_frames": n, "height": h, "width": w,
+            "channels": c, "halo_px": halo,
+            "reduction_block": reduction_block,
+            "column_batch": cb,
+            "ram_budget_bytes": ram_budget,
+            "free_disk_bytes": free_disk,
+            "resident_unit_bytes": resident,
+            "result_unit_bytes": result_unit,
+            "max_extent_rows": max_extent_rows,
+            "rejection_sink": bool(rejection_sink),
+            "equalize_rgb": bool(equalize_rgb),
+            "rejection": str(rejection),
+            "combine": str(combine),
+            "preparation_resources": dict(resources),
+        },
+    }
+
+
+def _observe_free_bytes_no_create(path) -> int:
+    """Observe free bytes on the nearest existing ancestor, creating nothing."""
+    if path is None:
+        raise ExternalSpoolPathError("spool_root is required for disk observation")
+    probe = Path(path)
+    try:
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        return int(shutil.disk_usage(str(probe)).free)
+    except Exception as exc:  # noqa: BLE001 - typed refusal below
+        raise ExternalDiskShortfall(
+            f"cannot observe free space for {path!r}: {exc}"
+        ) from exc
+
+
+def _po_plain_int(value, name: str, *, minimum: int = 0) -> int | None:
+    """Return a plain integer or None for malformed/boolean admission fields."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        return None
+    value = int(value)
+    if value < minimum:
+        return None
+    return value
+
+
+def validate_prepare_once_gpu_admission(
+    admission,
+    *,
+    n_frames: int,
+    channels: int,
+    actual_positions: int,
+    actual_interior_hw,
+    a1_host_peak_bytes: int,
+    a1_ram_budget_bytes: int,
+) -> dict:
+    """Bind an originally admitted external GPU record to ACTUAL A1 geometry.
+
+    The product's GPU admission was computed before the prepare-once plan knew
+    its actual reduction-block/micro-batch geometry. This pure check rejects a
+    missing/malformed/type-invalid record, a frame/channel mismatch, a
+    microbatch larger than the admitted batch/device block, a required device
+    workspace above the ORIGINALLY admitted cap (including residual), or an A1
+    host peak above the admitted host phase/reserve budget. It never enlarges
+    the admitted cap and never raises on hostile/malformed records.
+    """
+    rec: dict = {
+        "schema": "zemosaic-prepare-once-gpu-admission-binding-v1",
+        "ok": False,
+        "reason": None,
+        "detail": None,
+        "actual_positions": int(actual_positions),
+        "actual_interior_hw": [
+            int(actual_interior_hw[0]), int(actual_interior_hw[1])
+        ],
+        "n_frames": int(n_frames),
+        "channels": int(channels),
+        "a1_host_peak_bytes": int(a1_host_peak_bytes),
+        "a1_ram_budget_bytes": int(a1_ram_budget_bytes),
+        "required_block_bytes": None,
+        "required_block_with_residual_bytes": None,
+        "original_device_budget_bytes": None,
+        "original_block_budget_bytes": None,
+        "original_batch_positions": None,
+        "host_phase_budget_bytes": None,
+        "host_headroom_bytes": None,
+        "cap_not_enlarged": True,
+    }
+
+    def _decline(reason: str, detail: str) -> dict:
+        rec["reason"] = str(reason)
+        rec["detail"] = str(detail)
+        return rec
+
+    if admission is None:
+        return _decline(
+            "gpu_admission_missing",
+            "prepare-once GPU execution requires the originally admitted "
+            "external GPU admission record",
+        )
+    if not isinstance(admission, dict):
+        return _decline(
+            "gpu_admission_invalid_type",
+            "external GPU admission record must be a mapping, got "
+            f"{type(admission).__name__}",
+        )
+    if admission.get("schema") != zgx.GPU_EXTERNAL_SCHEMA:
+        return _decline(
+            "gpu_admission_schema_mismatch",
+            f"admission schema {admission.get('schema')!r} != "
+            f"{zgx.GPU_EXTERNAL_SCHEMA!r}",
+        )
+    if admission.get("admitted") is not True:
+        return _decline(
+            "gpu_admission_not_admitted",
+            "the original GPU admission record is not admitted",
+        )
+    if (
+        str(admission.get("selected_backend")) != "gpu"
+        or str(admission.get("effective_backend")) != "gpu"
+    ):
+        return _decline(
+            "gpu_admission_backend_mismatch",
+            "the original admission does not select/execute GPU",
+        )
+    rec_n = _po_plain_int(admission.get("n_frames"), "n_frames", minimum=1)
+    rec_c = _po_plain_int(admission.get("channels"), "channels", minimum=1)
+    if rec_n != int(n_frames):
+        return _decline(
+            "gpu_admission_frames_mismatch",
+            f"admission n_frames {rec_n!r} != actual {n_frames}",
+        )
+    if rec_c != int(channels):
+        return _decline(
+            "gpu_admission_channels_mismatch",
+            f"admission channels {rec_c!r} != actual {channels}",
+        )
+    pos = _po_plain_int(actual_positions, "actual_positions", minimum=1)
+    if pos is None or pos > int(actual_interior_hw[0]) * int(actual_interior_hw[1]) * int(channels):
+        return _decline(
+            "gpu_admission_invalid_actual_geometry",
+            "actual A1 microbatch geometry is invalid",
+        )
+    batch = admission.get("batch")
+    device = admission.get("device")
+    host = admission.get("host")
+    policy = admission.get("policy")
+    if not isinstance(batch, dict) or not isinstance(device, dict):
+        return _decline(
+            "gpu_admission_malformed",
+            "admission is missing its batch/device records",
+        )
+    admitted_batch = _po_plain_int(
+        batch.get("selected"), "batch.selected", minimum=1
+    )
+    if admitted_batch is None:
+        admitted_batch = _po_plain_int(
+            batch.get("positions"), "batch.positions", minimum=1
+        )
+    if admitted_batch is None:
+        return _decline(
+            "gpu_admission_malformed",
+            "admission batch selected/positions is invalid",
+        )
+    rec["original_batch_positions"] = int(admitted_batch)
+    device_budget = _po_plain_int(
+        device.get("budget_bytes"), "device.budget_bytes", minimum=1
+    )
+    block_budget = _po_plain_int(
+        device.get("block_budget_bytes"),
+        "device.block_budget_bytes",
+        minimum=1,
+    )
+    if device_budget is None or block_budget is None:
+        return _decline(
+            "gpu_admission_malformed",
+            "admission device cap fields are missing/invalid",
+        )
+    rec["original_device_budget_bytes"] = int(device_budget)
+    rec["original_block_budget_bytes"] = int(block_budget)
+    if pos > admitted_batch:
+        return _decline(
+            "gpu_admission_oversize_microbatch",
+            f"actual A1 microbatch positions {pos} exceed originally "
+            f"admitted batch {admitted_batch}",
+        )
+    device_positions = device.get("block_positions")
+    if device_positions is not None:
+        dp = _po_plain_int(
+            device_positions, "device.block_positions", minimum=1
+        )
+        if dp is None or pos > dp:
+            return _decline(
+                "gpu_admission_oversize_device_block",
+                f"actual A1 microbatch positions {pos} exceed admitted "
+                f"device block positions {device_positions!r}",
+            )
+    required = zgx.external_gpu_block_bytes(
+        n_frames=int(n_frames), positions=int(pos)
+    )
+    residual = int(zgx.GPU_EXTERNAL_FIXED_RESIDUAL_BYTES)
+    if isinstance(policy, dict):
+        _pr = _po_plain_int(
+            policy.get("fixed_residual_bytes"),
+            "policy.fixed_residual_bytes",
+            minimum=0,
+        )
+        if _pr is not None:
+            residual = int(_pr)
+    required_with_residual = int(required) + int(residual)
+    rec["required_block_bytes"] = int(required)
+    rec["required_block_with_residual_bytes"] = int(required_with_residual)
+    if required > block_budget or required_with_residual > device_budget:
+        return _decline(
+            "gpu_admission_exceeds_device_cap",
+            f"actual A1 block {required} B (+ residual {residual} B = "
+            f"{required_with_residual} B) exceeds originally admitted cap "
+            f"(block {block_budget} B, budget {device_budget} B)",
+        )
+    host_phase_values = []
+    if isinstance(host, dict):
+        val = _po_plain_int(
+            host.get("phase_budget_bytes"), "host.phase_budget_bytes",
+            minimum=1,
+        )
+        if val is not None:
+            host_phase_values.append(val)
+    if isinstance(policy, dict):
+        val = _po_plain_int(
+            policy.get("host_phase_budget_bytes"),
+            "policy.host_phase_budget_bytes",
+            minimum=1,
+        )
+        if val is not None:
+            host_phase_values.append(val)
+    if not host_phase_values:
+        return _decline(
+            "gpu_admission_host_budget_missing",
+            "admission has no host phase/reserve budget to bind A1 host peak",
+        )
+    host_phase = min(int(v) for v in host_phase_values)
+    rec["host_phase_budget_bytes"] = int(host_phase)
+    rec["host_headroom_bytes"] = int(host_phase) - int(a1_host_peak_bytes)
+    if int(a1_host_peak_bytes) > int(a1_ram_budget_bytes):
+        return _decline(
+            "gpu_admission_host_budget_insufficient",
+            f"A1 host peak {a1_host_peak_bytes} B exceeds A1 RAM budget "
+            f"{a1_ram_budget_bytes} B",
+        )
+    if int(a1_host_peak_bytes) > host_phase:
+        return _decline(
+            "gpu_admission_host_budget_insufficient",
+            f"A1 host peak {a1_host_peak_bytes} B exceeds originally admitted "
+            f"host phase/reserve budget {host_phase} B",
+        )
+    rec["ok"] = True
+    rec["reason"] = "gpu_admission_bound"
+    rec["detail"] = (
+        f"actual A1 microbatch {pos} positions ({required} B + residual "
+        f"{residual} B) <= originally admitted cap; A1 host peak "
+        f"{a1_host_peak_bytes} B <= host budget {host_phase} B"
+    )
+    return rec
+
+
+def _release_memmap_pair(*arrays) -> None:
+    for arr in arrays:
+        if arr is None:
+            continue
+        try:
+            arr.flush()
+        except Exception:  # noqa: BLE001 - cleanup must not mask failure
+            pass
+        mm = getattr(arr, "_mmap", None)
+        if mm is not None:
+            try:
+                mm.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def run_cell_prepare_once_external(
+    provider,
+    request: CanonicalStackRequest,
+    *,
+    spool_root,
+    column_batch: int,
+    reduction_block=None,
+    ram_budget_bytes: int,
+    free_disk_bytes: int | None = None,
+    disk_free_probe=None,
+    resident_unit_bytes: int = 0,
+    result_unit_bytes: int = 0,
+    max_extent_rows: int | None = None,
+    preparation_resources=None,
+    checkpoint_root=None,
+    checkpoint_run_id=None,
+    checkpoint_source_digest=None,
+    checkpoint_policy: str = "recompute_corrupt",
+    checkpoint_out: dict | None = None,
+    checkpoint_tile_size=None,
+    checkpoint_column_batch=None,
+    producers: int = 1,
+    producer_factory=None,
+    producer_drain_timeout_s: float = 5.0,
+    live_ram_probe=None,
+    cpu_count_probe=None,
+    fixed=None,
+    rejection_sink=None,
+    cell_id: str = "cell",
+    attempt_id: str = "attempt",
+    keep_spool: bool = False,
+    cleanup_on_success: bool = True,
+    spool_out: dict | None = None,
+    prepare_once_out: dict | None = None,
+    owner_token: str | None = None,
+    owner_record: dict | None = None,
+    owner_liveness=None,
+    stale_policy: str = "discard",
+    retain_on_failure: bool = False,
+    gpu_fallback_out: dict | None = None,
+    memory_probe=None,
+    progress_probe=None,
+    provider_factory=None,
+    preparation_budget: dict | None = None,
+    preparation_gate=None,
+    tile_gate=None,
+    tile_observe=None,
+    gpu_probe=None,
+    gpu_admission=None,
+) -> CanonicalStackResult:
+    """Prepare each frame ONCE per admitted preparation extent, then reduce
+    full-N spatial blocks from that single spooled extent.
+
+    Inner guarded A1 mechanism: not selected by any default policy, scheduler or
+    GUI setting. It reuses the exact canonical preparation, taper, transaction,
+    spool, all-N reducer, finalization, backend guards and GPU fallback rules of
+    the existing external route. Legacy M33 provider_factory/preparation_budget/
+    preparation_gate are refused here (no stale old-tile grant); optional A1
+    two-producer preparation uses an explicit independent ``producer_factory``
+    and its own grant priced on the actual admitted extent geometry, with an
+    explicit serial admission fallback. The unit of preparation is the whole
+    Cell when admitted, otherwise the widest admitted horizontal band; the unit
+    of reduction is an independent spatial block partition of that extent interior.
+    Both extents and blocks are planned/priced BEFORE any result plane or spool
+    materialization; disk refusal raises :class:`ExternalDiskShortfall`, host
+    RAM refusal raises :class:`ExternalBudgetError`. GPU execution requires the
+    originally admitted external GPU record re-bound to the actual A1
+    microbatch geometry and host peak.
+    """
+    if not isinstance(request, CanonicalStackRequest):
+        raise CanonicalStackValidationError(
+            f"request must be a CanonicalStackRequest, got {type(request).__name__}"
+        )
+    if (
+        provider_factory is not None
+        or preparation_budget is not None
+        or preparation_gate is not None
+    ):
+        raise CanonicalStackValidationError(
+            "prepare-once A1 accepts serial preparation only; "
+            "provider_factory/preparation_budget/preparation_gate are "
+            "refused before any allocation or provider work"
+        )
+    if (
+        isinstance(producers, bool)
+        or not isinstance(producers, int)
+        or int(producers) not in (1, 2)
+    ):
+        raise CanonicalStackValidationError(
+            f"producers must be 1 or 2, got {producers!r}"
+        )
+    if producer_factory is not None and not callable(producer_factory):
+        raise CanonicalStackValidationError("producer_factory must be callable")
+    if (
+        isinstance(producer_drain_timeout_s, bool)
+        or not isinstance(producer_drain_timeout_s, (int, float))
+        or not np.isfinite(float(producer_drain_timeout_s))
+        or float(producer_drain_timeout_s) <= 0.0
+    ):
+        raise CanonicalStackValidationError(
+            "producer_drain_timeout_s must be a finite positive number, got "
+            f"{producer_drain_timeout_s!r}"
+        )
+    if live_ram_probe is not None and not callable(live_ram_probe):
+        raise CanonicalStackValidationError("live_ram_probe must be callable")
+    if cpu_count_probe is not None and not callable(cpu_count_probe):
+        raise CanonicalStackValidationError("cpu_count_probe must be callable")
+    token = _resolve_backend(request.backend)
+    if checkpoint_root is not None:
+        if rejection_sink is None:
+            raise CanonicalStackValidationError(
+                "durable tile checkpoints require a counting rejection sink; "
+                "a dense (N,H,W,C) rejection mask cannot be reconstructed from "
+                "reduced checkpoints (no N-axis mask is ever archived)"
+            )
+        if str(token) not in ("cpu", "gpu"):
+            raise CanonicalStackValidationError(
+                "durable tile checkpoints require the canonical cpu or gpu "
+                f"backend; requested backend {token!r} is refused"
+            )
+        if (
+            not isinstance(checkpoint_source_digest, str)
+            or not checkpoint_source_digest
+        ):
+            raise CanonicalStackValidationError(
+                "durable tile checkpoints require a strong frozen source "
+                "binding digest (pixels + WCS/transforms + canvas/patch + "
+                "mask/calibration); labels alone are not enough. Refusing "
+                "activation instead of silently reusing or disabling"
+            )
+        if (
+            isinstance(checkpoint_tile_size, bool)
+            or not isinstance(checkpoint_tile_size, (int, np.integer))
+            or int(checkpoint_tile_size) < 1
+        ):
+            raise CanonicalStackValidationError(
+                "A1 durable tile checkpoints require an explicit positive "
+                "checkpoint_tile_size (legacy canonical tile), got "
+                f"{checkpoint_tile_size!r}"
+            )
+    effective_token = str(token)
+    gpu_active = str(token) == "gpu"
+    for attr in ("n_frames", "height", "width", "channels", "original_mono"):
+        if not hasattr(provider, attr):
+            raise CanonicalStackValidationError(
+                f"provider is missing attribute {attr!r}"
+            )
+    if provider.n_frames != len(request.images):
+        raise CanonicalStackValidationError(
+            f"provider.n_frames {provider.n_frames} != request.images length "
+            f"{len(request.images)}"
+        )
+    c = int(provider.channels)
+    n = int(provider.n_frames)
+    h = int(provider.height)
+    w = int(provider.width)
+    if int(column_batch) < 1 or isinstance(column_batch, bool):
+        raise CanonicalStackValidationError(
+            f"column_batch must be an int >= 1, got {column_batch!r}"
+        )
+    taper_kind, taper_px, taper_floor, halo = _resolve_taper(request)
+    if rejection_sink is not None:
+        _validate_rejection_sink(rejection_sink, n, h, w, c)
+
+    # ---- Plan and refuse BEFORE any phase-1/provider/result/spool work ----
+    _live_free = free_disk_bytes
+    if _live_free is None:
+        if disk_free_probe is not None:
+            _live_free = int(disk_free_probe())
+        else:
+            _live_free = _observe_free_bytes_no_create(spool_root)
+    plan = plan_prepare_once_extents(
+        n_frames=n,
+        height=h,
+        width=w,
+        channels=c,
+        halo_px=int(halo),
+        reduction_block=reduction_block,
+        column_batch=int(column_batch),
+        ram_budget_bytes=int(ram_budget_bytes),
+        free_disk_bytes=int(_live_free),
+        resident_unit_bytes=int(resident_unit_bytes),
+        result_unit_bytes=int(result_unit_bytes),
+        rejection_sink=rejection_sink is not None,
+        equalize_rgb=bool(request.equalize_rgb),
+        rejection=str(request.rejection),
+        combine=str(request.combine),
+        max_extent_rows=max_extent_rows,
+        preparation_resources=preparation_resources,
+    )
+    if plan.get("refused"):
+        if prepare_once_out is not None:
+            prepare_once_out.update({
+                "schema": PREPARE_ONCE_RUNTIME_SCHEMA,
+                "refused": True,
+                "reason": str(plan.get("reason")),
+                "plan": dict(plan),
+                "preparations": 0,
+                "extent_count": 0,
+            })
+        smallest = plan.get("smallest_unit") or {}
+        disk = smallest.get("disk") or {}
+        ram = smallest.get("ram") or {}
+        msg = (
+            f"prepare-once refused before materialization ({plan.get('reason')}): "
+            f"smallest exact unit band_rows={smallest.get('band_rows')} "
+            f"disk envelope {disk.get('disk_envelope_bytes')} B vs free "
+            f"{disk.get('free_bytes')} B, host peak {ram.get('peak_bytes')} B "
+            f"vs budget {ram.get('budget_bytes')} B, amplification "
+            f"{smallest.get('amplification')}"
+        )
+        if "disk_envelope_unavailable" in (plan.get("reasons") or []):
+            raise ExternalDiskShortfall(msg)
+        raise ExternalBudgetError(msg)
+
+    def _observe_live_ram():
+        if live_ram_probe is None:
+            return None, None
+        try:
+            obs = live_ram_probe()
+        except Exception as exc:  # noqa: BLE001 - fail closed for two-producer only
+            return None, f"live_ram_probe_error:{type(exc).__name__}"
+        if isinstance(obs, dict):
+            val = obs.get("raw_available_bytes")
+            if val is None:
+                val = obs.get("available_bytes")
+        else:
+            val = obs
+        if isinstance(val, bool) or not isinstance(val, (int, np.integer)) or int(val) < 0:
+            return None, "live_ram_probe_invalid"
+        return int(val), None
+
+    def _observe_cpu_count():
+        try:
+            if cpu_count_probe is not None:
+                val = cpu_count_probe()
+            else:
+                val = os.cpu_count()
+        except Exception as exc:  # noqa: BLE001
+            return None, f"cpu_count_probe_error:{type(exc).__name__}"
+        if isinstance(val, bool) or not isinstance(val, (int, np.integer)) or int(val) < 0:
+            return None, "cpu_count_invalid"
+        return int(val), None
+
+    _plan_resources = dict(plan.get("preparation_resources") or {})
+    _producer_cache_bytes = int(
+        _plan_resources.get("producer_cache_bytes", 0) or 0
+    )
+    _plan_extents = list(plan["extents"])
+    _max_ext_ext_hw = [
+        max(int(e["extended_hw"][0]) for e in _plan_extents),
+        max(int(e["extended_hw"][1]) for e in _plan_extents),
+    ]
+    _max_ext_block_hw = [
+        max(int(e["reduction_block_hw"][0]) for e in _plan_extents),
+        max(int(e["reduction_block_hw"][1]) for e in _plan_extents),
+    ]
+    _serial_grant_geometry = {
+        "max_extent_extended_hw": _max_ext_ext_hw,
+        "max_extent_reduction_block_hw": _max_ext_block_hw,
+        "grant_bytes_by_extent": [
+            int(e.get("preparation_grant_peak_bytes", 0))
+            for e in _plan_extents
+        ],
+    }
+    _two_bound = plan.get("two_producer_ram")
+    if not isinstance(_two_bound, dict):
+        _two_bound = _price_prepare_once_producers_for_extents(
+            extents=_plan_extents,
+            n_frames=int(n), height=int(h), width=int(w), channels=int(c),
+            column_batch=int(column_batch),
+            rejection_sink=rejection_sink is not None,
+            equalize_rgb=bool(request.equalize_rgb),
+            rejection=str(request.rejection), combine=str(request.combine),
+            preparation_resources=_plan_resources,
+            producer_count=2,
+            producer_cache_bytes=_producer_cache_bytes,
+        )
+    _producer_admission = {
+        "schema": "zemosaic-prepare-once-producer-admission-v1",
+        "requested_producers": int(producers),
+        "initial_effective_producers": 1,
+        "effective_producers": 1,
+        "mode": "serial",
+        "fallback": False,
+        "fallback_stage": None,
+        "reason": None,
+        "detail": None,
+        "fallback_at_extent": None,
+        "sticky_fallback_reason": None,
+        "authorized_ram_bytes": int(ram_budget_bytes),
+        "live_available_bytes": None,
+        "cpu_count": None,
+        "producer_factory_supplied": producer_factory is not None,
+        "producer_cache_bytes": int(_producer_cache_bytes),
+        "producer_grant_bytes": int(
+            max(
+                (int(e.get("preparation_grant_peak_bytes", 0))
+                 for e in _plan_extents),
+                default=0,
+            )
+        ),
+        "grant_geometry": dict(_serial_grant_geometry),
+        "two_producer_grant_geometry": {
+            "max_extent_extended_hw": list(_two_bound["max_extent_extended_hw"]),
+            "max_extent_reduction_block_hw": list(
+                _two_bound["max_extent_reduction_block_hw"]
+            ),
+            "grant_bytes_by_extent": list(
+                _two_bound.get("grant_bytes_by_extent") or []
+            ),
+        },
+        "two_producer_ram": dict(_two_bound),
+        "serial_host_peak_bytes": int(plan["ram"]["peak_bytes"]),
+        "admitted_host_peak_bytes": int(plan["ram"]["peak_bytes"]),
+        "effective_host_peak_bytes": int(plan["ram"]["peak_bytes"]),
+    }
+    _effective_producers = 1
+    if int(producers) == 2:
+        _cpu_count, _cpu_err = _observe_cpu_count()
+        _live_val, _live_err = _observe_live_ram()
+        _producer_admission["cpu_count"] = _cpu_count
+        _producer_admission["live_available_bytes"] = _live_val
+        _two_peak = int(_two_bound["peak_bytes"])
+        _fallback_reason = None
+        _fallback_detail = None
+        if not callable(producer_factory):
+            _fallback_reason = "producer_factory_missing"
+            _fallback_detail = (
+                "two producers requested without an independent producer_factory"
+            )
+        elif _cpu_err is not None:
+            _fallback_reason = _cpu_err
+            _fallback_detail = "CPU authorization probe failed"
+        elif _cpu_count is None or _cpu_count < 2:
+            _fallback_reason = "insufficient_cpu_count"
+            _fallback_detail = (
+                f"two producers need >=2 CPUs, observed {_cpu_count!r}"
+            )
+        elif _two_peak > int(ram_budget_bytes):
+            _fallback_reason = "two_producer_ram_insufficient"
+            _fallback_detail = (
+                f"two-producer host peak {_two_peak} B exceeds authorized RAM "
+                f"budget {int(ram_budget_bytes)} B"
+            )
+        elif live_ram_probe is not None:
+            if _live_err is not None:
+                _fallback_reason = _live_err
+                _fallback_detail = "live available-RAM probe failed"
+            elif _live_val is None:
+                _fallback_reason = "live_ram_unknown"
+                _fallback_detail = "live available RAM was not observed"
+            elif _live_val < _two_peak:
+                _fallback_reason = "live_ram_below_two_producer_bound"
+                _fallback_detail = (
+                    f"live available {_live_val} B < two-producer bound "
+                    f"{_two_peak} B"
+                )
+        if _fallback_reason is not None:
+            _producer_admission.update({
+                "fallback": True,
+                "fallback_stage": "start",
+                "reason": str(_fallback_reason),
+                "detail": str(_fallback_detail),
+                "sticky_fallback_reason": str(_fallback_reason),
+            })
+        else:
+            _effective_producers = 2
+            _admitted_peak = max(int(plan["ram"]["peak_bytes"]), _two_peak)
+            _producer_admission.update({
+                "initial_effective_producers": 2,
+                "effective_producers": 2,
+                "mode": "two_producer",
+                "reason": "two_producer_ram_and_cpu_admitted",
+                "detail": (
+                    f"two-producer peak {_two_peak} B <= authorized budget "
+                    f"{int(ram_budget_bytes)} B; grant geometry "
+                    f"{_two_bound['max_extent_extended_hw']}"
+                ),
+                "admitted_host_peak_bytes": int(_admitted_peak),
+                "effective_host_peak_bytes": int(_admitted_peak),
+            })
+    else:
+        _producer_admission.update({
+            "reason": "requested_serial",
+            "detail": "serial preparation explicitly requested",
+        })
+    _effective_host_peak_bytes = int(
+        _producer_admission["effective_host_peak_bytes"]
+    )
+
+    # Actual A1 microbatch geometry is derived from the admitted plan BEFORE
+    # phase-1/result/spool allocation, and GPU execution is bound to it + the
+    # originally admitted GPU cap/host reserve before any GPU attempt.
+    _max_block_h = max(
+        (int(e["reduction_block_hw"][0]) for e in plan["extents"]), default=1
+    )
+    _max_block_w = max(
+        (int(e["reduction_block_hw"][1]) for e in plan["extents"]), default=1
+    )
+    _po_resolved = resolve_column_batch(
+        int(column_batch),
+        interior_hw=(int(_max_block_h), int(_max_block_w)),
+        channels=int(c),
+    )
+    _po_positions = int(_po_resolved["batch_positions"])
+    _rb_h, _rb_w = _normalize_reduction_block(reduction_block, h, w)
+    if checkpoint_root is not None:
+        if (
+            int(_rb_h) != int(checkpoint_tile_size)
+            or int(_rb_w) != int(checkpoint_tile_size)
+        ):
+            raise PrepareOnceCheckpointUnsupported(
+                "A1 durable tile checkpoints require the reduction block "
+                f"extent to equal the legacy canonical tile "
+                f"{int(checkpoint_tile_size)}x{int(checkpoint_tile_size)}, got "
+                f"{_rb_h}x{_rb_w}; refusing to mix checkpoint geometries"
+            )
+        if plan.get("mode") != "whole_cell" or int(plan["extent_count"]) != 1:
+            raise PrepareOnceCheckpointUnsupported(
+                "A1 durable tile checkpoints require a whole-cell preparation "
+                "extent so reduction blocks match the legacy canonical tile "
+                f"grid (planned mode={plan.get('mode')!r}, extents="
+                f"{plan.get('extent_count')!r}); falling back rather than "
+                "silently disabling checkpoints"
+            )
+    _device_point = {"done": False, "fallback": None, "point_of_use": None}
+    _gpu_admission_binding = None
+    if str(token) == "gpu":
+        _gpu_admission_binding = validate_prepare_once_gpu_admission(
+            gpu_admission,
+            n_frames=int(n),
+            channels=int(c),
+            actual_positions=int(_po_positions),
+            actual_interior_hw=(int(_max_block_h), int(_max_block_w)),
+            a1_host_peak_bytes=int(_effective_host_peak_bytes),
+            a1_ram_budget_bytes=int(ram_budget_bytes),
+        )
+        if not bool(_gpu_admission_binding.get("ok")):
+            gpu_active = False
+            effective_token = "cpu"
+            _device_point["done"] = True
+            _device_point["fallback"] = {
+                "tile": 0,
+                "reason": str(_gpu_admission_binding.get("reason")),
+                "detail": str(_gpu_admission_binding.get("detail")),
+                "record": dict(_gpu_admission_binding),
+            }
+
+    def _live(fields: dict) -> None:
+        if progress_probe is None:
+            return
+        try:
+            progress_probe(dict(fields))
+        except Exception:  # noqa: BLE001 - telemetry must never fail a cell
+            pass
+
+    _live({
+        "phase": "phase1",
+        "force": True,
+        "prepare_once_mode": str(plan["mode"]),
+        "extent_total": int(plan["extent_count"]),
+    })
+    p1 = _fixed_phase1(provider, request, fixed)
+
+    science_c = np.empty((h, w, c), dtype=np.float32)
+    weight_sum_c = np.zeros((h, w, c), dtype=np.float64)
+    valid_mask_c = np.zeros((h, w, c), dtype=bool)
+    surviving_c = np.zeros((h, w, c), dtype=np.int64)
+    support_w1 = np.zeros((h, w), dtype=np.float64)
+    support_w2 = np.zeros((h, w), dtype=np.float64)
+    if rejection_sink is None:
+        rejection_mask = np.zeros((n, h, w, c), dtype=bool)
+        rejection_mask_out = rejection_mask
+    else:
+        rejection_mask = None
+        rejection_mask_out = None
+
+    iterations_used = 0
+    initial_count = 0
+    rejected_count = 0
+    low_n_count = 0
+    degenerate_count = 0
+    # Bounded streaming aggregates for executed reduction-block/micro-block
+    # telemetry: no per-block dict list is ever accumulated.
+    _batch_agg = {
+        "reduction_blocks": 0,
+        "micro_blocks": 0,
+        "max_block_positions": 0,
+        "max_block_interior_hw": None,
+        "rows_per_batch_at_max": None,
+        "cols_per_batch_at_max": None,
+        "max_blocks_in_one_reduction_block": 0,
+        "distinct_rows": set(),
+        "distinct_cols": set(),
+        "distinct_truncated": False,
+    }
+
+    def _record_batch_geometry(geo: dict) -> None:
+        p = int(geo.get("max_block_positions", 0))
+        n_blocks = int(geo.get("n_blocks", 0))
+        rows_pb = int(geo.get("rows_per_batch", 0))
+        cols_pb = int(geo.get("cols_per_batch", 0))
+        ihw = geo.get("interior_hw") or [0, 0]
+        _batch_agg["reduction_blocks"] += 1
+        _batch_agg["micro_blocks"] += n_blocks
+        if n_blocks > _batch_agg["max_blocks_in_one_reduction_block"]:
+            _batch_agg["max_blocks_in_one_reduction_block"] = n_blocks
+        if p > int(_batch_agg["max_block_positions"]):
+            _batch_agg["max_block_positions"] = p
+            _batch_agg["max_block_interior_hw"] = [int(ihw[0]), int(ihw[1])]
+            _batch_agg["rows_per_batch_at_max"] = rows_pb
+            _batch_agg["cols_per_batch_at_max"] = cols_pb
+        for key, value in (("distinct_rows", rows_pb), ("distinct_cols", cols_pb)):
+            bucket = _batch_agg[key]
+            if value in bucket:
+                continue
+            if len(bucket) < 64:
+                bucket.add(int(value))
+            else:
+                _batch_agg["distinct_truncated"] = True
+
+    _backend_counts = {"gpu": 0, "cpu": 0}
+    _checkpoint_store = None
+    _checkpoint_info: dict = {}
+    _checkpoint_tiles: list = []
+    _checkpoint_restored_sticky_cpu = False
+    _checkpoint_backend_counts = _backend_counts
+    gpu_fallback_tiles = []
+    _phase_acc = {"write": 0.0, "reduce": 0.0, "finalize": 0.0}
+    _phase_started = set()
+    preparations = 0
+    expected_preparations = int(plan["expected_preparations"])
+    extent_total = int(plan["extent_count"])
+    reduction_blocks_total = int(sum(
+        int(e.get("reduction_block_count", 0)) for e in plan["extents"]
+    ))
+    reduction_block_current = 0
+    preparations_by_extent: list[int] = []
+    spool_bytes_written = 0
+    _pp_mod = None
+    _producer_runtime = {
+        "schema": "zemosaic-prepare-once-producer-runtime-v1",
+        "requested_producers": int(producers),
+        "effective_producers": int(_effective_producers),
+        "extent_modes": [],
+        "two_producer_extents": 0,
+        "serial_extents": 0,
+        "grant_bytes_by_extent": [],
+        "two_producer_grant_bytes": [],
+        "prepared": 0,
+        "written": 0,
+        "dropped": 0,
+        "provider_opens": 0,
+        "provider_closes": 0,
+        "provider_close_failures": 0,
+        "drain_incomplete": False,
+        "quarantined": False,
+        "max_inflight_bytes": 0,
+        "ledger_capacity_bytes": 0,
+        "ledger_peak_used_bytes": 0,
+        "ledger_reservations": 0,
+        "ledger_waits": 0,
+        "ledger_wait_s": 0.0,
+        "fallback_at_extent": None,
+        "sticky_fallback_reason": None,
+    }
+
+    spec = ExternalSpoolSpec(
+        root=spool_root,
+        n_frames=n,
+        height=h,
+        width=w,
+        channels=c,
+        halo_px=halo,
+        tile_size=None,
+        cell_id=cell_id,
+        attempt_id=attempt_id,
+        frame_ids=tuple(provider.frame_ids) if hasattr(provider, "frame_ids") else None,
+        owner_token=owner_token,
+        owner_record=owner_record,
+        owner_liveness=owner_liveness,
+        stale_policy=stale_policy,
+        retain_on_failure=retain_on_failure,
+    )
+    spool = ExternalSpool(spec)
+    _phase_log_path = Path(spool.attempt_dir) / PHASE_LOG_NAME
+
+    def _phase_line(kind: str, label: str, seconds=None) -> None:
+        try:
+            suffix = "" if seconds is None else f" ({float(seconds):.3f}s)"
+            with open(_phase_log_path, "a", encoding="utf-8") as f:
+                f.write(
+                    f"ZeGrid: cell {spool.cell_id} phase={label} "
+                    f"{kind.upper()}{suffix}\n"
+                )
+                f.flush()
+        except Exception:  # noqa: BLE001 - telemetry must never fail a cell
+            pass
+
+    def _phase_start(label: str) -> None:
+        if label not in _phase_started:
+            _phase_started.add(label)
+            _phase_line("start", label)
+
+    def _probe(label: str) -> None:
+        if memory_probe is None:
+            return
+        try:
+            memory_probe(label)
+        except Exception:  # noqa: BLE001 - telemetry must never fail a cell
+            pass
+
+    if checkpoint_root is not None:
+        _cp_tile_size = int(checkpoint_tile_size)
+        _cp_geom, _cp_max_th, _cp_max_tw = _tile_geometry(
+            h, w, _cp_tile_size, halo
+        )
+        _checkpoint_tiles = [
+            (int(y0), int(y1), int(x0), int(x1))
+            for (y0, y1, x0, x1, _th, _tw) in _cp_geom
+        ]
+        _cp_max_ih = max(
+            int(y1 - y0) for (y0, y1, _x0, _x1) in _checkpoint_tiles
+        )
+        _cp_max_iw = max(
+            int(x1 - x0) for (_y0, _y1, x0, x1) in _checkpoint_tiles
+        )
+        _cp_cb = int(
+            checkpoint_column_batch
+            if checkpoint_column_batch is not None
+            else column_batch
+        )
+        _cp_resolved_batch = resolve_column_batch(
+            _cp_cb, interior_hw=(_cp_max_ih, _cp_max_iw), channels=c
+        )
+        _cp_identity = ztcp.build_tile_identity(
+            provider=provider, request=request, p1=p1,
+            cell_id=str(cell_id), tile_size=_cp_tile_size,
+            halo_px=int(halo), tiles=_checkpoint_tiles,
+            backend=str(token),
+            source_binding_digest=str(checkpoint_source_digest),
+            column_batch=_cp_cb,
+            resolved_batch=_cp_resolved_batch,
+        )
+        _checkpoint_store = ztcp.TileCheckpointStore(
+            ztcp.cell_directory(checkpoint_root, str(cell_id)),
+            identity=_cp_identity,
+            run_id=(
+                None if checkpoint_run_id is None
+                else str(checkpoint_run_id)
+            ),
+            policy=str(checkpoint_policy),
+            session_id=f"{cell_id}:{attempt_id}",
+        )
+        _checkpoint_store.open()
+        _checkpoint_info = {
+            "schema": "zemosaic-zegrid-tile-checkpoint-runtime-v1",
+            "root": str(_checkpoint_store.root),
+            "identity_digest": str(_cp_identity["identity_digest"]),
+            "source_binding_digest": str(checkpoint_source_digest),
+            "run_id": (
+                None if checkpoint_run_id is None
+                else str(checkpoint_run_id)
+            ),
+            "policy": str(checkpoint_policy),
+            "column_batch": int(column_batch),
+            "checkpoint_column_batch": int(_cp_cb),
+            "tile_total": int(len(_checkpoint_tiles)),
+            "requested_backend": str(token),
+            "effective_backend": str(effective_token),
+            "sticky_cpu": False,
+            "restored_sticky_cpu": False,
+            "gpu_tiles": 0,
+            "cpu_tiles": 0,
+            "device_fallback": False,
+            "device_fallback_reason": None,
+            "reused_tiles": 0,
+            "recomputed_tiles": 0,
+            "corrupt_recomputed": 0,
+            "saved_tiles": 0,
+            "write_failures": 0,
+            "runtime_complete": False,
+            "durable_complete": False,
+        }
+        if checkpoint_out is not None:
+            checkpoint_out.update(_checkpoint_info)
+
+    def _publish_checkpoint_progress() -> None:
+        if checkpoint_out is None or _checkpoint_store is None:
+            return
+        try:
+            _checkpoint_info.update({
+                "reused_tiles": int(_checkpoint_store.reused_tiles),
+                "recomputed_tiles": int(_checkpoint_store.recomputed_tiles),
+                "corrupt_recomputed": int(_checkpoint_store.corrupt_recomputed),
+                "saved_tiles": int(_checkpoint_store.saved_tiles),
+                "write_failures": int(_checkpoint_store.write_failures),
+                "checkpointed_tiles": int(
+                    _checkpoint_store.reused_tiles
+                    + _checkpoint_store.saved_tiles
+                ),
+                "not_checkpointed_tiles": max(
+                    0,
+                    int(_checkpoint_info.get("tile_total", 0))
+                    - int(
+                        _checkpoint_store.reused_tiles
+                        + _checkpoint_store.saved_tiles
+                    ),
+                ),
+                "requested_backend": str(token),
+                "effective_backend": str(effective_token),
+                "sticky_cpu": bool(
+                    str(token) == "gpu" and str(effective_token) == "cpu"
+                ),
+                "restored_sticky_cpu": bool(_checkpoint_restored_sticky_cpu),
+                "gpu_tiles": int(_checkpoint_backend_counts.get("gpu", 0)),
+                "cpu_tiles": int(_checkpoint_backend_counts.get("cpu", 0)),
+                "device_fallback": bool(_device_point["fallback"]),
+                "device_fallback_reason": (
+                    None if _device_point["fallback"] is None
+                    else str(_device_point["fallback"]["reason"])
+                ),
+            })
+            checkpoint_out.update(_checkpoint_info)
+        except Exception:  # noqa: BLE001 - telemetry never fails
+            pass
+
+    def _current_probe() -> dict:
+        if isinstance(gpu_probe, dict):
+            return dict(gpu_probe)
+        try:
+            if callable(gpu_probe):
+                value = gpu_probe()
+            else:
+                value = probe_gpu_backend()
+        except Exception as exc:  # noqa: BLE001 - unknown => decline
+            return {
+                "available": False,
+                "reason": f"probe_error:{type(exc).__name__}",
+            }
+        return value if isinstance(value, dict) else {
+            "available": False, "reason": "probe_invalid"
+        }
+
+    def _publish_backend_progress() -> None:
+        if gpu_fallback_out is None:
+            return
+        try:
+            gpu_fallback_out.update({
+                "fallback_count": len(gpu_fallback_tiles),
+                "fallback_tiles": list(gpu_fallback_tiles),
+                "requested_backend": str(token),
+                "effective_backend": str(effective_token),
+                "sticky_cpu": bool(
+                    str(token) == "gpu" and str(effective_token) == "cpu"
+                ),
+                "restored_sticky_cpu": False,
+                "gpu_tiles": int(_backend_counts.get("gpu", 0)),
+                "cpu_tiles": int(_backend_counts.get("cpu", 0)),
+                "gpu_reduction_blocks": int(_backend_counts.get("gpu", 0)),
+                "cpu_reduction_blocks": int(_backend_counts.get("cpu", 0)),
+                "gpu_admission_binding": (
+                    None
+                    if _gpu_admission_binding is None
+                    else dict(_gpu_admission_binding)
+                ),
+                "point_of_use": (
+                    None
+                    if _device_point.get("point_of_use") is None
+                    else dict(_device_point["point_of_use"])
+                ),
+                "device_fallback": bool(_device_point["fallback"]),
+                "device_fallback_reason": (
+                    None if _device_point["fallback"] is None
+                    else str(_device_point["fallback"]["reason"])
+                ),
+                "device_fallback_tile": (
+                    None if _device_point["fallback"] is None
+                    else int(_device_point["fallback"]["tile"])
+                ),
+            })
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _reduce_extra(extent_index: int, block_index: int, block_total: int) -> dict:
+        if progress_probe is None:
+            return {}
+
+        def _probe_block(done: int, total: int) -> None:
+            _live({
+                "phase": "reduce",
+                "extent_current": int(extent_index),
+                "extent_total": int(extent_total),
+                "block_current": int(block_index),
+                "block_total": int(block_total),
+                "micro_block_current": int(done),
+                "micro_block_total": int(total),
+            })
+
+        return {"block_probe": _probe_block}
+
+    try:
+        _phase_start("write")
+        for _extent_index, extent in enumerate(plan["extents"], start=1):
+            if tile_observe is not None:
+                try:
+                    tile_observe(_extent_index - 1, extent_total)
+                except Exception:  # noqa: BLE001
+                    pass
+            if tile_gate is not None:
+                tile_gate()
+            # Live disk gate BEFORE materializing this extent.
+            _live_disk = None
+            if callable(disk_free_probe):
+                _live_disk = int(disk_free_probe())
+            elif free_disk_bytes is None:
+                _live_disk = _observe_free_bytes_no_create(spool_root)
+            if (
+                _live_disk is not None
+                and _live_disk < int(plan["disk"]["disk_envelope_bytes"])
+            ):
+                raise ExternalDiskShortfall(
+                    "prepare-once extent refused before materialization: free "
+                    f"{_live_disk} B < plan envelope "
+                    f"{int(plan['disk']['disk_envelope_bytes'])} B on {spool_root}"
+                )
+            y0, y1 = int(extent["y0"]), int(extent["y1"])
+            x0, x1 = int(extent["x0"]), int(extent["x1"])
+            # Live RAM revalidation is an admission fallback at the extent
+            # boundary (before any new provider/write), never a midstream error.
+            if _effective_producers == 2 and live_ram_probe is not None:
+                _re_live, _re_err = _observe_live_ram()
+                _re_reason = None
+                _re_detail = None
+                if _re_err is not None:
+                    _re_reason = _re_err
+                    _re_detail = "live available-RAM probe failed at extent boundary"
+                elif _re_live is None:
+                    _re_reason = "live_ram_unknown"
+                    _re_detail = "live available RAM was not observed at extent boundary"
+                elif int(_re_live) < int(_two_bound["peak_bytes"]):
+                    _re_reason = "live_ram_below_two_producer_bound"
+                    _re_detail = (
+                        f"live available {int(_re_live)} B < two-producer "
+                        f"bound {int(_two_bound['peak_bytes'])} B"
+                    )
+                if _re_reason is not None:
+                    _effective_producers = 1
+                    if int(_producer_runtime["two_producer_extents"]) == 0:
+                        _producer_admission["effective_host_peak_bytes"] = int(
+                            _producer_admission["serial_host_peak_bytes"]
+                        )
+                    _producer_admission.update({
+                        "effective_producers": 1,
+                        "mode": "serial",
+                        "fallback": True,
+                        "fallback_stage": f"extent_{int(_extent_index)}",
+                        "fallback_at_extent": int(_extent_index),
+                        "sticky_fallback_reason": str(_re_reason),
+                        "reason": str(_re_reason),
+                        "detail": str(_re_detail),
+                    })
+                    _producer_runtime["effective_producers"] = 1
+                    _producer_runtime["fallback_at_extent"] = int(_extent_index)
+                    _producer_runtime["sticky_fallback_reason"] = str(_re_reason)
+            _live({
+                "phase": "write",
+                "extent_current": int(_extent_index),
+                "extent_total": int(extent_total),
+                "force": True,
+            })
+            _probe("write")
+            _tw = time.perf_counter()
+            if _effective_producers == 2:
+                from . import prepare_pipeline as _pp_mod
+                try:
+                    handle, _pstat = _pp_mod.write_tile_two_producers(
+                        spool, producer_factory, p1,
+                        y0, y1, x0, x1,
+                        grant_bytes=int(
+                            extent["preparation_grant_peak_bytes"]
+                        ),
+                        producers=2,
+                        taper_kind=taper_kind,
+                        taper_px=taper_px,
+                        taper_floor=taper_floor,
+                        halo_px=halo,
+                        drain_timeout_s=float(producer_drain_timeout_s),
+                        progress_callback=(
+                            (lambda fields, _ei=_extent_index: _live({
+                                **fields,
+                                "extent_current": _ei,
+                                "extent_total": extent_total,
+                            }))
+                            if progress_probe is not None else None
+                        ),
+                    )
+                except _pp_mod.PreparationQuarantineError:
+                    _producer_runtime["quarantined"] = True
+                    _producer_runtime["drain_incomplete"] = True
+                    raise
+                _extent_preps = int(_pstat.get("prepared", 0))
+                if (
+                    _extent_preps != n
+                    or int(_pstat.get("written", 0)) != n
+                    or int(_pstat.get("dropped", 0)) != 0
+                ):
+                    raise ExternalSpoolError(
+                        "prepare-once two-producer extent incomplete: "
+                        f"prepared={_extent_preps}/{n} "
+                        f"written={_pstat.get('written')}/{n} "
+                        f"dropped={_pstat.get('dropped')}"
+                    )
+                _grant = int(extent["preparation_grant_peak_bytes"])
+                _producer_runtime["two_producer_extents"] += 1
+                _producer_runtime["extent_modes"].append("two_producer")
+                _producer_runtime["grant_bytes_by_extent"].append(_grant)
+                _producer_runtime["two_producer_grant_bytes"].append(_grant)
+                _producer_runtime["prepared"] += int(_pstat.get("prepared", 0))
+                _producer_runtime["written"] += int(_pstat.get("written", 0))
+                _producer_runtime["dropped"] += int(_pstat.get("dropped", 0))
+                for _k in (
+                    "provider_opens", "provider_closes",
+                    "provider_close_failures",
+                ):
+                    _producer_runtime[_k] += int(_pstat.get(_k, 0) or 0)
+                _producer_runtime["drain_incomplete"] = bool(
+                    _producer_runtime["drain_incomplete"]
+                    or _pstat.get("drain_incomplete", False)
+                )
+                _producer_runtime["quarantined"] = bool(
+                    _producer_runtime["quarantined"]
+                    or _pstat.get("quarantined", False)
+                )
+                _ledger = _pstat.get("ledger") or {}
+                _producer_runtime["max_inflight_bytes"] = max(
+                    int(_producer_runtime["max_inflight_bytes"]),
+                    int(_pstat.get("max_inflight", 0) or 0),
+                    int(_ledger.get("peak_used_bytes", 0) or 0),
+                )
+                _producer_runtime["ledger_capacity_bytes"] = max(
+                    int(_producer_runtime["ledger_capacity_bytes"]),
+                    int(_ledger.get("capacity_bytes", 0) or 0),
+                )
+                _producer_runtime["ledger_peak_used_bytes"] = max(
+                    int(_producer_runtime["ledger_peak_used_bytes"]),
+                    int(_ledger.get("peak_used_bytes", 0) or 0),
+                )
+                _producer_runtime["ledger_reservations"] += int(
+                    _ledger.get("reservations", 0) or 0
+                )
+                _producer_runtime["ledger_waits"] += int(
+                    _ledger.get("waits", 0) or 0
+                )
+                _producer_runtime["ledger_wait_s"] += float(
+                    _ledger.get("wait_s", 0.0) or 0.0
+                )
+            else:
+                _producer_runtime["serial_extents"] += 1
+                _producer_runtime["extent_modes"].append("serial")
+                _producer_runtime["grant_bytes_by_extent"].append(
+                    int(extent.get("preparation_grant_peak_bytes", 0))
+                )
+                handle = spool.write_tile(
+                    provider, p1, y0, y1, x0, x1,
+                    taper_kind=taper_kind,
+                    taper_px=taper_px,
+                    taper_floor=taper_floor,
+                    halo_px=halo,
+                )
+                _extent_preps = n
+                _producer_runtime["prepared"] += n
+                _producer_runtime["written"] += n
+            _phase_acc["write"] += time.perf_counter() - _tw
+            # Fail closed on any canonical geometry divergence from the plan.
+            if (
+                int(handle.y0) != y0 or int(handle.y1) != y1
+                or int(handle.x0) != x0 or int(handle.x1) != x1
+                or int(handle.ey0) != int(extent["ey0"])
+                or int(handle.ey1) != int(extent["ey1"])
+                or int(handle.ex0) != int(extent["ex0"])
+                or int(handle.ex1) != int(extent["ex1"])
+                or int(handle.th) != int(extent["extended_hw"][0])
+                or int(handle.tw) != int(extent["extended_hw"][1])
+            ):
+                raise ExternalSpoolError(
+                    "prepare-once extent geometry mismatch between plan and "
+                    f"written spool: planned {extent!r} got "
+                    f"(y[{handle.y0},{handle.y1}) x[{handle.x0},{handle.x1}) "
+                    f"e(y[{handle.ey0},{handle.ey1}) x[{handle.ex0},{handle.ex1}) "
+                    f"hw={handle.th}x{handle.tw})"
+                )
+            if int(_extent_preps) != n:
+                raise ExternalSpoolError(
+                    f"prepare-once extent prepared {_extent_preps} frames, "
+                    f"expected exactly N={n}"
+                )
+            preparations += int(_extent_preps)
+            preparations_by_extent.append(int(_extent_preps))
+            spool_bytes_written += int(handle.images_bytes) + int(handle.weights_bytes)
+            images = weights = None
+            try:
+                validate_tile(handle)
+                images = np.load(handle.images_path, mmap_mode="r")
+                weights = np.load(handle.weights_path, mmap_mode="r")
+                _extent_h = int(y1 - y0)
+                _extent_w = int(x1 - x0)
+                _eff_bh = min(int(_rb_h), _extent_h)
+                _eff_bw = min(int(_rb_w), _extent_w)
+                _block_total = int(extent["reduction_block_count"])
+                _expected_blocks = (
+                    ((_extent_h + _eff_bh - 1) // _eff_bh)
+                    * ((_extent_w + _eff_bw - 1) // _eff_bw)
+                )
+                if _block_total != _expected_blocks:
+                    raise ExternalSpoolError(
+                        "prepare-once reduction block count mismatch: planned "
+                        f"{extent['reduction_block_count']} got {_expected_blocks}"
+                    )
+                _local_block = 0
+                for _local_block, (by0, by1, bx0, bx1) in enumerate(
+                    (
+                        (
+                            y0 + int(ry0), y0 + int(ry1),
+                            x0 + int(rx0), x0 + int(rx1),
+                        )
+                        for (ry0, ry1, rx0, rx1) in _iter_tiles(
+                            _extent_h, _extent_w, (_rb_h, _rb_w)
+                        )
+                    ),
+                    start=1,
+                ):
+                    by0, by1, bx0, bx1 = int(by0), int(by1), int(bx0), int(bx1)
+                    reduction_block_current += 1
+                    _live({
+                        "phase": "reduce",
+                        "extent_current": int(_extent_index),
+                        "extent_total": int(extent_total),
+                        "block_current": int(reduction_block_current),
+                        "block_total": int(reduction_blocks_total),
+                    })
+                    _probe("reduce")
+                    _phase_start("reduce")
+                    if _checkpoint_store is not None:
+                        _cp_idx = int(_local_block)
+                        _cp_bounds = (by0, by1, bx0, bx1)
+                        if (
+                            _cp_idx < 1
+                            or _cp_idx > len(_checkpoint_tiles)
+                            or tuple(_checkpoint_tiles[_cp_idx - 1]) != _cp_bounds
+                        ):
+                            raise ExternalSpoolError(
+                                "A1 checkpoint tile index/bounds diverge from "
+                                "the legacy canonical tile grid: index "
+                                f"{_cp_idx}, bounds {_cp_bounds}, expected "
+                                f"{_checkpoint_tiles[_cp_idx - 1] if 1 <= _cp_idx <= len(_checkpoint_tiles) else None}"
+                            )
+                        try:
+                            _cp_tile = _checkpoint_store.load_tile(
+                                _cp_idx, _cp_bounds
+                            )
+                        except ztcp.TileCheckpointCorrupt as _cp_exc:
+                            if str(checkpoint_policy) == "refuse_corrupt":
+                                raise
+                            logging.getLogger(__name__).warning(
+                                "ZeGrid: corrupt tile checkpoint for cell %s "
+                                "tile %s (%s); recomputing ONLY this tile",
+                                cell_id, _cp_idx, _cp_exc,
+                            )
+                            _checkpoint_store.corrupt_recomputed += 1
+                            _checkpoint_info["corrupt_recomputed"] = int(
+                                _checkpoint_info.get("corrupt_recomputed", 0)
+                            ) + 1
+                            _cp_tile = None
+                        if _cp_tile is not None:
+                            _cp_backend = _cp_tile.get("backend")
+                            if isinstance(_cp_backend, dict):
+                                _stored_req = str(
+                                    _cp_backend.get("requested") or "cpu"
+                                )
+                                _stored_eff = str(
+                                    _cp_backend.get("effective") or "cpu"
+                                )
+                                if _stored_req != str(token):
+                                    raise ztcp.TileCheckpointIncompatible(
+                                        "a stored tile was produced by "
+                                        "requested backend "
+                                        f"{_stored_req!r} but this attempt "
+                                        f"requests {str(token)!r}; refusing "
+                                        "to reuse a mixed-backend proof",
+                                        reasons=[{
+                                            "section": "backend",
+                                            "stored": _stored_req,
+                                            "current": str(token),
+                                        }],
+                                    )
+                                if _stored_eff == "cpu" and gpu_active:
+                                    gpu_active = False
+                                    effective_token = "cpu"
+                                    _checkpoint_restored_sticky_cpu = True
+                                    _publish_backend_progress()
+                                _checkpoint_backend_counts[_stored_eff] = (
+                                    _checkpoint_backend_counts.get(
+                                        _stored_eff, 0
+                                    ) + 1
+                                )
+                            else:
+                                _checkpoint_backend_counts["cpu"] += 1
+                            _cp_arrays = _cp_tile["arrays"]
+                            science_c[by0:by1, bx0:bx1] = _cp_arrays["science"]
+                            weight_sum_c[by0:by1, bx0:bx1] = _cp_arrays["weight_sum"]
+                            valid_mask_c[by0:by1, bx0:bx1] = _cp_arrays["valid_mask"]
+                            surviving_c[by0:by1, bx0:bx1] = _cp_arrays["surviving"]
+                            support_w1[by0:by1, bx0:bx1] = _cp_arrays["support_w1"]
+                            support_w2[by0:by1, bx0:bx1] = _cp_arrays["support_w2"]
+                            _cp_ctr = _cp_tile["counters"]
+                            iterations_used = max(
+                                iterations_used, int(_cp_ctr["tile_iters"])
+                            )
+                            initial_count += int(_cp_ctr["initial_count"])
+                            rejected_count += int(_cp_ctr["rejected_count"])
+                            low_n_count += int(_cp_ctr["low_n_count"])
+                            degenerate_count += int(_cp_ctr["degenerate_count"])
+                            _record_batch_geometry(
+                                dict(_cp_tile["batch_geometry"])
+                            )
+                            if rejection_sink is not None:
+                                ztcp.apply_sink_delta(
+                                    rejection_sink,
+                                    _cp_tile.get("sink_delta"),
+                                )
+                                rejection_sink.flush_batch()
+                            _checkpoint_store.reused_tiles += 1
+                            _checkpoint_info["reused_tiles"] = int(
+                                _checkpoint_info.get("reused_tiles", 0)
+                            ) + 1
+                            _publish_checkpoint_progress()
+                            _live({
+                                "phase": "reduce",
+                                "extent_current": int(_extent_index),
+                                "extent_total": int(extent_total),
+                                "block_current": int(reduction_block_current),
+                                "block_total": int(reduction_blocks_total),
+                            })
+                            del _cp_tile
+                            continue
+                    sink_cp = (
+                        rejection_sink.checkpoint()
+                        if rejection_sink is not None else None
+                    )
+                    _tr = time.perf_counter()
+                    try:
+                        if gpu_active and not _device_point["done"]:
+                            _device_point["done"] = True
+                            _po_record = zgx.validate_external_gpu_point_of_use(
+                                probe=_current_probe(),
+                                n_frames=int(n),
+                                positions=int(_po_positions),
+                                interior_hw=(int(_max_block_h), int(_max_block_w)),
+                                channels=int(c),
+                            )
+                            if bool(_po_record.get("ok")) and _gpu_admission_binding is not None:
+                                _orig_cap = int(
+                                    _gpu_admission_binding[
+                                        "original_device_budget_bytes"
+                                    ]
+                                )
+                                _point_budget = int(
+                                    _po_record.get("budget_bytes") or 0
+                                )
+                                _effective_cap = min(_orig_cap, _point_budget)
+                                _req_with_res = int(
+                                    _gpu_admission_binding[
+                                        "required_block_with_residual_bytes"
+                                    ]
+                                )
+                                _po_record["original_admitted_cap_bytes"] = int(
+                                    _orig_cap
+                                )
+                                _po_record["effective_cap_bytes"] = int(
+                                    _effective_cap
+                                )
+                                _po_record["cap_not_enlarged"] = True
+                                if _effective_cap < _req_with_res:
+                                    _po_record["ok"] = False
+                                    _po_record["reason"] = (
+                                        "point_of_use_cap_not_admitted"
+                                    )
+                                    _po_record["detail"] = (
+                                        f"effective cap {_effective_cap} B < "
+                                        f"frozen block+residual {_req_with_res} B"
+                                    )
+                            _device_point["point_of_use"] = dict(_po_record)
+                            if not bool(_po_record.get("ok")):
+                                gpu_active = False
+                                effective_token = "cpu"
+                                _device_point["fallback"] = {
+                                    "tile": int(reduction_block_current),
+                                    "reason": str(_po_record.get("reason")),
+                                    "detail": str(_po_record.get("detail")),
+                                    "record": dict(_po_record),
+                                }
+                                _publish_backend_progress()
+                        _extra = _reduce_extra(
+                            _extent_index, reduction_block_current,
+                            reduction_blocks_total,
+                        )
+                        if gpu_active:
+                            try:
+                                tile = reduce_spooled_extent_block(
+                                    handle, p1, request,
+                                    y0=by0, y1=by1, x0=bx0, x1=bx1,
+                                    column_batch=int(column_batch),
+                                    rejection_sink=rejection_sink,
+                                    rejection_mask=rejection_mask,
+                                    backend="gpu",
+                                    images=images, weights=weights,
+                                    **_extra,
+                                )
+                            except Exception as exc:
+                                if not is_gpu_runtime_error(exc):
+                                    raise
+                                if rejection_sink is not None:
+                                    rejection_sink.rollback(sink_cp)
+                                gpu_active = False
+                                effective_token = "cpu"
+                                tile = reduce_spooled_extent_block(
+                                    handle, p1, request,
+                                    y0=by0, y1=by1, x0=bx0, x1=bx1,
+                                    column_batch=int(column_batch),
+                                    rejection_sink=rejection_sink,
+                                    rejection_mask=rejection_mask,
+                                    backend="cpu",
+                                    images=images, weights=weights,
+                                    **_extra,
+                                )
+                                gpu_fallback_tiles.append((int(by0), int(bx0)))
+                                _publish_backend_progress()
+                        else:
+                            tile = reduce_spooled_extent_block(
+                                handle, p1, request,
+                                y0=by0, y1=by1, x0=bx0, x1=bx1,
+                                column_batch=int(column_batch),
+                                rejection_sink=rejection_sink,
+                                rejection_mask=rejection_mask,
+                                backend="cpu",
+                                images=images, weights=weights,
+                                **_extra,
+                            )
+                        _block_backend = "gpu" if gpu_active else "cpu"
+                        _backend_counts[_block_backend] = (
+                            _backend_counts.get(_block_backend, 0) + 1
+                        )
+                        _publish_backend_progress()
+                        bh, bw = int(by1 - by0), int(bx1 - bx0)
+                        if (
+                            tuple(tile["science"].shape) != (bh, bw, c)
+                            or tuple(tile["support_w1"].shape) != (bh, bw)
+                        ):
+                            raise ExternalSpoolError(
+                                "prepare-once block reducer returned a geometry "
+                                "different from its requested spatial block"
+                            )
+                        science_c[by0:by1, bx0:bx1] = tile["science"]
+                        weight_sum_c[by0:by1, bx0:bx1] = tile["weight_sum"]
+                        valid_mask_c[by0:by1, bx0:bx1] = tile["valid_mask"]
+                        surviving_c[by0:by1, bx0:bx1] = tile["surviving"]
+                        support_w1[by0:by1, bx0:bx1] = tile["support_w1"]
+                        support_w2[by0:by1, bx0:bx1] = tile["support_w2"]
+                        iterations_used = max(
+                            iterations_used, int(tile["tile_iters"])
+                        )
+                        initial_count += int(tile["initial_count"])
+                        rejected_count += int(tile["rejected_count"])
+                        low_n_count += int(tile["low_n_count"])
+                        degenerate_count += int(tile["degenerate_count"])
+                        if "batch_geometry" in tile:
+                            _record_batch_geometry(dict(tile["batch_geometry"]))
+                        if _checkpoint_store is not None:
+                            _checkpoint_store.recomputed_tiles += 1
+                            _checkpoint_info["recomputed_tiles"] = int(
+                                _checkpoint_info.get("recomputed_tiles", 0)
+                            ) + 1
+                            try:
+                                _cp_delta = ztcp.sink_delta_between(
+                                    sink_cp,
+                                    (
+                                        rejection_sink.checkpoint()
+                                        if rejection_sink is not None else None
+                                    ),
+                                )
+                                _checkpoint_store.save_tile(
+                                    _cp_idx, _cp_bounds,
+                                    arrays=ztcp.interior_arrays(
+                                        tile, iy0=0, ix0=0,
+                                        h_int=bh, w_int=bw,
+                                    ),
+                                    interior_origin=(0, 0),
+                                    interior_shape=(bh, bw, c),
+                                    extended_bounds=(
+                                        max(0, by0 - int(halo)),
+                                        min(h, by1 + int(halo)),
+                                        max(0, bx0 - int(halo)),
+                                        min(w, bx1 + int(halo)),
+                                    ),
+                                    counters={
+                                        "tile_iters": int(tile["tile_iters"]),
+                                        "initial_count": int(tile["initial_count"]),
+                                        "rejected_count": int(tile["rejected_count"]),
+                                        "low_n_count": int(tile["low_n_count"]),
+                                        "degenerate_count": int(
+                                            tile["degenerate_count"]
+                                        ),
+                                    },
+                                    batch_geometry=dict(
+                                        tile.get("batch_geometry") or {}
+                                    ),
+                                    sink_delta=_cp_delta,
+                                    backend=(
+                                        None
+                                        if str(token) == "cpu"
+                                        else {
+                                            "requested": str(token),
+                                            "effective": _block_backend,
+                                        }
+                                    ),
+                                )
+                            except Exception as _cp_write_exc:  # noqa: BLE001
+                                _checkpoint_store.write_failures += 1
+                                _checkpoint_info["write_failures"] = int(
+                                    _checkpoint_info.get("write_failures", 0)
+                                ) + 1
+                                logging.getLogger(__name__).warning(
+                                    "ZeGrid: could not checkpoint cell %s "
+                                    "tile %s (%s: %s); keeping reduced "
+                                    "science, tile recomputed on future "
+                                    "attempt",
+                                    cell_id, _cp_idx,
+                                    type(_cp_write_exc).__name__,
+                                    _cp_write_exc,
+                                )
+                            _publish_checkpoint_progress()
+                        del tile
+                    finally:
+                        _phase_acc["reduce"] += time.perf_counter() - _tr
+                    if rejection_sink is not None:
+                        rejection_sink.flush_batch()
+                if int(_local_block) != int(_block_total):
+                    raise ExternalSpoolError(
+                        "prepare-once lazy traversal yielded "
+                        f"{_local_block} reduction blocks, planned {_block_total}"
+                    )
+            finally:
+                _release_memmap_pair(images, weights)
+                images = weights = None
+                del images, weights
+            spool.discard_tile(handle)
+
+        if _checkpoint_store is not None:
+            _checkpoint_store.mark_cell_complete()
+            _checkpoint_info.update({
+                "runtime_complete": True,
+                "durable_complete": False,
+                "requested_backend": str(token),
+                "effective_backend": str(effective_token),
+                "sticky_cpu": bool(
+                    str(token) == "gpu" and str(effective_token) == "cpu"
+                ),
+                "restored_sticky_cpu": bool(
+                    _checkpoint_restored_sticky_cpu
+                ),
+                "gpu_tiles": int(_checkpoint_backend_counts.get("gpu", 0)),
+                "cpu_tiles": int(_checkpoint_backend_counts.get("cpu", 0)),
+                "device_fallback": bool(_device_point["fallback"]),
+                "device_fallback_reason": (
+                    None if _device_point["fallback"] is None
+                    else str(_device_point["fallback"]["reason"])
+                ),
+                "reused_tiles": int(_checkpoint_store.reused_tiles),
+                "recomputed_tiles": int(_checkpoint_store.recomputed_tiles),
+                "corrupt_recomputed": int(
+                    _checkpoint_store.corrupt_recomputed
+                ),
+                "saved_tiles": int(_checkpoint_store.saved_tiles),
+                "write_failures": int(_checkpoint_store.write_failures),
+                "checkpointed_tiles": int(
+                    _checkpoint_store.reused_tiles
+                    + _checkpoint_store.saved_tiles
+                ),
+                "not_checkpointed_tiles": max(
+                    0,
+                    int(_checkpoint_info.get("tile_total", 0))
+                    - int(
+                        _checkpoint_store.reused_tiles
+                        + _checkpoint_store.saved_tiles
+                    ),
+                ),
+            })
+            if checkpoint_out is not None:
+                checkpoint_out.update(_checkpoint_info)
+            _checkpoint_store.close()
+
+        spool.finalize_manifest(
+            taper_kind=taper_kind, taper_px=taper_px, taper_floor=taper_floor
+        )
+        if gpu_fallback_out is not None:
+            _publish_backend_progress()
+        spool.mark_ready()
+
+        _executed_batch_summary = {
+            "schema": "zemosaic-prepare-once-executed-batch-v1",
+            "requested_column_batch": int(column_batch),
+            "plan_worst_batch_positions": int(_po_resolved["batch_positions"]),
+            "plan_worst_rows_per_batch": int(_po_resolved["rows_per_batch"]),
+            "plan_worst_cols_per_batch": int(_po_resolved["cols_per_batch"]),
+            "plan_worst_column_batch_clamped": bool(
+                _po_resolved["column_batch_clamped"]
+            ),
+            "extent_count": int(plan["extent_count"]),
+            "reduction_block_count": int(_batch_agg["reduction_blocks"]),
+            "micro_block_count": int(_batch_agg["micro_blocks"]),
+            "max_block_positions": int(_batch_agg["max_block_positions"]),
+            "max_block_interior_hw": (
+                None
+                if _batch_agg["max_block_interior_hw"] is None
+                else list(_batch_agg["max_block_interior_hw"])
+            ),
+            "rows_per_batch_at_max": _batch_agg["rows_per_batch_at_max"],
+            "cols_per_batch_at_max": _batch_agg["cols_per_batch_at_max"],
+            "max_blocks_in_one_reduction_block": int(
+                _batch_agg["max_blocks_in_one_reduction_block"]
+            ),
+            "distinct_rows_per_batch": sorted(_batch_agg["distinct_rows"]),
+            "distinct_cols_per_batch": sorted(_batch_agg["distinct_cols"]),
+            "distinct_truncated": bool(_batch_agg["distinct_truncated"]),
+            "max_reduction_block_interior_hw": [
+                int(_max_block_h), int(_max_block_w)
+            ],
+        }
+        _two_extents = int(_producer_runtime["two_producer_extents"])
+        _serial_extents = int(_producer_runtime["serial_extents"])
+        if int(producers) == 1:
+            _prep_mode = "serial"
+        elif _two_extents > 0 and _serial_extents == 0:
+            _prep_mode = "two_producer"
+        elif _two_extents > 0 and _serial_extents > 0:
+            _prep_mode = "two_producer_then_serial"
+        else:
+            _prep_mode = "serial"
+        _producer_admission["effective_producers"] = int(_effective_producers)
+        _producer_runtime["effective_producers"] = int(_effective_producers)
+        runtime = {
+            "schema": PREPARE_ONCE_RUNTIME_SCHEMA,
+            "refused": False,
+            "preparation_mode": str(_prep_mode),
+            "producers_requested": int(producers),
+            "producers_effective": int(_effective_producers),
+            "producer_admission": dict(_producer_admission),
+            "producer_runtime": dict(_producer_runtime),
+            "effective_host_peak_bytes": int(
+                _producer_admission["effective_host_peak_bytes"]
+            ),
+            "mode": str(plan["mode"]),
+            "band_rows": int(plan["band_rows"]),
+            "extent_count": int(plan["extent_count"]),
+            "expected_preparations": int(expected_preparations),
+            "preparations": int(preparations),
+            "preparations_by_extent": list(preparations_by_extent),
+            "preparations_match": bool(preparations == expected_preparations),
+            "reduction_blocks": int(reduction_block_current),
+            "reduction_blocks_expected": int(reduction_blocks_total),
+            "reduction_block": reduction_block,
+            "column_batch": int(column_batch),
+            "executed_batch": dict(_executed_batch_summary),
+            "plan": dict(plan),
+            "requested_backend": str(token),
+            "effective_backend": str(effective_token),
+            "gpu_admission_binding": (
+                None
+                if _gpu_admission_binding is None
+                else dict(_gpu_admission_binding)
+            ),
+            "gpu_blocks": int(_backend_counts.get("gpu", 0)),
+            "cpu_blocks": int(_backend_counts.get("cpu", 0)),
+            "bytes_written": int(spool_bytes_written),
+        }
+        if prepare_once_out is not None:
+            prepare_once_out.update(runtime)
+        if spool_out is not None:
+            manifest = spool.load_manifest()
+            payload = int(manifest.get("total_payload_bytes", 0))
+            spool_out.update({
+                "attempt_id": str(spool.attempt_id),
+                "spool_root": str(spool.root),
+                "attempt_dir": str(spool.attempt_dir),
+                "state": SPOOL_STATE_READY,
+                "bytes_written": int(payload),
+                "bytes_read": int(payload),
+                "tile_count": int(manifest.get("tile_count", 0)),
+                "extent_count": int(plan["extent_count"]),
+                "producer_admission": dict(_producer_admission),
+                "producer_runtime": dict(_producer_runtime),
+                "prepare_once": dict(runtime),
+                "executed_batch": dict(_executed_batch_summary),
+            })
+        _phase_line("end", "write", _phase_acc["write"])
+        if "reduce" in _phase_started:
+            _phase_line("end", "reduce", _phase_acc["reduce"])
+    except BaseException as _exc:
+        _quarantined = False
+        _retained_tile_dir = None
+        if _pp_mod is not None:
+            try:
+                _quarantined = isinstance(
+                    _exc, _pp_mod.PreparationQuarantineError
+                )
+            except Exception:  # noqa: BLE001
+                _quarantined = False
+        if _quarantined:
+            _retained_tile_dir = getattr(_exc, "retained_tile_dir", None)
+            _producer_runtime["quarantined"] = True
+            _producer_runtime["drain_incomplete"] = True
+            try:
+                _atomic_json(
+                    Path(spool.attempt_dir) / QUARANTINE_MARKER_NAME,
+                    {
+                        "schema": "zemosaic-a1-quarantine-v1",
+                        "cell_id": str(spool.cell_id),
+                        "attempt_id": str(spool.attempt_id),
+                        "retained_tile_dir": _retained_tile_dir,
+                        "reason": "preparation_drain_incomplete",
+                        "created_unix_ns": int(time.time_ns()),
+                    },
+                )
+            except Exception:  # noqa: BLE001 - preservation still applies
+                pass
+        if prepare_once_out is not None:
+            try:
+                prepare_once_out.update({
+                    "schema": PREPARE_ONCE_RUNTIME_SCHEMA,
+                    "failed": True,
+                    "quarantined": bool(_quarantined),
+                    "retained_tile_dir": _retained_tile_dir,
+                    "failure_type": type(_exc).__name__,
+                    "producer_admission": dict(_producer_admission),
+                    "producer_runtime": dict(_producer_runtime),
+                })
+            except Exception:  # noqa: BLE001
+                pass
+        # NEVER delete an attempt/tile that a live producer may still reference.
+        # A normal drained failure aborts its partial tile and is cleaned here;
+        # a quarantined producer set preserves the whole attempt explicitly.
+        if not retain_on_failure and not _quarantined:
+            try:
+                spool.cleanup()
+            except Exception:
+                pass
+        raise
+    finally:
+        if _checkpoint_store is not None:
+            try:
+                _checkpoint_store.close()
+            except Exception:  # noqa: BLE001 - never mask primary failure
+                pass
+
+    if cleanup_on_success and not keep_spool:
+        spool.cleanup()
+
+    _probe("finalize")
+    _phase_start("finalize")
+    _live({"phase": "finalize", "force": True})
+    _tf = time.perf_counter()
+    (science, weight_sum, valid_mask, surviving, support_w1, support_w2, n_eff, agg) = (
+        _finalize_phase2_outputs(
+            p1,
+            science_c=science_c,
+            weight_sum_c=weight_sum_c,
+            valid_mask_c=valid_mask_c,
+            surviving_c=surviving_c,
+            support_w1=support_w1,
+            support_w2=support_w2,
+            iterations_used=iterations_used,
+            initial_count=initial_count,
+            rejected_count=rejected_count,
+            low_n_count=low_n_count,
+            degenerate_count=degenerate_count,
+            rejection_mask_out=rejection_mask_out,
+            prefetch_report=None,
+        )
+    )
+    _result = finalize_streaming_result(
+        provider, request, p1,
+        science=science, weight_sum=weight_sum, valid_mask=valid_mask,
+        surviving=surviving, support_w1=support_w1, support_w2=support_w2,
+        n_eff=n_eff, agg=agg, backend_token=effective_token,
+        backend_requested_token=token,
+        tile_prefetch_plan={"requested": "off"},
+    )
+    _phase_acc["finalize"] = time.perf_counter() - _tf
+    _phase_line("end", "finalize", _phase_acc["finalize"])
+    _live({"phase": "finalize", "force": True})
+    return _result
 
 
 # ---------------------------------------------------------------------------

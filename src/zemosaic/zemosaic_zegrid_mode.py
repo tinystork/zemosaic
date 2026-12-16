@@ -5556,6 +5556,7 @@ def _run_cell_external(
     checkpoint_root=None, checkpoint_run_id=None,
     checkpoint_source_binding=None, checkpoint_source_digest=None,
     backend=None, gpu_admission=None, device_probe=None,
+    prepare_once_options=None, gauge_mode=None,
 ):
     """Run ONE cell through the exact external working set (M2 primitive).
 
@@ -5615,7 +5616,11 @@ def _run_cell_external(
         )
     except Exception:  # noqa: BLE001 - telemetry must never fail the cell
         _batch_truth = None
-    if _batch_truth is not None and _batch_truth["column_batch_clamped"]:
+    if (
+        _batch_truth is not None
+        and _batch_truth["column_batch_clamped"]
+        and prepare_once_options is None
+    ):
         _emit(
             "ZeGrid: column_batch "
             f"{_batch_truth['requested_column_batch']} exceeds the interior "
@@ -5736,7 +5741,7 @@ def _run_cell_external(
         _prep_budget = None
         _prep_info = None
         _prep_gate = None
-        if _tiles:
+        if _tiles and prepare_once_options is None:
             _prep_factory, _prep_budget, _prep_info, _prep_gate = (
                 _resolve_m33_preparation_pipeline(
                     source_context=(
@@ -5775,6 +5780,7 @@ def _run_cell_external(
         # sampler records the OWNED (anonymous/private) and FILE-BACKED mapped
         # peaks, per phase, so a working-set peak can never again be compared
         # to an owned-array model without decomposition. It cannot fail a cell.
+        _prepare_once_info = None
         _mem_tracker = None
         _mem_components = None
         try:
@@ -5783,47 +5789,281 @@ def _run_cell_external(
         except Exception:  # noqa: BLE001 - telemetry must never fail a cell
             _mem_tracker = None
         try:
-            result = zext.run_cell_streaming_external(
-                provider, request,
-                tile_size=int(tile_size),
-                column_batch=int(_executed_batch),
-                spool_root=str(spool_root),
-                fixed=fixed,
-                rejection_sink=sink,
-                cell_id=str(cell_id),
-                attempt_id=_attempt_id,
-                cleanup_on_success=not bool(retain_for_commit),
-                spool_out=spool_info,
-                owner_token=owner_token,
-                owner_record=owner_record,
-                owner_liveness=owner_liveness,
-                gpu_fallback_out=gpu_fallback,
-                checkpoint_root=checkpoint_root,
-                checkpoint_run_id=checkpoint_run_id,
-                checkpoint_source_digest=_checkpoint_digest,
-                checkpoint_out=checkpoint_info,
-                # ZM-M33 lot 3 rework-1: fresh point-of-use device probe before
-                # the first ACTUAL GPU reduction of this Cell (never for a
-                # checkpoint-only reuse). Tests inject an explicit probe.
-                gpu_probe=device_probe,
-                # ZM-CELL-LIVE-OBS: the probe is armed ONLY when the wave driver
-                # wired telemetry, so an OFF run keeps the historical call shape
-                # (and allocates nothing per tile/block).
-                progress_probe=(
-                    _live_probe if _STACK_LIVE_TELEMETRY is not None else None
-                ),
-                memory_probe=(
-                    _mem_tracker.mark if _mem_tracker is not None else None
-                ),
-                # R3: external per-tile-boundary deep observation (own-process
-                # RSS only; None keeps the executor byte-identical when OFF).
-                tile_observe=_make_tile_observe(cell_id),
-                **({
-                    "provider_factory": _prep_factory,
-                    "preparation_budget": _prep_budget,
-                    "preparation_gate": _prep_gate,
-                } if _prep_factory is not None else {}),
-            )
+            _use_prepare_once = prepare_once_options is not None
+            if _use_prepare_once:
+                # ZM-M45-A1 guarded private seam (not a GUI/config/default
+                # policy): explicitly opt in at this product boundary to run
+                # the prepare-once extent mechanism with the SAME provider,
+                # scratch root (existing temp-dir semantics), spool transaction,
+                # exact reducer, accounting and backend fallback guards.
+                if not isinstance(prepare_once_options, dict):
+                    raise ValueError(
+                        "prepare_once_options must be an internal mapping"
+                    )
+                for _po_forbidden in (
+                    "provider_factory", "preparation_budget",
+                    "preparation_gate",
+                ):
+                    if prepare_once_options.get(_po_forbidden) is not None:
+                        raise ValueError(
+                            "prepare_once_options is serial-preparation only; "
+                            f"{_po_forbidden} is refused"
+                        )
+                _po_opt = dict(prepare_once_options)
+                _po_checkpoint_tile_size = None
+                _po_checkpoint_column_batch = None
+                if checkpoint_root is not None:
+                    _po_checkpoint_tile_size = _po_opt.get(
+                        "checkpoint_tile_size"
+                    )
+                    if _po_checkpoint_tile_size is None:
+                        _po_checkpoint_tile_size = int(tile_size)
+                    try:
+                        _cp_tiles, _cp_max_th, _cp_max_tw = (
+                            zext._tile_geometry(
+                                int(patch.patch.height),
+                                int(patch.patch.width),
+                                int(tile_size),
+                                int(patch.halo_px),
+                            )
+                        )
+                        _cp_max_ih = max(
+                            int(y1 - y0)
+                            for (y0, y1, _x0, _x1, _th, _tw) in _cp_tiles
+                        )
+                        _cp_max_iw = zext._max_interior_width(_cp_tiles)
+                        _po_checkpoint_column_batch = int(
+                            zext.resolve_column_batch(
+                                int(column_batch),
+                                interior_hw=(_cp_max_ih, _cp_max_iw),
+                                channels=int(
+                                    getattr(provider, "channels", 3) or 3
+                                ),
+                            )["effective_column_batch"]
+                        )
+                    except Exception:
+                        _po_checkpoint_column_batch = int(column_batch)
+                if _po_opt.get("ram_budget_bytes") is None:
+                    raise ValueError(
+                        "prepare_once_options requires an explicit "
+                        "ram_budget_bytes admission budget"
+                    )
+                _channels = int(getattr(provider, "channels", 3) or 3)
+                _po_resources = _po_opt.get("preparation_resources")
+                if _po_resources is None:
+                    if (
+                        source_context is None
+                        or not isinstance(source_context, _CellSourceContext)
+                    ):
+                        raise RuntimeError(
+                            "prepare_once_options requires an explicit "
+                            "preparation_resources contract when no "
+                            "source_context metadata is available; refusing "
+                            "to guess provider/source footprint"
+                        )
+                    _src_h = _src_w = 0
+                    _roi_h = _roi_w = 0
+                    for _frame, _bounds in source_context.planned:
+                        _src_h = max(_src_h, int(_frame.shape_hw[0]))
+                        _src_w = max(_src_w, int(_frame.shape_hw[1]))
+                        _roi_h = max(
+                            _roi_h, int(_bounds.y1) - int(_bounds.y0)
+                        )
+                        _roi_w = max(
+                            _roi_w, int(_bounds.x1) - int(_bounds.x0)
+                        )
+                    if min(_src_h, _src_w, _roi_h, _roi_w) < 1:
+                        raise RuntimeError(
+                            "prepare-once source_context has no valid source/"
+                            "ROI metadata; refusing to guess resource bounds"
+                        )
+                    _cache_obj = getattr(provider, "source_frame_cache", None)
+                    if _cache_obj is not None and bool(
+                        getattr(_cache_obj, "enabled", False)
+                    ):
+                        _frame_bytes = int(
+                            getattr(_cache_obj, "frame_bytes", 0) or 0
+                        )
+                        if _frame_bytes <= 0:
+                            _frame_bytes = int(_src_h * _src_w * 3 * 4)
+                        _cache_frames = int(
+                            getattr(_cache_obj, "n_frames", provider.n_frames)
+                            or provider.n_frames
+                        )
+                        _po_cache_bytes = int(_frame_bytes * _cache_frames)
+                    else:
+                        _po_cache_bytes = 0
+                    _po_resources = {
+                        "schema": zext.PREPARE_ONCE_RESOURCE_CONTRACT_SCHEMA,
+                        "source_hw": [int(_src_h), int(_src_w)],
+                        "source_roi_hw": [int(_roi_h), int(_roi_w)],
+                        "provider_cache_bytes": int(_po_cache_bytes),
+                        "producer_cache_bytes": 0,
+                    }
+                _po_producers = _po_opt.get("producers", 1)
+                if (
+                    isinstance(_po_producers, bool)
+                    or not isinstance(_po_producers, int)
+                    or int(_po_producers) not in (1, 2)
+                ):
+                    raise ValueError(
+                        f"prepare_once_options.producers must be 1 or 2, got "
+                        f"{_po_producers!r}"
+                    )
+                _po_producer_factory = _po_opt.get("producer_factory")
+                if (
+                    _po_producer_factory is None
+                    and int(_po_producers) == 2
+                    and isinstance(source_context, _CellSourceContext)
+                ):
+                    # Fresh independent provider per A1 producer; the factory
+                    # opens cache-free bounded providers (budget_bytes=None).
+                    _po_producer_factory = (
+                        source_context.pipeline_provider_factory()
+                    )
+                _po_live_ram_probe = _po_opt.get("live_ram_probe")
+                if int(_po_producers) == 2 and _po_live_ram_probe is None:
+                    _po_live_ram_probe = (
+                        lambda: zrec.default_capacity_probe()
+                    )
+                _po_cpu_count_probe = _po_opt.get("cpu_count_probe")
+                _po_drain_timeout = float(
+                    _po_opt.get("producer_drain_timeout_s", 5.0)
+                )
+                _worst_patch_px = int(patch.patch.height) * int(patch.patch.width)
+                _po_result_unit = _po_opt.get("result_unit_bytes")
+                if _po_result_unit is None:
+                    _po_result_unit = _external_result_unit_bytes(
+                        _worst_patch_px, _channels
+                    )
+                _po_resident_unit = _po_opt.get("resident_unit_bytes")
+                if _po_resident_unit is None:
+                    _aligned_unit = _r55_cache_unit_bytes(
+                        _worst_patch_px, int(provider.n_frames),
+                        channels=_channels,
+                    )
+                    _po_resident_unit = _r55_prefetch_resident_bytes(
+                        storage_profile=_profile,
+                        per_unit_cache_bytes=_aligned_unit,
+                        worst_patch_px=_worst_patch_px,
+                        channels=_channels,
+                    )
+                if str(gauge_mode or "global").strip().lower() == "per_cell":
+                    _prepare_once_info = {
+                        "schema": zext.PREPARE_ONCE_RUNTIME_SCHEMA,
+                        "fallback": True,
+                        "reason": "per_cell_gauge_legacy_fallback",
+                        "detail": (
+                            "explicit/effective per_cell gauge uses the legacy "
+                            "external route (fixed-gauge contract not proven "
+                            "cell-independent); science unchanged"
+                        ),
+                    }
+                    _use_prepare_once = False
+            if _use_prepare_once:
+                _prepare_once_info = {}
+                try:
+                    result = zext.run_cell_prepare_once_external(
+                        provider, request,
+                        spool_root=str(spool_root),
+                        column_batch=int(column_batch),
+                        reduction_block=_po_opt.get(
+                            "reduction_block", tile_size
+                        ),
+                        ram_budget_bytes=int(_po_opt["ram_budget_bytes"]),
+                        free_disk_bytes=_po_opt.get("free_disk_bytes"),
+                        disk_free_probe=_po_opt.get("disk_free_probe"),
+                        resident_unit_bytes=int(_po_resident_unit),
+                        result_unit_bytes=int(_po_result_unit),
+                        max_extent_rows=_po_opt.get("max_extent_rows"),
+                        preparation_resources=_po_resources,
+                        checkpoint_root=checkpoint_root,
+                        checkpoint_run_id=checkpoint_run_id,
+                        checkpoint_source_digest=_checkpoint_digest,
+                        checkpoint_policy="recompute_corrupt",
+                        checkpoint_out=checkpoint_info,
+                        checkpoint_tile_size=_po_checkpoint_tile_size,
+                        checkpoint_column_batch=(
+                            _po_checkpoint_column_batch
+                        ),
+                        producers=int(_po_producers),
+                        producer_factory=_po_producer_factory,
+                        producer_drain_timeout_s=_po_drain_timeout,
+                        live_ram_probe=_po_live_ram_probe,
+                        cpu_count_probe=_po_cpu_count_probe,
+                        fixed=fixed,
+                        rejection_sink=sink,
+                        cell_id=str(cell_id),
+                        attempt_id=_attempt_id,
+                        cleanup_on_success=not bool(retain_for_commit),
+                        spool_out=spool_info,
+                        prepare_once_out=_prepare_once_info,
+                        owner_token=owner_token,
+                        owner_record=owner_record,
+                        owner_liveness=owner_liveness,
+                        gpu_fallback_out=gpu_fallback,
+                        gpu_probe=device_probe,
+                        gpu_admission=gpu_admission,
+                        progress_probe=(
+                            _live_probe
+                            if _STACK_LIVE_TELEMETRY is not None else None
+                        ),
+                        memory_probe=(
+                            _mem_tracker.mark
+                            if _mem_tracker is not None else None
+                        ),
+                        tile_observe=_make_tile_observe(cell_id),
+                    )
+                except zext.PrepareOnceCheckpointUnsupported as _po_exc:
+                    _prepare_once_info = {
+                        "schema": zext.PREPARE_ONCE_RUNTIME_SCHEMA,
+                        "fallback": True,
+                        "reason": "prepare_once_checkpoint_unsupported",
+                        "detail": str(_po_exc),
+                    }
+                    _use_prepare_once = False
+            if not _use_prepare_once:
+                result = zext.run_cell_streaming_external(
+                    provider, request,
+                    tile_size=int(tile_size),
+                    column_batch=int(_executed_batch),
+                    spool_root=str(spool_root),
+                    fixed=fixed,
+                    rejection_sink=sink,
+                    cell_id=str(cell_id),
+                    attempt_id=_attempt_id,
+                    cleanup_on_success=not bool(retain_for_commit),
+                    spool_out=spool_info,
+                    owner_token=owner_token,
+                    owner_record=owner_record,
+                    owner_liveness=owner_liveness,
+                    gpu_fallback_out=gpu_fallback,
+                    checkpoint_root=checkpoint_root,
+                    checkpoint_run_id=checkpoint_run_id,
+                    checkpoint_source_digest=_checkpoint_digest,
+                    checkpoint_out=checkpoint_info,
+                    # ZM-M33 lot 3 rework-1: fresh point-of-use device probe before
+                    # the first ACTUAL GPU reduction of this Cell (never for a
+                    # checkpoint-only reuse). Tests inject an explicit probe.
+                    gpu_probe=device_probe,
+                    # ZM-CELL-LIVE-OBS: the probe is armed ONLY when the wave driver
+                    # wired telemetry, so an OFF run keeps the historical call shape
+                    # (and allocates nothing per tile/block).
+                    progress_probe=(
+                        _live_probe if _STACK_LIVE_TELEMETRY is not None else None
+                    ),
+                    memory_probe=(
+                        _mem_tracker.mark if _mem_tracker is not None else None
+                    ),
+                    # R3: external per-tile-boundary deep observation (own-process
+                    # RSS only; None keeps the executor byte-identical when OFF).
+                    tile_observe=_make_tile_observe(cell_id),
+                    **({
+                        "provider_factory": _prep_factory,
+                        "preparation_budget": _prep_budget,
+                        "preparation_gate": _prep_gate,
+                    } if _prep_factory is not None else {}),
+                )
         finally:
             if _mem_tracker is not None:
                 try:
@@ -5857,6 +6097,65 @@ def _run_cell_external(
                 (_prep_window or {}).get("prepared_aligned_bytes", 0)
             )
             _base_bytes = getattr(provider, "bytes_read", None)
+            _po_exec_batch = (
+                None
+                if _prepare_once_info is None
+                or bool(_prepare_once_info.get("fallback"))
+                else dict(_prepare_once_info.get("executed_batch") or {})
+            )
+            if _po_exec_batch:
+                _pub_requested_cb = int(
+                    _po_exec_batch.get("requested_column_batch", column_batch)
+                )
+                _pub_effective_cb = int(
+                    _po_exec_batch.get(
+                        "plan_worst_batch_positions", _pub_requested_cb
+                    )
+                )
+                _pub_clamped_cb = bool(
+                    _po_exec_batch.get(
+                        "plan_worst_column_batch_clamped", False
+                    )
+                )
+                _pub_executed_cb = int(
+                    _po_exec_batch.get(
+                        "max_block_positions", _pub_effective_cb
+                    )
+                )
+                _pub_rows_cb = _po_exec_batch.get("rows_per_batch_at_max")
+                _pub_cols_cb = _po_exec_batch.get("cols_per_batch_at_max")
+                _pub_exec_positions_cb = int(_pub_executed_cb)
+                _pub_exec_clamped_cb = bool(_pub_clamped_cb)
+            else:
+                _pub_requested_cb = int(
+                    _batch_truth["requested_column_batch"]
+                    if _batch_truth is not None else column_batch
+                )
+                _pub_effective_cb = int(
+                    _batch_truth["effective_column_batch"]
+                    if _batch_truth is not None else column_batch
+                )
+                _pub_clamped_cb = bool(
+                    _batch_truth["column_batch_clamped"]
+                    if _batch_truth is not None else False
+                )
+                _pub_executed_cb = int(_executed_batch)
+                _pub_rows_cb = int(
+                    _batch_truth["rows_per_batch"]
+                    if _batch_truth is not None else 0
+                )
+                _pub_cols_cb = int(
+                    _batch_truth["cols_per_batch"]
+                    if _batch_truth is not None else 0
+                )
+                _pub_exec_positions_cb = int(
+                    _batch_truth["batch_positions"]
+                    if _batch_truth is not None else _executed_batch
+                )
+                _pub_exec_clamped_cb = bool(
+                    _batch_truth["column_batch_clamped"]
+                    if _batch_truth is not None else False
+                )
             storage_info.update({
                 "profile": _profile,
                 "model": zsp.storage_model_id(_profile),
@@ -5887,36 +6186,20 @@ def _run_cell_external(
                     "tile_size": int(tile_size),
                     "column_batch": int(column_batch),
                     # ZM-M33 rework-1: the clamp is visible at execution time.
-                    "requested_column_batch": int(
-                        _batch_truth["requested_column_batch"]
-                        if _batch_truth is not None else column_batch
-                    ),
-                    "effective_column_batch": int(
-                        _batch_truth["effective_column_batch"]
-                        if _batch_truth is not None else column_batch
-                    ),
-                    "column_batch_clamped": bool(
-                        _batch_truth["column_batch_clamped"]
-                        if _batch_truth is not None else False
-                    ),
-                    "executed_column_batch": int(_executed_batch),
-                    "executed_rows_per_batch": int(
-                        _batch_truth["rows_per_batch"]
-                        if _batch_truth is not None else 0
-                    ),
-                    "executed_cols_per_batch": int(
-                        _batch_truth["cols_per_batch"]
-                        if _batch_truth is not None else 0
-                    ),
-                    "executed_batch_positions": int(
-                        _batch_truth["batch_positions"]
-                        if _batch_truth is not None else _executed_batch
-                    ),
+                    "requested_column_batch": int(_pub_requested_cb),
+                    "effective_column_batch": int(_pub_effective_cb),
+                    "column_batch_clamped": bool(_pub_clamped_cb),
+                    "executed_column_batch": int(_pub_executed_cb),
+                    "executed_rows_per_batch": _pub_rows_cb,
+                    "executed_cols_per_batch": _pub_cols_cb,
+                    "executed_batch_positions": int(_pub_exec_positions_cb),
                     "executed_column_batch_clamped_by_tile": bool(
-                        _batch_truth["column_batch_clamped"]
-                        if _batch_truth is not None else False
+                        _pub_exec_clamped_cb
                     ),
                     "spool_root": str(spool_root),
+                    **({
+                        "prepare_once": dict(_prepare_once_info)
+                    } if _prepare_once_info is not None else {}),
                     # ZM-M33 lot 3: requested/selected/effective backend facts
                     # from the EXECUTOR itself (per-tile sticky fallback is
                     # aggregated there). Never inferred from the request alone.
@@ -5982,6 +6265,9 @@ def _run_cell_external(
                     } if _prep_info is not None else {}),
                 },
                 "external_spool": dict(spool_info),
+                **({
+                    "prepare_once": dict(_prepare_once_info)
+                } if _prepare_once_info is not None else {}),
                 "tile_checkpoints": (
                     dict(checkpoint_info) if checkpoint_info else None
                 ),
@@ -8760,6 +9046,8 @@ def _consume_stack_cell(prepared, *, tile_size=None):
                 checkpoint_source_binding=_ext.get("checkpoint_source_binding"),
                 backend=_ext.get("backend"),
                 gpu_admission=_ext.get("gpu"),
+                prepare_once_options=_ext.get("prepare_once_options"),
+                gauge_mode=cell_gauge_mode,
                 device_probe=(
                     zgpu.probe_gpu_backend
                     if str(_ext.get("backend") or "") == "gpu"
@@ -11501,6 +11789,242 @@ def _external_gpu_admission(
     return record
 
 
+def _wire_prepare_once_external_selection(
+    selection,
+    *,
+    descs,
+    worst_patch_hw,
+    max_n_frames,
+    channels,
+    halo_px,
+    frozen_admission,
+    restored_geometry,
+    checkpoint_run_id,
+    output_dir,
+    cell_gauge_mode,
+    equalize_rgb,
+    rejection,
+    combine,
+    cpu_count,
+):
+    """Conservative fresh-run A1 policy on the selected external class."""
+    info = {
+        "schema": "zemosaic-prepare-once-external-policy-v1",
+        "enabled": False,
+        "reason": None,
+        "detail": None,
+        "options": None,
+        "plan": None,
+        "gpu_admission_binding": None,
+    }
+    selection["prepare_once"] = info
+    if frozen_admission is not None:
+        info["reason"] = "frozen_resume_stays_legacy_external"
+        return selection
+    if restored_geometry is not None:
+        info["reason"] = "restored_geometry_stays_legacy_external"
+        return selection
+    if checkpoint_run_id is not None:
+        info["reason"] = "durable_resume_run_stays_legacy_external"
+        return selection
+    if not zsp.is_bounded(_STACK_STORAGE_PROFILE):
+        info["reason"] = "bounded_storage_required_for_a1"
+        return selection
+    mode = str(cell_gauge_mode or "global").strip().lower()
+    if mode == "per_cell":
+        info["reason"] = "per_cell_gauge_conservative_legacy_fallback"
+        return selection
+    if mode not in ("global", "auto"):
+        info["reason"] = f"unsupported_cell_gauge_mode:{mode}"
+        return selection
+    source_h = source_w = 0
+    for _d in descs or ():
+        try:
+            _sh, _sw = _d.shape_hw
+        except Exception:
+            continue
+        source_h = max(source_h, int(_sh))
+        source_w = max(source_w, int(_sw))
+    if min(source_h, source_w) < 1:
+        source_h, source_w = int(worst_patch_hw[0]), int(worst_patch_hw[1])
+    phase_budget = int(selection["phase_budget_bytes"])
+    frame_bytes = int(source_h * source_w * 3 * 4)
+    cache_all_bytes = int(int(max_n_frames) * frame_bytes)
+
+    def _a1_resources(cache_active: bool) -> dict:
+        return {
+            "schema": zext.PREPARE_ONCE_RESOURCE_CONTRACT_SCHEMA,
+            "source_hw": [int(source_h), int(source_w)],
+            "source_roi_hw": [int(source_h), int(source_w)],
+            "provider_cache_bytes": (
+                cache_all_bytes if bool(cache_active) else 0
+            ),
+            "producer_cache_bytes": 0,
+        }
+
+    tile = int(selection["tile"])
+    col_batch = int(selection["column_batch"])
+    def _plan(cache_active):
+        try:
+            return zext.plan_prepare_once_extents(
+                n_frames=int(max_n_frames),
+                height=int(worst_patch_hw[0]),
+                width=int(worst_patch_hw[1]),
+                channels=int(channels),
+                halo_px=int(halo_px),
+                reduction_block=int(tile),
+                column_batch=int(col_batch),
+                ram_budget_bytes=int(phase_budget),
+                free_disk_bytes=int(selection["free_bytes"]),
+                resident_unit_bytes=int(
+                    selection.get("resident_unit_bytes") or 0
+                ),
+                result_unit_bytes=int(
+                    selection.get("result_unit_bytes") or 0
+                ),
+                rejection_sink=True,
+                equalize_rgb=bool(equalize_rgb),
+                rejection=str(rejection),
+                combine=str(combine),
+                preparation_resources=_a1_resources(cache_active),
+            )
+        except Exception as _exc:  # noqa: BLE001 - explicit legacy fallback
+            return {
+                "refused": True,
+                "reason": f"plan_error:{type(_exc).__name__}",
+                "detail": str(_exc),
+                "_exception": _exc,
+            }
+
+    cpu_n = int(cpu_count or os.cpu_count() or 1)
+
+    def _peak_for(plan_obj):
+        serial = int(plan_obj["ram"]["peak_bytes"])
+        two = int(plan_obj["two_producer_ram"]["peak_bytes"])
+        producers_n = 2 if (two <= phase_budget and cpu_n >= 2) else 1
+        peak = max(serial, two) if producers_n == 2 else serial
+        return serial, two, producers_n, peak
+
+    plan = _plan(False)
+    cache_active = False
+    if not plan.get("refused"):
+        _serial0, _two0, _prod0, _peak0 = _peak_for(plan)
+        _cache_budget0 = int(phase_budget) - int(_peak0)
+        if (
+            frame_bytes > 0
+            and cache_all_bytes > 0
+            and _cache_budget0 >= cache_all_bytes
+        ):
+            _plan_cache = _plan(True)
+            if not _plan_cache.get("refused"):
+                _s1, _t1, _p1, _peak1 = _peak_for(_plan_cache)
+                if (
+                    int(phase_budget) - int(_peak1) >= cache_all_bytes
+                ):
+                    plan = _plan_cache
+                    cache_active = True
+    if plan.get("refused"):
+        if str(plan.get("reason", "")).startswith("plan_error:"):
+            info["reason"] = "a1_" + str(plan["reason"])
+            info["detail"] = str(plan.get("detail"))
+            return selection
+        info["reason"] = f"a1_plan_refused:{plan.get('reason')}"
+        smallest = plan.get("smallest_unit") or {}
+        info["detail"] = (
+            f"smallest exact unit peak "
+            f"{(smallest.get('ram') or {}).get('peak_bytes')} B / disk "
+            f"{(smallest.get('disk') or {}).get('disk_envelope_bytes')} B"
+        )
+        return selection
+    checkpoints_required = bool(
+        _tile_checkpoints_requested() and output_dir is not None
+    )
+    if checkpoints_required and (
+        str(plan.get("mode")) != "whole_cell"
+        or int(plan.get("extent_count") or 0) != 1
+    ):
+        info["reason"] = (
+            "durable_tile_checkpoints_require_whole_cell_prepare_once"
+        )
+        return selection
+    serial_peak, two_peak, plan_producers, effective_peak = _peak_for(plan)
+    if effective_peak > phase_budget:
+        info["reason"] = "a1_host_peak_exceeds_external_phase_budget"
+        return selection
+    resources = _a1_resources(cache_active)
+    host_src = (
+        dict(plan["two_producer_ram"]["host"])
+        if plan_producers == 2
+        else dict(plan["ram"])
+    )
+    host_comp = dict(host_src)
+    host_comp["peak_bytes"] = int(effective_peak)
+    host_comp["disk_bytes_in_host_peak"] = 0
+    host_comp["equalize_rgb"] = bool(equalize_rgb)
+    selection["host_peak_bytes"] = int(effective_peak)
+    selection["host_components"] = host_comp
+    selection["disk_envelope_bytes"] = int(
+        plan["disk"]["disk_envelope_bytes"]
+    )
+    pricing = dict(selection.get("pricing") or {})
+    pricing["ram"] = dict(pricing.get("ram") or {})
+    pricing["ram"]["reduction_workspace_bytes"] = int(effective_peak)
+    pricing["ram"]["host_peak_bytes"] = int(effective_peak)
+    pricing["disk"] = dict(pricing.get("disk") or {})
+    pricing["disk"]["spool_peak_bytes_worst_tile"] = int(
+        plan["disk"]["peak_extent_file_bytes"]
+    )
+    pricing["disk"]["cumulative_writes_bytes"] = int(
+        plan["disk"]["cumulative_file_bytes"]
+    )
+    pricing["disk"]["cumulative_reads_bytes"] = int(
+        plan["disk"]["cumulative_payload_bytes"]
+    )
+    pricing["disk"]["cleanup_margin_bytes"] = int(
+        plan["disk"]["cleanup_margin_bytes"]
+    )
+    pricing["disk"]["total_peak_bytes"] = int(
+        plan["disk"]["disk_envelope_bytes"]
+    )
+    selection["pricing"] = pricing
+    options = {
+        "ram_budget_bytes": int(effective_peak),
+        "reduction_block": int(tile),
+        "max_extent_rows": (
+            int(plan["band_rows"])
+            if str(plan.get("mode")) == "banded" else None
+        ),
+        "producers": int(plan_producers),
+        "checkpoint_tile_size": (
+            int(tile) if checkpoints_required else None
+        ),
+        "policy": "fresh_external_a1_v1",
+        "planned_host_peak_bytes": int(effective_peak),
+        "planned_serial_ram_bytes": int(serial_peak),
+        "planned_two_producer_ram_bytes": int(two_peak),
+        "planned_mode": str(plan["mode"]),
+        "planned_extent_count": int(plan["extent_count"]),
+        "planned_producers_requested": int(plan_producers),
+        "planned_disk_envelope_bytes": int(
+            plan["disk"]["disk_envelope_bytes"]
+        ),
+        "planned_resource_contract": "conservative_full_source_at_plan",
+        "preparation_resources": dict(resources),
+        "planned_cache_active": bool(cache_active),
+    }
+    info.update({
+        "enabled": True,
+        "reason": "fresh_external_a1_admitted",
+        "detail": (
+            f"mode={plan['mode']} extents={plan['extent_count']} "
+            f"host_peak={effective_peak} B producers={plan_producers}"
+        ),
+        "options": dict(options),
+        "plan": plan,
+    })
+    return selection
+
+
 def _working_set_block(
     *, working_set_class, tile, column_batch, budget_bytes,
     raw_available_bytes, layout, tile_trials, gpu_used, gpu_tile,
@@ -11683,6 +12207,7 @@ def _build_execution_bundle(
     gpu_requested=False,
     gpu_probe=None,
     active_scheduler=False,
+    cell_gauge_mode=None,
 ):
     """Build the COMPLETE executable bundle under the PLAN budget (ZM-ZEGRID-R41-B).
 
@@ -12466,6 +12991,96 @@ def _build_execution_bundle(
                         else str(_frozen_admission.get("backend"))
                     ),
                 )
+                external_selection = _wire_prepare_once_external_selection(
+                    external_selection,
+                    descs=descs,
+                    worst_patch_hw=(
+                        int(worst_patch_hw[0]), int(worst_patch_hw[1])
+                    ),
+                    max_n_frames=int(max_n_frames),
+                    channels=int(channels),
+                    halo_px=int(_halo),
+                    frozen_admission=_frozen_admission,
+                    restored_geometry=(
+                        None
+                        if restored_geometry is None
+                        else restored_geometry
+                    ),
+                    checkpoint_run_id=checkpoint_run_id,
+                    output_dir=output_dir,
+                    cell_gauge_mode=cell_gauge_mode,
+                    equalize_rgb=bool(equalize_rgb),
+                    rejection=str(rejection),
+                    combine=str(combine),
+                    cpu_count=int(cpu_count or os.cpu_count() or 1),
+                )
+                _po_info = external_selection.get("prepare_once") or {}
+                if bool(_po_info.get("enabled")) and isinstance(
+                    _external_gpu_record, dict
+                ) and bool(_external_gpu_record.get("admitted")):
+                    _po_plan = _po_info.get("plan") or {}
+                    _po_extents = list(_po_plan.get("extents") or ())
+                    _po_max_bh = max(
+                        (
+                            int(e["reduction_block_hw"][0])
+                            for e in _po_extents
+                        ),
+                        default=1,
+                    )
+                    _po_max_bw = max(
+                        (
+                            int(e["reduction_block_hw"][1])
+                            for e in _po_extents
+                        ),
+                        default=1,
+                    )
+                    _po_positions = int(
+                        zext.resolve_column_batch(
+                            int(external_selection["column_batch"]),
+                            interior_hw=(int(_po_max_bh), int(_po_max_bw)),
+                            channels=int(channels),
+                        )["batch_positions"]
+                    )
+                    _po_binding = zext.validate_prepare_once_gpu_admission(
+                        _external_gpu_record,
+                        n_frames=int(max_n_frames),
+                        channels=int(channels),
+                        actual_positions=int(_po_positions),
+                        actual_interior_hw=(
+                            int(_po_max_bh), int(_po_max_bw)
+                        ),
+                        a1_host_peak_bytes=int(
+                            _po_info["options"]["ram_budget_bytes"]
+                        ),
+                        a1_ram_budget_bytes=int(
+                            external_selection["phase_budget_bytes"]
+                        ),
+                    )
+                    _po_info["gpu_admission_binding"] = dict(_po_binding)
+                    if not bool(_po_binding.get("ok")):
+                        _declined = dict(_external_gpu_record)
+                        _declined.update({
+                            "admitted": False,
+                            "selected_backend": "cpu",
+                            "effective_backend": "cpu",
+                            "reason": str(_po_binding.get("reason")),
+                            "detail": str(_po_binding.get("detail")),
+                            "prepare_once_binding": dict(_po_binding),
+                        })
+                        _external_gpu_record = _declined
+                # F1 wiring-r1: A1 repricing is the frozen external host
+                # contract. Propagate it to the plan/envelope regardless of
+                # whether the external GPU was admitted, declined or simply
+                # not requested (CPU external). This keeps plan, envelope,
+                # external contract and task bound byte-consistent.
+                if bool(_po_info.get("enabled")):
+                    plan["stack_total_bytes"] = int(
+                        external_selection["host_peak_bytes"]
+                    )
+                    plan["aggregate_bytes"] = int(
+                        external_selection["host_peak_bytes"]
+                    )
+                    plan["cache_total_bytes"] = 0
                 _external_gpu_used = bool(_external_gpu_record.get("admitted"))
                 if _external_gpu_used:
                     plan["gpu_serialized"] = True
@@ -12904,6 +13519,14 @@ def _build_execution_bundle(
                 "owner_token": _owner_token,
                 "owner_record": dict(_owner_record),
             }
+            _po_contract = external_selection.get("prepare_once")
+            if isinstance(_po_contract, dict):
+                _external_task_info["prepare_once"] = dict(_po_contract)
+                _external_task_info["prepare_once_options"] = (
+                    None
+                    if not bool(_po_contract.get("enabled"))
+                    else dict(_po_contract.get("options") or {})
+                )
         for (cell, patch, mem, cache_dir, inmem_b, stream_b, gpu_stream_b) in cell_specs:
             if inmem_b is None:
                 cell_tasks.append(_cell_task(
@@ -23755,6 +24378,9 @@ def _run_single(
         combine=str(getattr(science_config, "combine", "mean")),
         normalization=str(getattr(science_config, "normalization", "sky_mean")),
         weighting=str(getattr(science_config, "weighting", "noise_variance")),
+        cell_gauge_mode=str(
+            getattr(science_config, "cell_gauge_mode", "global") or "global"
+        ),
         # ZM-GAUGE-COUNTS-DECOUPLING (default OFF): frozen into every bundle
         # build of this run, including bounded rebuilds/fallbacks.
         gauge_counts_decoupling=bool(_gauge_counts_decoupling),
