@@ -11944,6 +11944,7 @@ def _external_gpu_admission(
     cells_in_flight: int,
     active_scheduler: bool,
     frozen_backend: str | None,
+    frozen_a1: bool = False,
 ) -> dict:
     """Decide and RECORD the external GPU admission for ONE selection.
 
@@ -11960,11 +11961,16 @@ def _external_gpu_admission(
     )
     max_ih = max(int(y1 - y0) for (y0, y1, _x0, _x1, _th, _tw) in tiles)
     max_iw = zext._max_interior_width(tiles)
+    # Only durable A1 GPU resumes can carry a wave-derived ceiling that
+    # isn't aligned to the legacy tile rows. Use the current host selection
+    # (possibly already shrunk), never grow it back to the original batch.
+    reserve_ceiling = bool(frozen_a1 and frozen_backend == "gpu")
     record = zgex.plan_external_gpu(
         requested=bool(requested),
         probe=probe,
         host_phase_budget_bytes=int(selection["phase_budget_bytes"]),
-        host_batch=int(
+        reserve_a1_ceiling=reserve_ceiling,
+        host_batch=int(selection["column_batch"]) if reserve_ceiling else int(
             selection.get("executed_column_batch")
             or selection["column_batch"]
         ),
@@ -13480,6 +13486,10 @@ def _build_execution_bundle(
                 gpu_stream_by_idx = None
                 _external_gpu_record = _external_gpu_admission(
                     external_selection,
+                    frozen_a1=bool(
+                        _frozen_external
+                        and _frozen_ws_policy.get("prepare_once_enabled")
+                    ),
                     requested=bool(gpu_requested) and bool(gpu_used),
                     probe=gpu_probe,
                     n_frames=int(max_n_frames),

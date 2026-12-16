@@ -5467,3 +5467,125 @@ def test_e2e_frozen_external_gpu_resume_early_refusal_before_gauge(
         store1.close()
     state = json.loads((store_dir / "state.json").read_text())
     assert state["finalized"] is False
+
+
+def test_e2e_a1_gpu_resume_after_wave_shrink_keeps_unaligned_cap(
+    tmp_path, monkeypatch
+):
+    """A live wave can persist a ceiling which isn't a whole tile row."""
+    import json
+    from zemosaic.core.zegrid import run_store as zrs
+
+    store_dir = tmp_path / "wave" / "store"
+    fx = _e2e_multi_cell_fixture(
+        tmp_path / "wave", monkeypatch, durable_store_dir=store_dir
+    )
+    zz = fx.zz
+    _mock_numpy_gpu_backend(monkeypatch, fx)
+    run_cell = zz._run_cell_external
+    started = []
+
+    def interrupt(*args, **kwargs):
+        started.append(kwargs["cell_id"])
+        if len(started) == 3:
+            raise RuntimeError("stop after wave shrink")
+        result = run_cell(*args, **kwargs)
+        if len(started) == 1:
+            monkeypatch.setattr(zz, "available_memory_bytes", lambda: 320 * 1024**2)
+        return result
+
+    monkeypatch.setattr(zz, "_run_cell_external", interrupt)
+    with pytest.raises(RuntimeError, match="stop after wave shrink"):
+        fx.run()
+    before = json.loads((store_dir / "state.json").read_text())
+    transitions = before["column_batch_transitions"]
+    assert len(transitions) == 1
+    cap = before["admission"]["working_set"]["column_batch"]
+    assert cap == transitions[0]["to_batch"] < transitions[0]["from_batch"]
+    store = zrs.RunCellStore.open(store_dir, read_only=True, create=False)
+    try:
+        saved = {rec.cell_id for rec in store.iter_commit_records()}
+    finally:
+        store.close()
+    assert saved == set(started[:2])
+
+    resumed = []
+
+    def track(*args, **kwargs):
+        resumed.append(kwargs["cell_id"])
+        return run_cell(*args, **kwargs)
+
+    monkeypatch.setattr(zz, "_run_cell_external", track)
+    monkeypatch.setattr(zz, "available_memory_bytes", lambda: 512 * 1024**2)
+    result = fx.run(resume_mode="auto", with_gauge_import=False)
+    after = json.loads((store_dir / "state.json").read_text())
+    assert after["finalized"] is True
+    assert after["column_batch_transitions"] == transitions
+    assert after["admission"]["working_set"] == before["admission"]["working_set"]
+    assert len(resumed) == len(set(resumed)) == 4
+    assert saved.isdisjoint(resumed)
+    manifest = json.loads((tmp_path / "wave/out/zegrid_manifest.json").read_text())
+    assert manifest["gpu"]["final_backend"] == "gpu"
+    _assert_mosaic_fits_bit_equal(result, _run_cpu_reference(tmp_path, monkeypatch))
+
+
+@pytest.mark.parametrize("constrained", [False, True])
+def test_a1_resume_m45_position_ceiling_vs_real_device_shrink(constrained):
+    """M45 staging geometry, synthetic VRAM. No allocation of the real stack."""
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    n, cap, tile = 9450, 3420, 128
+    aligned = zext.resolve_column_batch(
+        cap, interior_hw=(tile, tile), channels=3
+    )["batch_positions"]
+    assert aligned == 3072
+    selection = {
+        "tile": tile, "column_batch": cap, "executed_column_batch": aligned,
+        "phase_budget_bytes": 8 * 1024**3, "equalize_rgb": False,
+        "rejection": "winsorized_sigma_clip", "combine": "mean",
+        "pricing": {"geometry": {
+            "n_frames": n, "height": 589, "width": 571,
+            "channels": 3, "halo_px": 64,
+        }},
+    }
+    probe = {
+        "available": True, "vram_total_bytes": 8 * 1024**3,
+        "vram_free_bytes": (3200 if constrained else 7500) * 1024**2,
+    }
+    kwargs = dict(
+        requested=True, probe=probe, n_frames=n, patch_hw=(589, 571),
+        channels=3, halo=64, cells_in_flight=1, active_scheduler=True,
+        frozen_backend="gpu",
+    )
+    legacy = dict(selection)
+    old = zz._external_gpu_admission(legacy, **kwargs)
+    assert old["admitted"] and old["batch"]["selected"] == aligned
+    assert old["batch"]["rows"] == 8 and old["batch"]["cols"] == 128
+    record = zz._external_gpu_admission(selection, frozen_a1=True, **kwargs)
+    assert record["admitted"]
+    transition = zz._reconcile_frozen_external_batch_transition(
+        selection, frozen_batch=cap, gpu_record=record, prepare_once_enabled=True
+    )
+    reserved = aligned if constrained else cap
+    assert record["batch"]["selected"] == selection["column_batch"] == reserved
+    device = record["device"]
+    assert device["block_positions"] == reserved
+    assert device["block_bytes"] == zgx.external_gpu_block_bytes(
+        n_frames=n, positions=reserved
+    )
+    assert device["block_bytes"] <= device["block_budget_bytes"]
+    if constrained:
+        assert transition["budget_domain"] == "gpu_device_block"
+        assert transition["required_peak_bytes"] > device["block_budget_bytes"]
+        assert transition["admitted_peak_bytes"] == device["block_bytes"]
+    else:
+        assert transition is None and "batch_transition" not in selection
+        assert record["batch"]["geometry"] == "a1_position_ceiling"
+        assert record["batch"]["rows"] is record["batch"]["cols"] is None
+    # A narrower block can use all 3420 positions (10 x 114 x RGB).
+    binding = zext.validate_prepare_once_gpu_admission(
+        record, n_frames=n, channels=3, actual_positions=cap,
+        actual_interior_hw=(128, 114), a1_host_peak_bytes=3 * 1024**3,
+        a1_ram_budget_bytes=selection["phase_budget_bytes"],
+    )
+    assert binding["ok"] is (not constrained)

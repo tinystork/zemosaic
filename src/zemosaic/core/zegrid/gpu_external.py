@@ -290,6 +290,7 @@ def plan_external_gpu(
     cells_in_flight: int = 1,
     active_scheduler: bool = True,
     frozen_backend: str | None = None,
+    reserve_a1_ceiling: bool = False,
 ) -> dict:
     """Decide ONE external GPU admission; NEVER raises on a refusal.
 
@@ -443,6 +444,18 @@ def plan_external_gpu(
     rows, cols, selected_positions = block_geometry_for_positions(
         selected_positions, interior_hw=(int(ih), int(iw)), channels=int(c)
     )
+    # A1 wave repricing persists a staging CEILING, not a tile shape.
+    # On resume reserve the full ceiling if it fits, including any partial
+    # pixel slack. Different block widths can round it down differently.
+    # Keep the normal geometry and shrink proof on a real VRAM constraint.
+    if (
+        reserve_a1_ceiling and frozen_backend == "gpu"
+        and selected_positions < host_positions
+        and external_gpu_block_bytes(n_frames=n, positions=host_positions)
+        <= block_budget
+    ):
+        selected_positions = host_positions
+        rows = cols = None  # Actual geometry is bound by A1 per block.
     block_bytes = external_gpu_block_bytes(
         n_frames=int(n), positions=int(selected_positions)
     )
@@ -456,11 +469,13 @@ def plan_external_gpu(
     record["batch"] = {
         "requested": int(host_positions),
         "selected": int(selected_positions),
-        "rows": int(rows),
-        "cols": int(cols),
+        "rows": rows,
+        "cols": cols,
         "positions": int(selected_positions),
         "clamped": bool(int(selected_positions) != int(host_positions)),
     }
+    if rows is None:
+        record["batch"]["geometry"] = "a1_position_ceiling"
     record["device"]["block_bytes"] = int(block_bytes)
     record["device"]["block_positions"] = int(selected_positions)
     record["host"] = {
