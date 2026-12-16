@@ -5579,7 +5579,7 @@ def _run_cell_external(
     checkpoint_root=None, checkpoint_run_id=None,
     checkpoint_source_binding=None, checkpoint_source_digest=None,
     backend=None, gpu_admission=None, device_probe=None,
-    prepare_once_options=None, gauge_mode=None,
+    prepare_once_options=None, gauge_mode=None, checkpoint_a1_resume=False,
 ):
     """Run ONE cell through the exact external working set (M2 primitive).
 
@@ -6002,6 +6002,7 @@ def _run_cell_external(
                         preparation_resources=_po_resources,
                         checkpoint_root=checkpoint_root,
                         checkpoint_run_id=checkpoint_run_id,
+                        checkpoint_a1_resume=checkpoint_a1_resume,
                         checkpoint_source_digest=_checkpoint_digest,
                         checkpoint_policy="recompute_corrupt",
                         checkpoint_out=checkpoint_info,
@@ -9263,6 +9264,7 @@ def _consume_stack_cell(prepared, *, tile_size=None):
                 cache_budget_bytes=int(_ext.get("cache_budget_bytes") or 0),
                 checkpoint_root=_ext.get("checkpoint_root"),
                 checkpoint_run_id=_ext.get("checkpoint_run_id"),
+                checkpoint_a1_resume=_ext.get("checkpoint_a1_resume", False),
                 checkpoint_source_binding=_ext.get("checkpoint_source_binding"),
                 backend=_ext.get("backend"),
                 gpu_admission=_ext.get("gpu"),
@@ -21676,7 +21678,7 @@ def _checkpoint_cleanup_after_commit(store_state, cell_id):
     return report
 
 
-def _bind_tile_checkpoint_run(bundles, run_id):
+def _bind_tile_checkpoint_run(bundles, run_id, *, resumed=False):
     """Bind the durable run id into already-built external task payloads.
 
     The store opens AFTER the admission bundles are built, so a fresh durable
@@ -21685,13 +21687,21 @@ def _bind_tile_checkpoint_run(bundles, run_id):
     closes the nullable-run-id loophole: a durable-run checkpoint can never be
     reused by a store-less attempt (or vice versa).
     """
+    def bind(info):
+        if not isinstance(info, dict) or not info.get("checkpoint_root"):
+            return False
+        info["checkpoint_run_id"] = str(run_id)
+        if resumed and info.get("backend") == "gpu" and info.get("prepare_once_options"):
+            info["checkpoint_a1_resume"] = True
+        return True
+
     bound = 0
     for bundle in bundles:
+        # RUN wave repricing rebuilds tasks from a separate contract copy,
+        # not from task[7]. Bind both sources before the first dispatch.
+        bind(getattr(bundle, "external_contract", None))
         for task in (getattr(bundle, "cell_tasks", None) or ()):
-            if len(task) < 8 or not isinstance(task[7], dict):
-                continue
-            if task[7].get("checkpoint_root"):
-                task[7]["checkpoint_run_id"] = str(run_id)
+            if len(task) >= 8 and bind(task[7]):
                 bound += 1
     return bound
 
@@ -35144,7 +35154,8 @@ def _run_single(
             enabled=True, store=_store, publishing=True, resumed=True
         )
         _bind_tile_checkpoint_run(
-            [_final, _r55_active_bundle, _initial_bundle], _store.run_id
+            [_final, _r55_active_bundle, _initial_bundle], _store.run_id,
+            resumed=True,
         )
         _bundle_common["checkpoint_run_id"] = str(_store.run_id)
         # ZM-ZEGRID-CLASS-DOWNGRADE-RESUME: persist the ONE approved

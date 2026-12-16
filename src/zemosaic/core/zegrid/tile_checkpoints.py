@@ -486,9 +486,10 @@ class TileCheckpointStore:
         self.saved_tiles = 0
         self.write_failures = 0
         self.runtime_complete = False
+        self.restarted_empty_unbound = False
 
     # -- open / close ---------------------------------------------------
-    def open(self) -> "TileCheckpointStore":
+    def open(self, *, restart_empty_unbound: bool = False) -> "TileCheckpointStore":
         if self.root.exists() and self.root.is_symlink():
             raise TileCheckpointPathError(
                 f"checkpoint Cell root must not be a symlink: {self.root}"
@@ -529,6 +530,18 @@ class TileCheckpointStore:
         try:
             if manifest_path.exists():
                 self._manifest = self._read_manifest(manifest_path)
+                if (
+                    restart_empty_unbound is True
+                    and self._can_restart_empty_unbound(self._manifest)
+                ):
+                    # Never adopt a foreign tile. Start from a fresh marker
+                    # under the same writer lock, with zero reusable payloads.
+                    fresh = self._new_manifest()
+                    zrs.atomic_write_bytes(
+                        manifest_path, _canonical_json(fresh), tmp_dir=self.root / "tmp"
+                    )
+                    self._manifest = fresh
+                    self.restarted_empty_unbound = True
                 self._require_compatible(self._manifest)
             else:
                 self._manifest = self._new_manifest()
@@ -542,6 +555,37 @@ class TileCheckpointStore:
             self.close()
             raise
         return self
+
+    def _can_restart_empty_unbound(self, record: dict) -> bool:
+        """Only the empty pre-fix A1 marker; never treat None as a run id."""
+        if (
+            not self.run_id or "run_id" not in record or record["run_id"] is not None
+            or self.policy != "recompute_corrupt"
+            or self.identity["sections"]["backend"]["requested"] != "gpu"
+            or type(record.get("created_unix_ns")) is not int
+            or record["created_unix_ns"] <= 0
+        ):
+            return False
+        # _read_manifest verified schema and checksum. Require exact canonical
+        # equality including source, gauge, geometry, cell and execution.
+        expected = self._new_manifest()
+        expected.update(run_id=None, created_unix_ns=record["created_unix_ns"])
+        expected.pop("marker_sha256")
+        if _canonical_json(expected) != _canonical_json(
+            {k: v for k, v in record.items() if k != "marker_sha256"}
+        ):
+            return False
+        # Reject links and Windows reparse points (including junctions).
+        import stat
+        for path in (self.root.parent, self.root, self.root / "tiles", self.root / "tmp"):
+            attrs = path.lstat()
+            if not stat.S_ISDIR(attrs.st_mode) or (
+                getattr(attrs, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                return False
+        return not any((self.root / "tiles").iterdir()) and not any(
+            (self.root / "tmp").iterdir()
+        )
 
     def _new_manifest(self) -> dict:
         record = {

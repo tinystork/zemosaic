@@ -3471,6 +3471,7 @@ def run_cell_prepare_once_external(
     checkpoint_out: dict | None = None,
     checkpoint_tile_size=None,
     checkpoint_column_batch=None,
+    checkpoint_a1_resume: bool = False,
     producers: int = 1,
     producer_factory=None,
     producer_drain_timeout_s: float = 5.0,
@@ -4105,7 +4106,17 @@ def run_cell_prepare_once_external(
             policy=str(checkpoint_policy),
             session_id=f"{cell_id}:{attempt_id}",
         )
-        _checkpoint_store.open()
+        _checkpoint_store.open(
+            restart_empty_unbound=(
+                checkpoint_a1_resume is True and token == "gpu"
+                and effective_token == "gpu"
+            ),
+        )
+        if _checkpoint_store.restarted_empty_unbound:
+            logging.getLogger(__name__).warning(
+                "ZeGrid: A1 resume cell %s restarted an empty unbound checkpoint "
+                "under run %s; no stored tiles reused", cell_id, checkpoint_run_id,
+            )
         _checkpoint_info = {
             "schema": "zemosaic-zegrid-tile-checkpoint-runtime-v1",
             "root": str(_checkpoint_store.root),
@@ -4118,6 +4129,7 @@ def run_cell_prepare_once_external(
             "policy": str(checkpoint_policy),
             "column_batch": int(column_batch),
             "checkpoint_column_batch": int(_cp_cb),
+            "restarted_empty_unbound": _checkpoint_store.restarted_empty_unbound,
             "tile_total": int(len(_checkpoint_tiles)),
             "requested_backend": str(token),
             "effective_backend": str(effective_token),

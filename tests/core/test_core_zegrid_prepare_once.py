@@ -5469,8 +5469,9 @@ def test_e2e_frozen_external_gpu_resume_early_refusal_before_gauge(
     assert state["finalized"] is False
 
 
+@pytest.mark.parametrize("legacy_empty", [False, True])
 def test_e2e_a1_gpu_resume_after_wave_shrink_keeps_unaligned_cap(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, legacy_empty
 ):
     """A live wave can persist a ceiling which isn't a whole tile row."""
     import json
@@ -5485,10 +5486,26 @@ def test_e2e_a1_gpu_resume_after_wave_shrink_keeps_unaligned_cap(
     run_cell = zz._run_cell_external
     started = []
 
+    # Interrupt AFTER opening the third checkpoint, not before task entry.
+    # Reproduce the old missing binding only in the temporary legacy case.
+    tcp = zext.ztcp.TileCheckpointStore
+    original_open = tcp.open
+    opened = []
+
+    def stop_on_open(self, **kwargs):
+        if len(started) == 3 and legacy_empty:
+            self.run_id = None
+        original_open(self, **kwargs)
+        opened.append((self.root, self.run_id))
+        if len(started) == 3:
+            self.close()
+            raise RuntimeError("stop after wave shrink")
+        return self
+
+    monkeypatch.setattr(tcp, "open", stop_on_open)
+
     def interrupt(*args, **kwargs):
         started.append(kwargs["cell_id"])
-        if len(started) == 3:
-            raise RuntimeError("stop after wave shrink")
         result = run_cell(*args, **kwargs)
         if len(started) == 1:
             monkeypatch.setattr(zz, "available_memory_bytes", lambda: 320 * 1024**2)
@@ -5509,6 +5526,12 @@ def test_e2e_a1_gpu_resume_after_wave_shrink_keeps_unaligned_cap(
         store.close()
     assert saved == set(started[:2])
 
+    monkeypatch.setattr(tcp, "open", original_open)
+    root, binding = opened[-1]
+    marker = json.loads((root / "checkpoint.json").read_text())
+    assert marker["cell_id"] == started[2]
+    assert not list((root / "tiles").iterdir())
+    assert marker["run_id"] == binding == (None if legacy_empty else before["run_id"])
     resumed = []
 
     def track(*args, **kwargs):
@@ -5526,6 +5549,10 @@ def test_e2e_a1_gpu_resume_after_wave_shrink_keeps_unaligned_cap(
     assert saved.isdisjoint(resumed)
     manifest = json.loads((tmp_path / "wave/out/zegrid_manifest.json").read_text())
     assert manifest["gpu"]["final_backend"] == "gpu"
+    partial = next(c for c in manifest["cells"] if c["cell_id"] == started[2])
+    cp = partial["storage"]["tile_checkpoints"]
+    assert cp["run_id"] == before["run_id"] and cp["reused_tiles"] == 0
+    assert bool(cp.get("restarted_empty_unbound")) == legacy_empty
     _assert_mosaic_fits_bit_equal(result, _run_cpu_reference(tmp_path, monkeypatch))
 
 
@@ -5589,3 +5616,79 @@ def test_a1_resume_m45_position_ceiling_vs_real_device_shrink(constrained):
         a1_ram_budget_bytes=selection["phase_budget_bytes"],
     )
     assert binding["ok"] is (not constrained)
+
+
+@pytest.mark.parametrize("case", [
+    "disabled", "different_run", "different_source", "cpu", "tile", "tmp",
+    "corrupt", "missing_id", "strict_policy", "write_failure", "linked_tiles",
+])
+def test_a1_empty_checkpoint_restart_refuses_unsafe_state(tmp_path, monkeypatch, case):
+    tcp = zext.ztcp
+    root = tmp_path / "r0001c0002"
+
+    def identity(source):
+        sections = {
+            "cell": {"cell_id": root.name},
+            "backend": {"requested": "cpu" if case == "cpu" else "gpu"},
+            "source_binding": {"digest": source},
+        }
+        digests = {
+            k: tcp._sha256_bytes(tcp._canonical_json(v)) for k, v in sections.items()
+        }
+        return dict(
+            cell_id=root.name, sections=sections, section_digests=digests,
+            identity_digest=tcp._sha256_bytes(tcp._canonical_json(digests)),
+        )
+
+    old_id = "other" if case == "different_run" else None
+    policy = "refuse_corrupt" if case == "strict_policy" else "recompute_corrupt"
+    with tcp.TileCheckpointStore(
+        root, identity=identity("original"), run_id=old_id, policy=policy
+    ) as original:
+        marker = dict(original._manifest)
+    path = root / "checkpoint.json"
+    payload = None
+    expected = tcp.TileCheckpointIncompatible
+    if case in ("tile", "tmp"):
+        folder = root / ("tiles" if case == "tile" else "tmp")
+        if case == "tile":
+            folder = folder / "t000001"
+            folder.mkdir()
+        payload = folder / "payload.bin"
+        payload.write_bytes(b"never adopt or erase")
+    elif case == "linked_tiles":
+        (root / "tiles").rmdir()
+        target = tmp_path / "foreign"
+        target.mkdir()
+        try:
+            (root / "tiles").symlink_to(target, target_is_directory=True)
+        except OSError:
+            pytest.skip("directory symlinks unavailable")
+    elif case == "corrupt":
+        path.write_bytes(b"{}")
+        expected = tcp.TileCheckpointCorrupt
+    elif case == "missing_id":
+        del marker["run_id"], marker["marker_sha256"]
+        marker["marker_sha256"] = tcp._sha256_bytes(tcp._canonical_json(marker))
+        path.write_bytes(tcp._canonical_json(marker))
+    elif case == "write_failure":
+        real_write = tcp.zrs.atomic_write_bytes
+
+        def fail_marker(destination, *args, **kwargs):
+            if destination == path:
+                raise OSError("simulated failure before replacement")
+            return real_write(destination, *args, **kwargs)
+
+        monkeypatch.setattr(tcp.zrs, "atomic_write_bytes", fail_marker)
+        expected = OSError
+    before = path.read_bytes()
+    attempt = tcp.TileCheckpointStore(
+        root, run_id="current", policy=policy,
+        identity=identity("changed" if case == "different_source" else "original"),
+    )
+    with pytest.raises(expected):
+        attempt.open(restart_empty_unbound=case != "disabled")
+    assert attempt._lock is None and not attempt.restarted_empty_unbound
+    assert path.read_bytes() == before
+    if payload is not None:
+        assert payload.read_bytes() == b"never adopt or erase"
