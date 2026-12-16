@@ -1200,6 +1200,7 @@ class ExternalSpool:
         taper_px: float,
         taper_floor: float,
         halo_px: int,
+        progress_callback=None,
     ) -> TileSpool:
         """Prepare and spool ONE extended tile, frame by frame, exactly as RAM."""
         n = int(p1.n_frames)
@@ -1230,6 +1231,17 @@ class ExternalSpool:
                 else:
                     images[i] = frame
                     weights[i] = wrow
+                if progress_callback is not None:
+                    try:
+                        progress_callback({
+                            "phase": "write",
+                            "frame_current": int(i + 1),
+                            "frame_total": int(n),
+                            "frame_prepared": int(i + 1),
+                            "producers_effective": 1,
+                        })
+                    except Exception:  # noqa: BLE001 - telemetry never fails
+                        pass
             return session.publish()
         except OSError as exc:
             images = weights = None
@@ -4408,6 +4420,14 @@ def run_cell_prepare_once_external(
                     taper_px=taper_px,
                     taper_floor=taper_floor,
                     halo_px=halo,
+                    progress_callback=(
+                        (lambda fields, _ei=_extent_index: _live({
+                            **fields,
+                            "extent_current": _ei,
+                            "extent_total": extent_total,
+                        }))
+                        if progress_probe is not None else None
+                    ),
                 )
                 _extent_preps = n
                 _producer_runtime["prepared"] += n
@@ -5818,6 +5838,14 @@ def run_cell_streaming_external(
                     taper_px=taper_px,
                     taper_floor=taper_floor,
                     halo_px=halo,
+                    progress_callback=(
+                        (lambda fields, _ti=_tile_index: _live({
+                            **fields,
+                            "tile_current": _ti,
+                            "tile_total": _tile_total,
+                        }))
+                        if progress_probe is not None else None
+                    ),
                 )
             _phase_acc["write"] += time.perf_counter() - _tw
             sink_cp = (

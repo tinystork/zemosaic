@@ -80,6 +80,7 @@ import time
 from pathlib import Path
 
 LIVE_STATUS_SCHEMA = "zemosaic-zegrid-live-status-v1"
+LIVE_ACTIVITY_SCHEMA = "zemosaic-zegrid-live-activity-v1"
 LIVE_DIR_NAME = "zegrid-live-status"
 LIVE_FILE_SUFFIX = ".jsonl"
 
@@ -95,6 +96,8 @@ MAX_READ_BYTES_PER_POLL = 64 * 1024
 MAX_PARTIAL_BYTES = 8 * 1024
 #: Default period of the OBLIGATORY parent heartbeat line (independent of change).
 LIVE_HEARTBEAT_INTERVAL_S = 15.0
+#: UI activity structured emission coalescing bound (<= 2 updates/s).
+ACTIVITY_MIN_EMIT_INTERVAL_S = 0.5
 #: A transient unlink failure is retried at most this many times per segment...
 RETIRE_MAX_ATTEMPTS = 3
 #: ...and at most this much retirement work is done on one rotation.
@@ -179,11 +182,15 @@ class LiveTelemetryWriter:
                  min_interval_s: float = MIN_WRITE_INTERVAL_S,
                  max_segment_bytes: int = MAX_SEGMENT_BYTES,
                  max_segments: int = MAX_SEGMENTS,
+                 attempt_index: int | None = None,
                  clock=time.monotonic):
         self.path = Path(path)
         self.run_id = str(run_id)
         self.generation = int(generation)
         self.cell_id = str(cell_id)
+        self.attempt_index = (
+            None if attempt_index is None else int(attempt_index)
+        )
         self.pid = int(os.getpid())
         self.min_interval_s = float(min_interval_s)
         self.max_segment_bytes = max(256, int(max_segment_bytes))
@@ -212,6 +219,7 @@ class LiveTelemetryWriter:
         self._seg_bytes = 0
         self._last_progress_ts = 0.0
         self._last_progress_key = None
+        self._last_transition_key = None
         self._last_state_event = None
         self._last_progress_event = None
 
@@ -223,7 +231,7 @@ class LiveTelemetryWriter:
         )
 
     def _base(self, kind: str) -> dict:
-        return {
+        payload = {
             "schema": LIVE_STATUS_SCHEMA,
             "kind": str(kind),
             "run_id": self.run_id,
@@ -232,6 +240,9 @@ class LiveTelemetryWriter:
             "pid": self.pid,
             "t": time.time(),
         }
+        if self.attempt_index is not None:
+            payload["attempt"] = int(self.attempt_index)
+        return payload
 
     def _append_raw(self, payload: dict) -> bool:
         """Append ONE already-built payload to the CURRENT segment (no limits)."""
@@ -348,6 +359,8 @@ class LiveTelemetryWriter:
     def progress(self, phase: str, *, tile_current=None, tile_total=None,
                  block_current=None, block_total=None, elapsed_s=None,
                  frame_current=None, frame_total=None, frame_prepared=None,
+                 extent_current=None, extent_total=None,
+                 micro_block_current=None, micro_block_total=None,
                  bytes_reserved=None, bytes_peak=None,
                  producers_effective=None, force: bool = False) -> bool:
         """Write ONE coalesced progress sample (no image, no dtype, no array)."""
@@ -358,21 +371,83 @@ class LiveTelemetryWriter:
             None if tile_total is None else int(tile_total),
             None if block_current is None else int(block_current),
             None if block_total is None else int(block_total),
+            None if extent_current is None else int(extent_current),
+            None if extent_total is None else int(extent_total),
+            None if micro_block_current is None else int(micro_block_current),
+            None if micro_block_total is None else int(micro_block_total),
             None if frame_current is None else int(frame_current),
             None if frame_prepared is None else int(frame_prepared),
             None if bytes_reserved is None else int(bytes_reserved),
             None if bytes_peak is None else int(bytes_peak),
             None if producers_effective is None else int(producers_effective),
         )
-        if not force:
+        extent_current_i = (
+            None if extent_current is None else int(extent_current)
+        )
+        tile_current_i = (
+            None if tile_current is None else int(tile_current)
+        )
+        block_current_i = (
+            None if block_current is None else int(block_current)
+        )
+        frame_complete = bool(
+            frame_current is not None
+            and frame_total is not None
+            and int(frame_total) > 0
+            and int(frame_current) >= int(frame_total)
+        )
+        micro_complete = bool(
+            extent_current_i is not None
+            and micro_block_current is not None
+            and micro_block_total is not None
+            and int(micro_block_total) > 0
+            and int(micro_block_current) >= int(micro_block_total)
+        )
+        stream_block_complete = bool(
+            extent_current_i is None
+            and block_current_i is not None
+            and block_total is not None
+            and int(block_total) > 0
+            and block_current_i >= int(block_total)
+        )
+        transition_key = (
+            str(phase),
+            tile_current_i,
+            None if tile_total is None else int(tile_total),
+            extent_current_i,
+            None if extent_total is None else int(extent_total),
+            block_current_i if extent_current_i is not None else None,
+            (
+                None if block_total is None else int(block_total)
+            ) if extent_current_i is not None else None,
+            frame_complete,
+            micro_complete,
+            stream_block_complete,
+        )
+        transition = (
+            self._last_transition_key is None
+            or transition_key != self._last_transition_key
+        )
+        progress_counters_present = any(
+            value is not None
+            for value in (
+                frame_current,
+                frame_prepared,
+                micro_block_current,
+                micro_block_total,
+            )
+        )
+        # A bare force flag may finish a phase boundary (no counters), but can
+        # never bypass coalescing for per-frame/per-micro increments.
+        forced_boundary = bool(force) and not progress_counters_present
+        if not (transition or forced_boundary):
             if key == self._last_progress_key:
                 # Identical sample: never repeat it.
                 self.progress_suppressed += 1
                 return False
             if (now - self._last_progress_ts) < self.min_interval_s:
                 # Inside the coalescing window: the next sample after the window
-                # is written. Phase/tile/block transitions use force=True at
-                # their explicit boundaries, so nothing important is lost.
+                # is written.
                 self.progress_suppressed += 1
                 return False
         payload = self._base("PROGRESS")
@@ -381,6 +456,12 @@ class LiveTelemetryWriter:
             payload["tile"] = [int(tile_current), int(tile_total or 0)]
         if block_current is not None:
             payload["block"] = [int(block_current), int(block_total or 0)]
+        if extent_current is not None:
+            payload["extent_current"] = int(extent_current)
+            payload["extent_total"] = int(extent_total or 0)
+        if micro_block_current is not None:
+            payload["micro_block_current"] = int(micro_block_current)
+            payload["micro_block_total"] = int(micro_block_total or 0)
         if frame_current is not None:
             payload["frame"] = [int(frame_current), int(frame_total or 0)]
         if frame_current is not None:
@@ -397,10 +478,12 @@ class LiveTelemetryWriter:
             payload["producers_effective"] = int(producers_effective)
         if elapsed_s is not None:
             payload["elapsed_s"] = round(float(elapsed_s), 3)
+        payload["sample_seq"] = int(self.progress_written + 1)
         if not self._write(payload):
             return False
         self._last_progress_ts = now
         self._last_progress_key = key
+        self._last_transition_key = transition_key
         self._last_progress_event = payload
         self.progress_written += 1
         return True
@@ -491,6 +574,9 @@ class LiveCellStates:
                       frame_current=None, frame_total=None,
                       frame_prepared=None, bytes_reserved=None,
                       bytes_peak=None, producers_effective=None,
+                      extent_current=None, extent_total=None,
+                      micro_block_current=None, micro_block_total=None,
+                      attempt=None, sample_seq=None,
                       elapsed_s=None, observed_at=None) -> bool:
         """Attach the latest PROGRESS facts without changing the state.
 
@@ -506,8 +592,10 @@ class LiveCellStates:
         # and a sticky-fallback tile runs legacy with ONE producer).
         progress_keys = (
             "frame", "frame_current", "frame_total", "frame_prepared",
-            "bytes_reserved", "bytes_peak", "producers_effective",
+            "extent_current", "extent_total", "bytes_reserved", "bytes_peak",
+            "producers_effective",
         )
+        micro_keys = ("micro_block_current", "micro_block_total")
         with self._lock:
             current = self._states.get(cid)
             if current in (None, QUEUED, COMMITTED, FAILED, CANCELLED):
@@ -523,6 +611,8 @@ class LiveCellStates:
                     entry["block"] = None
                     for key in progress_keys:
                         entry.pop(key, None)
+                    for key in micro_keys:
+                        entry.pop(key, None)
                 entry["phase"] = new_phase
             tile_changed = False
             if tile_current is not None:
@@ -534,9 +624,32 @@ class LiveCellStates:
                     entry["block"] = None
                     for key in progress_keys:
                         entry.pop(key, None)
+                    for key in micro_keys:
+                        entry.pop(key, None)
                 entry["tile"] = new_tile
+            if extent_current is not None:
+                new_extent = (int(extent_current), int(extent_total or 0))
+                extent_changed = (
+                    entry.get("extent_current"),
+                    entry.get("extent_total"),
+                ) != new_extent
+                if extent_changed:
+                    entry["block"] = None
+                    for key in progress_keys:
+                        entry.pop(key, None)
+                    for key in micro_keys:
+                        entry.pop(key, None)
+                entry["extent_current"] = new_extent[0]
+                entry["extent_total"] = new_extent[1]
             if block_current is not None:
-                entry["block"] = [int(block_current), int(block_total or 0)]
+                new_block = [int(block_current), int(block_total or 0)]
+                if entry.get("block") != new_block:
+                    for key in micro_keys:
+                        entry.pop(key, None)
+                entry["block"] = new_block
+            if micro_block_current is not None:
+                entry["micro_block_current"] = int(micro_block_current)
+                entry["micro_block_total"] = int(micro_block_total or 0)
             if frame_current is not None:
                 entry["frame"] = [int(frame_current), int(frame_total or 0)]
                 entry["frame_current"] = int(frame_current)
@@ -550,6 +663,16 @@ class LiveCellStates:
                 entry["bytes_peak"] = int(bytes_peak)
             if producers_effective is not None:
                 entry["producers_effective"] = int(producers_effective)
+            if attempt is not None:
+                try:
+                    entry["attempt"] = int(attempt)
+                except (TypeError, ValueError):
+                    pass
+            if sample_seq is not None:
+                try:
+                    entry["sample_seq"] = int(sample_seq)
+                except (TypeError, ValueError):
+                    pass
             if elapsed_s is not None:
                 entry["elapsed_s"] = float(elapsed_s)
             if observed_at is not None:
@@ -950,10 +1073,84 @@ def apply_events(states: LiveCellStates, events: dict, *, now=None) -> list[dict
                 bytes_reserved=event.get("bytes_reserved"),
                 bytes_peak=event.get("bytes_peak"),
                 producers_effective=event.get("producers_effective"),
+                extent_current=event.get("extent_current"),
+                extent_total=event.get("extent_total"),
+                micro_block_current=event.get("micro_block_current"),
+                micro_block_total=event.get("micro_block_total"),
+                attempt=event.get("attempt"),
+                sample_seq=event.get("sample_seq"),
                 elapsed_s=event.get("elapsed_s"),
                 observed_at=stamp,
             )
     return changed
+
+
+def activity_row_from_progress(
+    fields: dict,
+    *,
+    generation,
+    attempt=None,
+    sample_seq=None,
+    observed_age_s: float = 0.0,
+) -> dict:
+    """Normalize one plain progress-fields mapping into an activity row.
+
+    Display-only helper shared by the worker-side direct structured emitter so
+    Qt receives the same row representation as the parent snapshot. It copies
+    plain scalars only and never raises for malformed optional fields.
+    """
+    def _int_or_none(value):
+        if value is None:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _pair(current_key, total_key):
+        cur = _int_or_none(fields.get(current_key))
+        if cur is None:
+            return None
+        return [cur, _int_or_none(fields.get(total_key)) or 0]
+
+    row = {
+        "cell_id": str(fields.get("cell_id") or ""),
+        "state": RUNNING,
+        "generation": _int_or_none(generation),
+        "observed_age_s": float(observed_age_s),
+    }
+    phase = fields.get("phase")
+    if phase:
+        row["phase"] = str(phase)
+    for name, current_key, total_key in (
+        ("tile", "tile_current", "tile_total"),
+        ("block", "block_current", "block_total"),
+        ("frame", "frame_current", "frame_total"),
+    ):
+        pair = _pair(current_key, total_key)
+        if pair is not None:
+            row[name] = pair
+    for key in (
+        "frame_current", "frame_total", "frame_prepared",
+        "extent_current", "extent_total",
+        "micro_block_current", "micro_block_total",
+        "bytes_reserved", "bytes_peak", "producers_effective",
+    ):
+        value = _int_or_none(fields.get(key))
+        if value is not None:
+            row[key] = value
+    elapsed = fields.get("elapsed_s")
+    if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+        row["elapsed_s"] = float(elapsed)
+    if attempt is not None:
+        attempt_int = _int_or_none(attempt)
+        if attempt_int is not None:
+            row["attempt"] = attempt_int
+    if sample_seq is not None:
+        seq_int = _int_or_none(sample_seq)
+        if seq_int is not None:
+            row["sample_seq"] = seq_int
+    return row
 
 
 # ---------------------------------------------------------------------------
@@ -978,12 +1175,14 @@ class LiveReporter:
 
     def __init__(self, states: LiveCellStates, reader: LiveTelemetryReader | None,
                  *, emit_line, gui_emit=None,
+                 activity_emit=None,
                  interval_s: float = LIVE_HEARTBEAT_INTERVAL_S,
                  generation: int = 0, clock=time.monotonic):
         self.states = states
         self.reader = reader
         self.emit_line = emit_line
         self.gui_emit = gui_emit
+        self.activity_emit = activity_emit
         self.interval_s = float(interval_s)
         self.generation = int(generation)
         self._clock = clock
@@ -991,10 +1190,12 @@ class LiveReporter:
         self._last_line = None
         self._last_signature = None
         self._last_emit_ts = None
+        self._last_activity_emit_ts = None
         self._last_rows: dict[str, tuple] = {}
         self.heartbeats = 0
         self.detail_lines = 0
         self.samples = 0
+        self.activity_emits = 0
 
     def retarget(self, *, generation) -> None:
         with self._lock:
@@ -1069,8 +1270,16 @@ class LiveReporter:
                         row.get("phase"),
                         tuple(row.get("tile") or ()),
                         tuple(row.get("block") or ()),
+                        row.get("extent_current"),
+                        row.get("extent_total"),
+                        row.get("micro_block_current"),
+                        row.get("micro_block_total"),
                         tuple(row.get("frame") or ()),
+                        row.get("frame_current"),
+                        row.get("frame_total"),
                         row.get("frame_prepared"),
+                        row.get("attempt"),
+                        row.get("sample_seq"),
                         row.get("bytes_reserved"),
                         row.get("bytes_peak"),
                         row.get("producers_effective"),
@@ -1080,6 +1289,42 @@ class LiveReporter:
                     self._last_rows[cid] = key
                     self._emit(live_cell_line(row), deliver_gui=deliver_gui)
                     self.detail_lines += 1
+                if (
+                    deliver_gui
+                    and self.activity_emit is not None
+                    and (
+                        force
+                        or self._last_activity_emit_ts is None
+                        or (now - float(self._last_activity_emit_ts))
+                        >= ACTIVITY_MIN_EMIT_INTERVAL_S
+                    )
+                ):
+                    active_rows = [
+                        {
+                            **dict(row),
+                            "generation": int(self.generation),
+                        }
+                        for row in (snapshot.get("rows") or ())
+                        if str(row.get("state")) == RUNNING
+                    ]
+                    activity = {
+                        "schema": LIVE_ACTIVITY_SCHEMA,
+                        "kind": "activity" if active_rows else "clear",
+                        "snapshot": True,
+                        "generation": int(self.generation),
+                        "active_count": int(len(active_rows)),
+                        "cells": active_rows,
+                        "last_observation_age_s": snapshot.get(
+                            "last_observation_age_s"
+                        ),
+                        "emitted_mono": float(now),
+                    }
+                    self._last_activity_emit_ts = now
+                    try:
+                        self.activity_emit(activity)
+                    except Exception:  # noqa: BLE001 - telemetry only
+                        pass
+                    self.activity_emits += 1
                 return emitted
             except Exception:  # noqa: BLE001 - telemetry is never fatal
                 return False

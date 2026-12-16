@@ -77,6 +77,7 @@ from astropy.wcs.utils import pixel_to_pixel
 
 from . import eta_service as zeta
 from . import progress_contract as zprogress
+from . import zegrid_weighted_progress as zpw
 from . import zemosaic_config as zconf
 from . import zemosaic_stack_plan as _stack_plan
 from .zegrid_halo import (
@@ -6507,6 +6508,31 @@ def _fmt_admission_mib(value):
     return f"{int(value) / 2**20:.1f} MiB"
 
 
+def _zegrid_credit_validated_progress(*, durable_store, committed,
+                                     receipt, already_credited):
+    """Whether ONE cell reception may advance the stack progress counter.
+
+    Display/observability only. Durable mode credits ONLY a unique, validated
+    (COMPLETE or EMPTY_VALIDATED) cell after a verified durable commit;
+    COMPUTED/COMMITTING, duplicates, failed/obsolete attempts never credit.
+    Non-durable mode keeps the historical in-memory acceptance semantics.
+    """
+    if already_credited:
+        return False
+    status = str(getattr(receipt, "status", "") or "")
+    accepted = bool(getattr(receipt, "accepted", True))
+    idempotent = bool(getattr(receipt, "idempotent", False))
+    if durable_store:
+        return bool(
+            committed
+            and accepted
+            and not idempotent
+            and status
+            in (zrr.STATUS_COMPLETE, zrr.STATUS_EMPTY_VALIDATED)
+        )
+    return bool(accepted and not idempotent)
+
+
 def _resume_stack_accounting(resume_plan):
     """R3: the RUN-level progress accounting of a resumed stacking phase.
 
@@ -7255,6 +7281,141 @@ _STACK_LIVE_TELEMETRY = None
 #: coalescing/rate-limit state survives the cache -> write -> reduce -> finalize
 #: phases of the same cell. Bounded by the wave's own cell count.
 _STACK_LIVE_WRITERS: dict = {}
+#: Optional parent-side direct structured-activity emitter. Set ONLY in the
+#: process that owns the wave execution and consumes the worker queue callback;
+#: never transported to child processes (pid-guarded at emission).
+_STACK_LIVE_ACTIVITY_EMITTER = None
+_STACK_LIVE_ACTIVITY_PID = None
+#: Global structured-activity throttle shared by direct and reporter paths.
+_LIVE_ACTIVITY_MIN_INTERVAL_S = 0.5
+_STACK_LIVE_ACTIVITY_THROTTLE = {
+    "pid": None,
+    "owner_id": None,
+    "last_ts": None,
+    "direct_identities": {},
+    "snapshot_identity": None,
+}
+
+
+def _reset_live_activity_throttle() -> None:
+    _STACK_LIVE_ACTIVITY_THROTTLE.update({
+        "pid": None,
+        "owner_id": None,
+        "last_ts": None,
+        "direct_identities": {},
+        "snapshot_identity": None,
+    })
+
+
+def _activity_row_throttle_identity(row) -> tuple:
+    """True-transition identity for ONE activity row (never per-frame)."""
+    def _int(value):
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _pair(value):
+        if not isinstance(value, (list, tuple)) or len(value) < 2:
+            return None
+        a, b = _int(value[0]), _int(value[1])
+        if a is None or b is None:
+            return None
+        return (a, b)
+
+    phase = str(row.get("phase") or "")
+    tile = _pair(row.get("tile"))
+    block = _pair(row.get("block"))
+    ext_cur = _int(row.get("extent_current"))
+    ext_tot = _int(row.get("extent_total"))
+    micro_cur = _int(row.get("micro_block_current"))
+    micro_tot = _int(row.get("micro_block_total"))
+    frame_cur = _int(row.get("frame_current"))
+    frame_tot = _int(row.get("frame_total"))
+    frame_complete = bool(
+        frame_cur is not None and frame_tot is not None
+        and frame_tot > 0 and frame_cur >= frame_tot
+    )
+    micro_complete = bool(
+        ext_cur is not None and micro_cur is not None and micro_tot is not None
+        and micro_tot > 0 and micro_cur >= micro_tot
+    )
+    stream_block_complete = bool(
+        ext_cur is None and block is not None and block[1] > 0
+        and block[0] >= block[1]
+    )
+    return (
+        phase,
+        tile,
+        block if ext_cur is not None else None,
+        ext_cur,
+        ext_tot,
+        frame_complete,
+        micro_complete,
+        stream_block_complete,
+        _int(row.get("generation")),
+        _int(row.get("attempt")),
+    )
+
+
+def _live_activity_throttle_allow(payload, *, now, owner_id) -> bool:
+    """Global activity bound: <=2/s outside true transitions."""
+    state = _STACK_LIVE_ACTIVITY_THROTTLE
+    if (
+        state.get("pid") != os.getpid()
+        or state.get("owner_id") != owner_id
+        or (
+            state.get("last_ts") is not None
+            and float(now) < float(state["last_ts"])
+        )
+    ):
+        _reset_live_activity_throttle()
+        state["pid"] = os.getpid()
+        state["owner_id"] = owner_id
+    kind = str(payload.get("kind") or "activity").lower()
+    snapshot = bool(payload.get("snapshot", True))
+    cells = payload.get("cells")
+    if not isinstance(cells, list):
+        cells = []
+    transition = False
+    if kind == "clear" or payload.get("clear") is True or not cells:
+        transition = True
+    elif snapshot:
+        identities = {}
+        for row in cells:
+            if not isinstance(row, dict):
+                continue
+            cid = str(row.get("cell_id") or "")
+            if cid:
+                identities[cid] = _activity_row_throttle_identity(row)
+        key = tuple(sorted(identities.items()))
+        previous = state.get("snapshot_identity")
+        state["snapshot_identity"] = key
+        transition = previous is None or key != previous
+    else:
+        direct = state.setdefault("direct_identities", {})
+        for row in cells:
+            if not isinstance(row, dict):
+                continue
+            cid = str(row.get("cell_id") or "")
+            if not cid:
+                continue
+            identity = _activity_row_throttle_identity(row)
+            previous = direct.get(cid)
+            if previous is None or previous != identity:
+                transition = True
+            direct[cid] = identity
+    last_ts = state.get("last_ts")
+    if (
+        transition
+        or last_ts is None
+        or (float(now) - float(last_ts)) >= _LIVE_ACTIVITY_MIN_INTERVAL_S
+    ):
+        state["last_ts"] = float(now)
+        return True
+    return False
 
 
 def _live_writer_for(cell_id):
@@ -7275,6 +7436,7 @@ def _live_writer_for(cell_id):
                     cfg.get("interval_s", zcs.MIN_WRITE_INTERVAL_S)
                     or zcs.MIN_WRITE_INTERVAL_S
                 ),
+                attempt_index=cfg.get("attempt_index"),
             )
         except Exception:  # noqa: BLE001 - telemetry must never fail a cell
             return None
@@ -7293,7 +7455,7 @@ def _live_progress(fields) -> None:
     if writer is None:
         return
     try:
-        writer.progress(
+        wrote = writer.progress(
             fields.get("phase") or "phase",
             tile_current=fields.get("tile_current"),
             tile_total=fields.get("tile_total"),
@@ -7302,12 +7464,46 @@ def _live_progress(fields) -> None:
             frame_current=fields.get("frame_current"),
             frame_total=fields.get("frame_total"),
             frame_prepared=fields.get("frame_prepared"),
+            extent_current=fields.get("extent_current"),
+            extent_total=fields.get("extent_total"),
+            micro_block_current=fields.get("micro_block_current"),
+            micro_block_total=fields.get("micro_block_total"),
             bytes_reserved=fields.get("bytes_reserved"),
             bytes_peak=fields.get("bytes_peak"),
             producers_effective=fields.get("producers_effective"),
             elapsed_s=fields.get("elapsed_s"),
             force=bool(fields.get("force")),
         )
+        if wrote:
+            emitter = _STACK_LIVE_ACTIVITY_EMITTER
+            if emitter is not None and _STACK_LIVE_ACTIVITY_PID == os.getpid():
+                write_now = time.monotonic()
+                try:
+                    write_now = float(writer._clock())
+                except Exception:
+                    pass
+                row = zcs.activity_row_from_progress(
+                    dict(fields),
+                    generation=writer.generation,
+                    attempt=writer.attempt_index,
+                    sample_seq=int(writer.progress_written),
+                    observed_age_s=0.0,
+                )
+                payload = {
+                    "schema": zcs.LIVE_ACTIVITY_SCHEMA,
+                    "kind": "activity",
+                    "snapshot": False,
+                    "generation": int(writer.generation),
+                    "active_count": 1,
+                    "cells": [row],
+                    "emitted_mono": float(write_now),
+                }
+                if getattr(emitter, "_zegrid_activity_forwarder", False):
+                    emitter(payload)
+                elif _live_activity_throttle_allow(
+                    payload, now=write_now, owner_id=id(emitter)
+                ):
+                    emitter(payload)
     except Exception:  # noqa: BLE001 - telemetry must never fail a cell
         pass
 
@@ -24487,6 +24683,15 @@ def _run_single(
     _resume_boot = None
     _resume_plan = None
     _resume_pending_ids = None
+    # P3: measured-once verification time of a restored/imported gauge (display
+    # only; never a scientific or historical-ETA input).
+    _gauge_restore_verify_s = None
+    _gauge_import_verify_s = None
+    # P3 contract gating: only an ACTIVE admitted path emits nominative
+    # workloads, sparse bases and validated cell-ID commits. Non-ACTIVE paths
+    # (legacy _run_cell_batch without a result consumer) explicitly disable P3
+    # before the stack so the GUI keeps the legacy aggregator.
+    _p3_contract_path = False
     # ZM-RESUME-COMPLETE-GPU-RERUN: an explicit COMPLETE, non-finalized durable
     # resume replay. Set ONLY by the resume plan when every expected cell is
     # already committed and no verified publication exists yet; it selects the
@@ -24622,7 +24827,11 @@ def _run_single(
             # missing or mismatched artifact is an explicit refusal. There is
             # deliberately no fallback to compute_global_gauge here.
             try:
+                _restore_t0 = time.monotonic()
                 _resume_gauge = _resume_boot.restore_gauge()
+                _gauge_restore_verify_s = max(
+                    0.0, time.monotonic() - _restore_t0
+                )
                 _resume_geometry = _resume_boot.restore_geometry()
                 # restore_gauge() verified the artifact identity, self-digest
                 # and gauge_sha256 before returning. Only THAT object may
@@ -24854,6 +25063,46 @@ def _run_single(
     def _emit_live(msg, lvl="INFO"):
         _emit(msg, lvl=lvl, callback=progress_callback)
 
+    def _emit_live_activity(payload) -> None:
+        """Publish ONE structured intra-cell activity payload (display only)."""
+        if progress_callback is None or not isinstance(payload, dict):
+            return
+        raw_now = payload.get("emitted_mono")
+        throttle_now = (
+            float(raw_now)
+            if isinstance(raw_now, (int, float))
+            and not isinstance(raw_now, bool)
+            else time.monotonic()
+        )
+        if not _live_activity_throttle_allow(
+            payload, now=throttle_now, owner_id=id(_emit_live_activity)
+        ):
+            return
+        try:
+            progress_callback(
+                "ZEGRID_LIVE_ACTIVITY", None, "INFO", **dict(payload)
+            )
+        except Exception:
+            pass
+    _emit_live_activity._zegrid_activity_forwarder = True
+
+    def _emit_progress_fact(payload) -> None:
+        """Publish ONE structured P3 progress fact (display only, additive)."""
+        if progress_callback is None or not isinstance(payload, dict):
+            return
+        try:
+            fact = dict(payload)
+            fact.setdefault("schema", zpw.P3_SCHEMA)
+            progress_callback(
+                "ZEGRID_PROGRESS_FACT", None, "INFO", **fact
+            )
+        except Exception:
+            pass
+
+    # P3: from the start of the run the GUI knows the global estimate is
+    # pending; it must not accumulate the legacy fixed plan then cap at 45.
+    _emit_progress_fact({"kind": "run_start"})
+
     if _gauge_counts_decoupling:
         _emit_live(
             "ZeGrid: gauge counts/pairs decoupling ENABLED — the ACTIVE planner "
@@ -24941,8 +25190,6 @@ def _run_single(
                     )
             except Exception:  # noqa: BLE001 - observer never fatal
                 pass
-        if telemetry is None:
-            return
         try:
             if phase_name is not None:
                 _telemetry_state["phase_name"] = str(phase_name)
@@ -24952,6 +25199,11 @@ def _run_single(
                 _telemetry_state["tiles_done"] = int(tiles_done)
             if tiles_total is not None:
                 _telemetry_state["tiles_total"] = int(tiles_total)
+        except Exception:
+            pass
+        if telemetry is None:
+            return
+        try:
             ctx = {
                 "phase_name": _telemetry_state["phase_name"],
                 "phase_index": int(_telemetry_state["phase_index"]),
@@ -25147,6 +25399,7 @@ def _run_single(
                 _requested_cell_gauge_mode
             )
         try:
+            _import_verify_t0 = time.monotonic()
             # FAIL-FAST (ZM-ZEGRID-GAUGE-IMPORT-FAILFAST): every cheap contract
             # is verified BEFORE any frame is read. The whole corpus is hashed
             # only when this passes; the full import below stays the authority
@@ -25180,6 +25433,9 @@ def _run_single(
                     expected_science_params=_gauge_import_params,
                     expected_mode=_requested_cell_gauge_mode,
                 )
+            )
+            _gauge_import_verify_s = max(
+                0.0, time.monotonic() - _import_verify_t0
             )
         except Exception as _import_exc:
             _emit(
@@ -26928,6 +27184,26 @@ def _run_single(
     elif _gauge_counts_workers is not None:
         _gauge_counts_workers = int(_gauge_counts_workers)
     _gauge_rep = _reporter()
+    # P3: publish the honest gauge mode BEFORE the gauge stage events. Imported
+    # / restored gauges never execute computation; their verification was
+    # measured once. Display/observability only.
+    try:
+        if _gauge_import_provenance is not None:
+            _p3_gauge_mode = "imported"
+            _p3_gauge_verify_s = _gauge_import_verify_s
+        elif _resume_gauge is not None and _resume_gauge_restored:
+            _p3_gauge_mode = "restored"
+            _p3_gauge_verify_s = _gauge_restore_verify_s
+        else:
+            _p3_gauge_mode = "computed"
+            _p3_gauge_verify_s = None
+        _emit_progress_fact({
+            "kind": "gauge",
+            "mode": _p3_gauge_mode,
+            "verification_seconds": _p3_gauge_verify_s,
+        })
+    except Exception:
+        pass
     # rework-1 (M1): the gauge phase spans TWO sub-passes (counts N + pairs N-1),
     # so the honest phase total is 2N-1 and progress is CUMULATIVE across them.
     _gauge_rep.start("gauge", total=2 * len(descs) - 1, unit="frame-ops")
@@ -26970,6 +27246,9 @@ def _run_single(
         if _gauge_import_provenance is not None:
             gauge_diagnostics["import"] = dict(_gauge_import_provenance)
         _gauge_rep.end(throughput=0.0)
+        _telemetry_stats(
+            phase_name="Gauge", phase_index=2, tiles_done=0, tiles_total=nx * ny,
+        )
         if _gauge_import_provenance is not None:
             _emit(
                 "ZeGrid: global photometric gauge IMPORTED from the verified "
@@ -27620,6 +27899,21 @@ def _run_single(
     cpu_fallback_tasks = _final.cpu_fallback_tasks
     cache_build_workers = int(_final.cache_build_workers)
     total_cells = int(nx * ny)
+    # P3 explicit contract gate BEFORE the stack. The ETA workload note is
+    # isolated in its own try and runs FIRST (context before P3 fact), so a P3
+    # helper exception can never short-circuit the ETA tracker and the GUI can
+    # select comparable costs before publishing its first global percent.
+    _p3_contract_path = bool(
+        scheduler_mode == zsched.MODE_ACTIVE
+        and (
+            _r55_active_gpu_decision is not None
+            or _r55_active_decision is not None
+        )
+    )
+    _emit_progress_fact({
+        "kind": "contract",
+        "available": bool(_p3_contract_path),
+    })
     # ZM-ETA-INTEGRITY-R32 rework-1: cell count AND the measured per-cell stack
     # work are known now (membership/patch areas). The tracker reselects and
     # republishes; no prior is scaled by item counts alone.
@@ -27630,6 +27924,21 @@ def _run_single(
         )
     except Exception:
         pass
+    if _p3_contract_path:
+        try:
+            _p3_workload_payload = zpw.build_stack_workload_from_ctxs(
+                cell_ctxs
+            )
+        except Exception:
+            _p3_workload_payload = None
+        if _p3_workload_payload is not None:
+            try:
+                _emit_progress_fact({
+                    "kind": "workload",
+                    **_p3_workload_payload,
+                })
+            except Exception:
+                pass
 
     # ZM-ZEGRID-R37-D: the capture seam only exists on the per_cell path (the only
     # point where complete pre-offset/pre-feather CellPatches coexist). Fail LOUDLY
@@ -27764,18 +28073,35 @@ def _run_single(
     # COMPLETE messages keep carrying the run-level coverage.
     _stack_phase_state = {"opened": False}
 
-    def _stack_phase_open():
-        if _stack_phase_state["opened"] or _resume_complete_replay:
-            return
-        _stack_phase_state["opened"] = True
-        _stack_rep.start("per_cell_stack", total=total_cells, unit="cells")
-
     # ZM-ZEGRID-ACTIVE-RESUME-PARITY r3: RUN-level progress accounting.
     # ``offset`` = cells already committed when this process started (0 for a
     # fresh run); every per-cell report adds it so the displayed counter is the
     # RUN's progress over the FROZEN expected set. ``item=`` always names the
     # cell actually being processed (the executed list), never a plan index.
-    _stack_progress = {"offset": 0, "pending": None}
+    _stack_progress = {
+        "offset": 0,
+        "pending": None,
+        "last_done": None,
+        "telemetry_done": None,
+    }
+
+    def _stack_phase_open():
+        if _stack_phase_state["opened"] or _resume_complete_replay:
+            return
+        _stack_phase_state["opened"] = True
+        _stack_rep.start("per_cell_stack", total=total_cells, unit="cells")
+        # P1: the telemetry source state follows the canonical stack opening
+        # (and the resume base) instead of keeping a stale Layout/Gauge sample.
+        try:
+            _stack_progress["telemetry_done"] = int(_stack_progress["offset"])
+            _telemetry_stats(
+                phase_name="Per-cell stacking",
+                phase_index=3,
+                tiles_done=int(_stack_progress["offset"]),
+                tiles_total=int(total_cells),
+            )
+        except Exception:
+            pass
 
     def _stack_report(processed, cid, *, force=False):
         # A COMPLETE durable replay executed zero stacks: no progress sample of
@@ -27787,18 +28113,22 @@ def _run_single(
             _done = int(_stack_progress["offset"]) + int(processed)
             _stack_progress["last_done"] = _done
             _stack_rep.progress(_done, item_id=cid, force=force)
+            # P1: keep RAM/GPU stats' phase/tiles state aligned with validated
+            # canonical progress (monotonic within the stack phase). The
+            # periodic cadence still coalesces actual STATS_UPDATE emissions.
+            _prev = _stack_progress.get("telemetry_done")
+            if _prev is None or int(_done) >= int(_prev):
+                _stack_progress["telemetry_done"] = int(_done)
+                _telemetry_stats(
+                    tiles_done=int(_done),
+                    tiles_total=int(total_cells),
+                )
         except Exception:
             pass
 
     def _gpu_unit_progress(done: int, cid: str | None) -> None:
         """Authoritative ACTIVE-GPU cell completion (actual cid, live)."""
         _stack_report(done, cid)
-        _telemetry_stats(
-            phase_name="Per-cell stacking",
-            phase_index=3,
-            tiles_done=int(_stack_progress["offset"]) + int(done),
-            tiles_total=int(total_cells),
-        )
     # ------------------------------------------------------------------
     # ZM-ZEGRID-R41-B — the FINAL admitted bundle is the ONLY source for the
     # tasks / executor / diagnostics / log / manifest (no second plan, no stale
@@ -28844,10 +29174,17 @@ def _run_single(
         # truth as before, reported at reception instead of at wave end).
         # Counting is by UNIQUE cell_id: out-of-order commits and a resumed
         # sparse set can never fabricate a contiguous-prefix count.
-        if committed or (not durable_store and not receipt.idempotent):
-            if cid not in progress["committed"]:
-                progress["committed"].add(cid)
-                _stack_report(len(progress["committed"]), cid)
+        if _zegrid_credit_validated_progress(
+            durable_store=bool(durable_store),
+            committed=bool(committed),
+            receipt=receipt,
+            already_credited=cid in progress["committed"],
+        ):
+            progress["committed"].add(cid)
+            _stack_report(len(progress["committed"]), cid)
+            # P3: unique validated TRUE cell ID (display only; never an offset).
+            if _p3_contract_path:
+                _emit_progress_fact({"kind": "commit", "cell_id": str(cid)})
         return {
             "receipt": True,
             "cell_id": cid,
@@ -29083,42 +29420,53 @@ def _run_single(
         _owner_thread = threading.current_thread()
 
         _hb = _heartbeat_composed if (heartbeat is not None or live_tick is not None) else None
+        global _STACK_LIVE_ACTIVITY_EMITTER, _STACK_LIVE_ACTIVITY_PID
+        _prev_activity_emitter = _STACK_LIVE_ACTIVITY_EMITTER
+        _prev_activity_pid = _STACK_LIVE_ACTIVITY_PID
+        if live_telemetry is not None:
+            _reset_live_activity_throttle()
+            _STACK_LIVE_ACTIVITY_EMITTER = _emit_live_activity
+            _STACK_LIVE_ACTIVITY_PID = os.getpid()
         try:
-            if _res_list is not None:
-                _res = zpar.pmap_reserved(
-                    _stack_cell, _tasks, _res_list,
-                    shared_bytes=_dispatch_shared,
-                    decision_budget_bytes=_dispatch_budget,
-                    workers=_dispatch_cap,
-                    cell_ids=[str(t[0].cell_id) for t in _tasks],
-                    progress_callback=_progress, emit=_emit_live, meta=_meta,
-                    initializer=_initializer,
-                    initargs=_initargs,
-                    serial_fallback=not gpu_attempt,
-                    heartbeat=_hb,
-                    heartbeat_interval_s=heartbeat_interval_s,
-                    consume=consume,
-                    state_cb=_state_cb if (state_registry is not None or _life is not None) else None,
-                    on_fatal=on_fatal or _on_fatal,
+            try:
+                if _res_list is not None:
+                    _res = zpar.pmap_reserved(
+                        _stack_cell, _tasks, _res_list,
+                        shared_bytes=_dispatch_shared,
+                        decision_budget_bytes=_dispatch_budget,
+                        workers=_dispatch_cap,
+                        cell_ids=[str(t[0].cell_id) for t in _tasks],
+                        progress_callback=_progress, emit=_emit_live, meta=_meta,
+                        initializer=_initializer,
+                        initargs=_initargs,
+                        serial_fallback=not gpu_attempt,
+                        heartbeat=_hb,
+                        heartbeat_interval_s=heartbeat_interval_s,
+                        consume=consume,
+                        state_cb=_state_cb if (state_registry is not None or _life is not None) else None,
+                        on_fatal=on_fatal or _on_fatal,
+                    )
+                else:
+                    _res = zpar.pmap(
+                        _stack_cell, _tasks, workers=_workers,
+                        progress_callback=_progress, emit=_emit_live, meta=_meta,
+                        initializer=_initializer,
+                        initargs=_initargs,
+                        serial_fallback=not gpu_attempt,
+                        heartbeat=_hb,
+                        heartbeat_interval_s=heartbeat_interval_s,
+                        consume=consume,
+                        state_cb=_state_cb if (state_registry is not None or _life is not None) else None,
+                        on_fatal=on_fatal or _on_fatal,
+                    )
+            except Exception as _batch_exc:
+                _quarantine_payload_failure(
+                    _batch_exc, input_folder, progress_callback, phase="cell cache"
                 )
-            else:
-                _res = zpar.pmap(
-                    _stack_cell, _tasks, workers=_workers,
-                    progress_callback=_progress, emit=_emit_live, meta=_meta,
-                    initializer=_initializer,
-                    initargs=_initargs,
-                    serial_fallback=not gpu_attempt,
-                    heartbeat=_hb,
-                    heartbeat_interval_s=heartbeat_interval_s,
-                    consume=consume,
-                    state_cb=_state_cb if (state_registry is not None or _life is not None) else None,
-                    on_fatal=on_fatal or _on_fatal,
-                )
-        except Exception as _batch_exc:
-            _quarantine_payload_failure(
-                _batch_exc, input_folder, progress_callback, phase="cell cache"
-            )
-            raise
+                raise
+        finally:
+            _STACK_LIVE_ACTIVITY_EMITTER = _prev_activity_emitter
+            _STACK_LIVE_ACTIVITY_PID = _prev_activity_pid
         if _life is not None and emit_done:
             for _r in _res or ():
                 try:
@@ -29258,6 +29606,7 @@ def _run_single(
                 _live_reader,
                 emit_line=_lifecycle_log,
                 gui_emit=_emit_live,
+                activity_emit=_emit_live_activity,
                 interval_s=_live_heartbeat_s,
             )
             if _live_enabled
@@ -30121,6 +30470,7 @@ def _run_single(
                     "dir": str(_live_dir),
                     "run_id": _live_run_id,
                     "generation": int(wave_generation),
+                    "attempt_index": int(wave_index),
                     "interval_s": float(_live_interval_s),
                 }
                 if _live_enabled else None
@@ -31225,21 +31575,37 @@ def _run_single(
             # ZM-ZEGRID-COMMIT-INTEGRITY r1: acceptance is NOT durability. The
             # GPU consumer must commit + verify + release BEFORE the unit is
             # reported as done (the CPU wave loop already did this).
+            durable_store = bool(
+                _store_state.get("store") is not None
+                and _store_state.get("publishing")
+                and _store_state.get("degraded_reason") is None
+            )
+            committed_unit = False
             if not receipt.idempotent:
-                _gpu_durable_commit(
+                committed_unit = bool(_gpu_durable_commit(
                     _store_state,
                     result_registry,
                     cid,
                     receipt,
                     plan_generation=int(gpu_dispatch_generation),
                     backend=str((result or {}).get("backend_used") or "gpu"),
-                )
-                _unit_progress["done"] += 1
+                ))
             else:
                 _store_g = _store_state.get("store")
                 if _store_g is not None and _store_state.get("publishing"):
                     _store_g.require_commit(cid, receipt.attempt_id)
-            if unit_progress is not None:
+            credited = _zegrid_credit_validated_progress(
+                durable_store=durable_store,
+                committed=committed_unit,
+                receipt=receipt,
+                already_credited=False,
+            )
+            if credited:
+                _unit_progress["done"] += 1
+            if credited and _p3_contract_path:
+                # P3: unique validated TRUE cell ID (display only).
+                _emit_progress_fact({"kind": "commit", "cell_id": str(cid)})
+            if credited and unit_progress is not None:
                 try:
                     unit_progress(int(_unit_progress["done"]), cid)
                 except Exception:
@@ -35040,6 +35406,17 @@ def _run_single(
             )
             raise
         _resume_pending_ids = set(_resume_plan["pending"])
+        # P3: exact sparse resume base by TRUE cell IDs (never an offset/prefix).
+        if _p3_contract_path:
+            _emit_progress_fact({
+                "kind": "validated_base",
+                "cell_ids": [
+                    str(_cid)
+                    for _cid in (
+                        _resume_plan.get("completed_cell_ids") or []
+                    )
+                ],
+            })
         _resume_runtime.update(
             pending_cells=int(_resume_plan["pending_count"]),
             completed_cells=int(
@@ -36619,11 +36996,14 @@ def _run_single(
             },
         )
     else:
+        _run_done = _stack_progress.get("last_done")
+        if _run_done is None:
+            _run_done = int(_stack_progress["offset"]) + _current_stack_units
         _telemetry_stats(
             phase_name="Per-cell stacking",
             phase_index=3,
-            tiles_done=_current_stack_units,
-            tiles_total=_current_stack_units,
+            tiles_done=int(_run_done),
+            tiles_total=int(total_cells),
             extra={
                 **_telemetry_extra,
                 "historical_restored_cells": int(len(_restored_records)),

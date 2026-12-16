@@ -78,6 +78,7 @@ from typing import Any, Dict, Iterable, List, MutableMapping, Optional, Sequence
 from ._resources import resource_path_optional
 from . import progress_contract as zprogress
 from . import eta_service as zeta
+from . import zegrid_weighted_progress as zpw
 from .zegrid_halo import ZEGRID_HALO_DEFAULT_PX
 from .zegrid_halo import (
     ZEGRID_HALO_ALLOWED_PX,
@@ -185,6 +186,8 @@ except Exception:  # pragma: no cover - fallback when utils missing
             return False
 
 CPU_HELPER_OVERRIDE_TTL = 5.0
+#: Intra-cell activity older than this is shown as "no progress observed".
+ZEGRID_ACTIVITY_STALE_S = 30.0
 
 try:
     from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, QByteArray
@@ -550,6 +553,21 @@ class _FallbackLocalizer:
         self.language_code = language_code
 
 
+class _ListenerCycleEnvelope:
+    """Source-stamped payload emitted by one listener/controller cycle.
+
+    The cycle id is captured when the listener is created and travels with the
+    queued Qt signal, so delayed delivery can never be mistaken for an event of
+    the currently active run.
+    """
+
+    __slots__ = ("cycle_id", "payload")
+
+    def __init__(self, cycle_id: int, payload: object) -> None:
+        self.cycle_id = cycle_id
+        self.payload = payload
+
+
 class _WorkerQueueListener(QObject):
     """Background queue listener that runs inside a dedicated ``QThread``."""
 
@@ -561,14 +579,25 @@ class _WorkerQueueListener(QObject):
         queue_obj: multiprocessing.Queue,
         process_alive_checker,
         parent: QObject | None = None,
+        *,
+        cycle_id: int | None = None,
     ) -> None:
         super().__init__(parent)
         self._queue = queue_obj
         self._process_alive_checker = process_alive_checker
         self._stop_requested = False
+        self._cycle_id = cycle_id
 
     def request_stop(self) -> None:
         self._stop_requested = True
+
+    def _emit_payload(self, payload: object) -> None:
+        if self._cycle_id is None:
+            self.payload_received.emit(payload)
+        else:
+            self.payload_received.emit(
+                _ListenerCycleEnvelope(self._cycle_id, payload)
+            )
 
     def _drain_remaining(self) -> None:
         while not self._stop_requested:
@@ -579,7 +608,7 @@ class _WorkerQueueListener(QObject):
             except Exception:
                 break
             else:
-                self.payload_received.emit(payload)
+                self._emit_payload(payload)
 
     def run(self) -> None:
         try:
@@ -593,7 +622,7 @@ class _WorkerQueueListener(QObject):
                     continue
                 except Exception:
                     break
-                self.payload_received.emit(payload)
+                self._emit_payload(payload)
         finally:
             self.finished.emit()
 
@@ -604,9 +633,13 @@ class ZeMosaicQtWorker(QObject):
     log_message_emitted = Signal(str, object, dict)
     progress_changed = Signal(float)
     stage_progress = Signal(str, int, int)
+    # Optional additive form carrying a run identity (ignored by legacy paths).
+    stage_progress_meta = Signal(str, int, int, str)
     phase_changed = Signal(str, dict)
     gpu_helper_event = Signal(str, dict)
     stats_updated = Signal(dict)
+    zegrid_activity = Signal(dict)
+    zegrid_progress_fact = Signal(dict)
     phase45_event = Signal(str, dict, str)
     eta_updated = Signal(str)
     chrono_control = Signal(str)
@@ -621,6 +654,8 @@ class ZeMosaicQtWorker(QObject):
         self._process: multiprocessing.Process | None = None
         self._listener_thread: QThread | None = None
         self._listener: _WorkerQueueListener | None = None
+        self._listener_cycle_seq: int = 0
+        self._active_listener_cycle: int | None = None
         self._stop_requested = False
         self._had_error = False
         self._last_error: str = ""
@@ -794,9 +829,11 @@ class ZeMosaicQtWorker(QObject):
         self._last_stop_snapshot = None
 
         listener_thread = QThread()
+        cycle_id = self.begin_listener_cycle()
         listener = _WorkerQueueListener(
             queue_obj,
             lambda: bool(self._process and self._process.is_alive()),
+            cycle_id=cycle_id,
         )
         listener.moveToThread(listener_thread)
         listener.payload_received.connect(self._handle_payload)  # type: ignore[arg-type]
@@ -829,6 +866,16 @@ class ZeMosaicQtWorker(QObject):
 
         self._listener_thread = listener_thread
         self._listener = listener
+
+    @property
+    def active_listener_cycle(self) -> int | None:
+        return self._active_listener_cycle
+
+    def begin_listener_cycle(self) -> int:
+        """Establish a new listener/controller cycle id for one worker spawn."""
+        self._listener_cycle_seq += 1
+        self._active_listener_cycle = self._listener_cycle_seq
+        return self._active_listener_cycle
 
     def stop(self, *, graceful: bool = False, wait_timeout: float = 4.0) -> None:
         self._stop_requested = True
@@ -863,6 +910,16 @@ class ZeMosaicQtWorker(QObject):
     # Queue processing
     # ------------------------------------------------------------------
     def _handle_payload(self, payload: object) -> None:
+        source_cycle = None
+        if isinstance(payload, _ListenerCycleEnvelope):
+            source_cycle = payload.cycle_id
+            payload = payload.payload
+        active_cycle = self._active_listener_cycle
+        if active_cycle is not None:
+            if source_cycle is None or source_cycle != active_cycle:
+                return
+        elif source_cycle is not None:
+            return
         try:
             msg_key, prog, lvl, kwargs = payload  # type: ignore[misc]
         except Exception:
@@ -886,8 +943,17 @@ class ZeMosaicQtWorker(QObject):
             # progress_changed here — a phase reaching 100% locally must never
             # drive the GLOBAL progress bar to 100%. The non-stage legacy numeric
             # progress path (message_key + progress_value) is preserved unchanged.
-            self.phase_changed.emit(stage_name, {"current": current_val, "total": total_val})
-            self.stage_progress.emit(stage_name, current_val, total_val)
+            phase_payload = {"current": current_val, "total": total_val}
+            run_id = kwargs.get("run_id")
+            if run_id is not None and str(run_id):
+                phase_payload["run_id"] = str(run_id)
+                self.phase_changed.emit(stage_name, phase_payload)
+                self.stage_progress_meta.emit(
+                    stage_name, current_val, total_val, str(run_id)
+                )
+            else:
+                self.phase_changed.emit(stage_name, phase_payload)
+                self.stage_progress.emit(stage_name, current_val, total_val)
             return
 
         if isinstance(msg_key, str) and msg_key.startswith("PHASE_UPDATE:"):
@@ -1020,6 +1086,16 @@ class ZeMosaicQtWorker(QObject):
                 self.stats_updated.emit(kwargs)
             return
 
+        if isinstance(msg_key, str) and msg_key == "ZEGRID_LIVE_ACTIVITY":
+            if isinstance(kwargs, dict):
+                self.zegrid_activity.emit(dict(kwargs))
+            return
+
+        if isinstance(msg_key, str) and msg_key == "ZEGRID_PROGRESS_FACT":
+            if isinstance(kwargs, dict):
+                self.zegrid_progress_fact.emit(dict(kwargs))
+            return
+
         level = str(lvl or "INFO")
         payload: Dict[str, Any] = {}
         if isinstance(kwargs, dict):
@@ -1080,6 +1156,15 @@ class ZeMosaicQtWorker(QObject):
         self.stage_progress.emit("phase4_grid", total_val, total_val)
 
     def _on_listener_finished(self) -> None:
+        sender = self.sender()
+        if isinstance(sender, _WorkerQueueListener):
+            sender_cycle = sender._cycle_id
+            if (
+                sender_cycle is not None
+                and self._active_listener_cycle is not None
+                and sender_cycle != self._active_listener_cycle
+            ):
+                return
         exitcode = None
         if self._process is not None:
             try:
@@ -1452,6 +1537,16 @@ class ZeMosaicQtMainWindow(QMainWindow):
         self._progress_agg_mode: str | None = None
         self._zegrid_active: bool = False
         self._zegrid_phase_floor: int = 0
+        # P1: canonical ZeGrid tile-counter state (phase-scoped, never a
+        # global max across phases of different units), reset per run.
+        self._zegrid_counter_position: int | None = None
+        self._zegrid_counter_stage: str | None = None
+        self._zegrid_counter_done: int = 0
+        self._zegrid_counter_total: int = 0
+        # Run/cycle identity is bound at run startup only; never learned from
+        # an incoming payload.
+        self._progress_cycle_id: int | None = None
+        self._zegrid_run_id: str | None = None
         # ZM-ETA-SERVICE-R30: the ZeGrid hybrid ETA authority (separate from the
         # R29 progress aggregator). Created/reset on the first ZeGrid stable
         # stage, fed from structured stage events, and ticked by the elapsed
@@ -1533,6 +1628,25 @@ class ZeMosaicQtMainWindow(QMainWindow):
         self._phase45_active: Optional[int] = None
         self._phase45_last_out: Optional[str] = None
         self._phase45_overlay_enabled: bool = False
+        self._zegrid_activity_label: Optional[QLabel] = None
+        self._zegrid_activity_cells: Dict[str, Dict[str, Any]] = {}
+        self._zegrid_activity_accepting: bool = False
+        self._zegrid_activity_closed: bool = False
+        self._zegrid_activity_generation: int | None = None
+        self._zegrid_activity_max_attempt: Dict[tuple, int] = {}
+        self._zegrid_activity_last_seq: Dict[tuple, int] = {}
+        self._zegrid_activity_received: Dict[str, Dict[str, float]] = {}
+        self._zegrid_activity_clock = time.monotonic
+        self._zegrid_activity_last_text = ""
+        # P3: weighted, phase-aware ZeGrid progress model (display only). It is
+        # inactive until the engine publishes a P3 structured fact, so legacy
+        # paths (including P1/P2 witnesses without the contract) are unchanged.
+        self._p3_progress = zpw.WeightedProgressModel()
+        self._zegrid_priors: Dict[str, float] = {}
+        self._zegrid_priors_comparable: int = 0
+        self._zegrid_p3_label: Optional[QLabel] = None
+        self._p3_clock = time.monotonic
+        self._p3_last_result: Dict[str, Any] | None = None
         self.resource_monitor_label: Optional[QLabel] = None
         self.phase45_status_label: Optional[QLabel] = None
         self.phase45_overlay_scene: Optional[QGraphicsScene] = None
@@ -1548,8 +1662,11 @@ class ZeMosaicQtMainWindow(QMainWindow):
         self.worker_controller.log_message_emitted.connect(self._on_worker_log_message)  # type: ignore[arg-type]
         self.worker_controller.progress_changed.connect(self._on_worker_progress_changed)  # type: ignore[arg-type]
         self.worker_controller.stage_progress.connect(self._on_worker_stage_progress)  # type: ignore[arg-type]
+        self.worker_controller.stage_progress_meta.connect(self._on_worker_stage_progress_meta)  # type: ignore[arg-type]
         self.worker_controller.phase_changed.connect(self._on_worker_phase_changed)  # type: ignore[arg-type]
         self.worker_controller.stats_updated.connect(self._on_worker_stats_updated)  # type: ignore[arg-type]
+        self.worker_controller.zegrid_activity.connect(self._on_worker_zegrid_activity)  # type: ignore[arg-type]
+        self.worker_controller.zegrid_progress_fact.connect(self._on_worker_zegrid_progress_fact)  # type: ignore[arg-type]
         self.worker_controller.phase45_event.connect(self._on_worker_phase45_event)  # type: ignore[arg-type]
         self.worker_controller.gpu_helper_event.connect(self._on_worker_gpu_helper_event)  # type: ignore[arg-type]
         self.worker_controller.eta_updated.connect(self._on_worker_eta_updated)  # type: ignore[arg-type]
@@ -7053,6 +7170,30 @@ class ZeMosaicQtMainWindow(QMainWindow):
         stats_layout.addWidget(phase_label, 1, 2)
         stats_layout.addWidget(self.phase_value_label, 1, 3)
 
+        activity_label = QLabel(
+            self._tr("qt_progress_activity_label", "Cell activity:"), group
+        )
+        self.zegrid_activity_label = QLabel(
+            self._tr("qt_progress_placeholder", "—"), group
+        )
+        self.zegrid_activity_label.setObjectName("zegrid_activity_label")
+        self.zegrid_activity_label.setWordWrap(True)
+        self._zegrid_activity_label = self.zegrid_activity_label
+        stats_layout.addWidget(activity_label, 2, 0)
+        stats_layout.addWidget(self.zegrid_activity_label, 2, 1, 1, 5)
+
+        weighted_label = QLabel(
+            self._tr("qt_progress_weighted_label", "Weighted progress:"), group
+        )
+        self.zegrid_p3_label = QLabel(
+            self._tr("qt_progress_placeholder", "—"), group
+        )
+        self.zegrid_p3_label.setObjectName("zegrid_p3_label")
+        self.zegrid_p3_label.setWordWrap(True)
+        self._zegrid_p3_label = self.zegrid_p3_label
+        stats_layout.addWidget(weighted_label, 3, 0)
+        stats_layout.addWidget(self.zegrid_p3_label, 3, 1, 1, 5)
+
         layout.addLayout(stats_layout)
 
         self.log_output = QPlainTextEdit(group)
@@ -8775,6 +8916,39 @@ class ZeMosaicQtMainWindow(QMainWindow):
         self._progress_agg_mode = None
         self._zegrid_active = False
         self._zegrid_phase_floor = 0
+        self._zegrid_counter_position = None
+        self._zegrid_counter_stage = None
+        self._zegrid_counter_done = 0
+        self._zegrid_counter_total = 0
+        self._progress_cycle_id = None
+        self._zegrid_run_id = None
+        self._zegrid_activity_cells = {}
+        self._zegrid_activity_accepting = False
+        self._zegrid_activity_closed = False
+        self._zegrid_activity_generation = None
+        self._zegrid_activity_max_attempt = {}
+        self._zegrid_activity_last_seq = {}
+        self._zegrid_activity_received = {}
+        self._zegrid_activity_last_text = ""
+        if self._zegrid_activity_label is not None:
+            try:
+                self._zegrid_activity_label.setText(
+                    self._tr("qt_progress_placeholder", "—")
+                )
+            except Exception:
+                pass
+        # P3: fully reset the weighted progress model/priors for a new run.
+        self._p3_progress.reset()
+        self._zegrid_priors = {}
+        self._zegrid_priors_comparable = 0
+        self._p3_last_result = None
+        if self._zegrid_p3_label is not None:
+            try:
+                self._zegrid_p3_label.setText(
+                    self._tr("qt_progress_placeholder", "—")
+                )
+            except Exception:
+                pass
         # ZM-ETA-SERVICE-R30: reset the ZeGrid hybrid ETA authority + prior state
         # so a new run starts clean (no stale estimate/priors/countdown).
         self._zegrid_eta = None
@@ -8925,6 +9099,14 @@ class ZeMosaicQtMainWindow(QMainWindow):
             self.elapsed_value_label.setText("00:00:00")
             self.files_value_label.setText("")
             self.tiles_value_label.setText(self._tr("qt_progress_count_placeholder", "0 / 0"))
+            if self._zegrid_activity_label is not None:
+                self._zegrid_activity_label.setText(
+                    self._tr("qt_progress_placeholder", "—")
+                )
+            if self._zegrid_p3_label is not None:
+                self._zegrid_p3_label.setText(
+                    self._tr("qt_progress_placeholder", "—")
+                )
         if self.resource_monitor_label is not None:
             self.resource_monitor_label.setText("")
         else:
@@ -9089,7 +9271,18 @@ class ZeMosaicQtMainWindow(QMainWindow):
     def _on_worker_stage_progress(self, stage: str, current: int, total: int) -> None:
         self._update_stage_progress(stage, current, total)
 
-    def _update_stage_progress(self, stage: str, current: int, total: int) -> None:
+    def _on_worker_stage_progress_meta(
+        self, stage: str, current: int, total: int, run_id: str
+    ) -> None:
+        self._update_stage_progress(stage, current, total, run_id=run_id)
+
+    def _update_stage_progress(
+        self, stage: str, current: int, total: int, *, run_id: str | None = None
+    ) -> None:
+        # Identity/freshness guard BEFORE any mutation (including authority,
+        # aggregator, phase label, progress bar, ETA and counter).
+        if not self._zegrid_run_id_allowed(run_id):
+            return
         if self._sds_progress_active:
             return
         self._weighted_progress_active = True
@@ -9133,20 +9326,50 @@ class ZeMosaicQtMainWindow(QMainWindow):
 
         # Tiles/item counter remains separate from the global progress bar and
         # only ever shows a CANONICAL stage's units (cells/frames of that phase).
-        if total_val > 0:
+        if is_zegrid:
+            self._update_zegrid_counter(result, current_val, total_val)
+        elif total_val > 0:
             self.tiles_value_label.setText(f"{current_val} / {total_val}")
 
-        global_percent = float(result.global_percent)
-        self._last_global_progress = global_percent
-        self.progress_bar.setValue(int(global_percent))
+        if is_zegrid and self._p3_progress.active:
+            # P3 observes the same canonical stage facts; its own model owns the
+            # displayed global percent (never the legacy fixed plan weights).
+            self._p3_progress.observe_stage(
+                str(result.normalized_id or ""),
+                float(result.local_fraction or 0.0),
+                result.position,
+                now=float(self._p3_clock()),
+            )
+        else:
+            global_percent = float(result.global_percent)
+            self._last_global_progress = global_percent
+            self.progress_bar.setValue(int(global_percent))
 
         if is_zegrid:
             self._set_zegrid_phase_label(result)
+            normalized_id = str(result.normalized_id or "")
+            if result.terminal_state is not None:
+                self._close_zegrid_activity()
+            elif normalized_id == "zegrid:per_cell_stack":
+                ordinal = result.ordinal
+                if (
+                    isinstance(ordinal, int)
+                    and int(self._zegrid_phase_floor or 0) <= ordinal
+                    and not self._zegrid_activity_closed
+                ):
+                    self._zegrid_activity_accepting = True
+            else:
+                pos = result.position
+                if isinstance(pos, int) and pos > 3:
+                    # Canonical phase advanced past per_cell_stack.
+                    self._close_zegrid_activity()
             # ZM-ETA-SERVICE-R30: feed the hybrid ETA authority from the stable
             # structured stage event (never the UI global percentage) and render
             # its honest estimate. Until it is ready, show the localized
             # 'estimation en cours' placeholder.
             self._feed_zegrid_eta(result, current_val, total_val)
+            if self._p3_progress.active:
+                self._render_zegrid_p3_progress()
         else:
             # ZM-ETA-ALLMODES-R31: legacy structured stage event feeds the hybrid
             # ETA authority (never the percent-derived path while it is active).
@@ -9177,6 +9400,843 @@ class ZeMosaicQtMainWindow(QMainWindow):
         except Exception:
             label = f"{roman} — {operation}" if operation else roman
         self.phase_value_label.setText(label)
+
+    def _zegrid_run_id_allowed(self, run_id: str | None) -> bool:
+        """Fail-closed run-id guard; identity is bound at startup, never learned."""
+        if run_id is None:
+            return True
+        rid = str(run_id)
+        if not rid:
+            return True
+        expected = self._zegrid_run_id
+        return expected is not None and rid == expected
+
+    def _bind_progress_cycle(
+        self, cycle_id: int | None, *, run_id: str | None = None
+    ) -> None:
+        """Bind THIS run's listener/controller cycle and optional expected run id."""
+        self._progress_cycle_id = None if cycle_id is None else int(cycle_id)
+        self._zegrid_run_id = (
+            None if run_id is None or not str(run_id) else str(run_id)
+        )
+
+    def _zegrid_counter_is_authority(self) -> bool:
+        """True while ZeGrid canonical stage events own the Tiles counter."""
+        return bool(self._zegrid_active or self._active_run_is_zegrid)
+
+    def _update_zegrid_counter(
+        self, result: zprogress.StageResult, current_val: int, total_val: int
+    ) -> None:
+        """Apply one canonical ZeGrid stage event to the Tiles counter.
+
+        The counter is phase-scoped: advancing to a new canonical phase adopts
+        that phase's own units (never a global max across different phases).
+        Stale previous-phase events, inverted/out-of-order values for the same
+        phase, non-comparable totals and post-terminal events are ignored.
+        """
+        if result.terminal_state is not None:
+            return
+        if not result.known:
+            return
+        position = result.position
+        if position is None:
+            position = result.ordinal
+        if position is None or int(position) < 0:
+            return
+        position = int(position)
+        current_position = self._zegrid_counter_position
+        if current_position is not None and position < int(current_position):
+            return
+        normalized = str(result.normalized_id or "")
+        if current_position is not None and position == int(current_position):
+            if normalized != self._zegrid_counter_stage:
+                return
+            if (
+                total_val > 0
+                and self._zegrid_counter_total > 0
+                and total_val != self._zegrid_counter_total
+            ):
+                return
+            if total_val > 0 and current_val < self._zegrid_counter_done:
+                return
+        # New forward phase (or first event): adopt its units, resetting the
+        # previous phase's values rather than taking a cross-phase maximum.
+        if current_position is None or position > int(current_position):
+            self._zegrid_counter_position = position
+            self._zegrid_counter_stage = normalized
+            self._zegrid_counter_done = 0
+            self._zegrid_counter_total = 0
+            if total_val <= 0:
+                # Phase transition without measurable units: keep the last
+                # counter text, but older phases are now stale.
+                return
+        elif total_val <= 0:
+            return
+        self._zegrid_counter_done = int(current_val)
+        self._zegrid_counter_total = int(total_val)
+        self.tiles_value_label.setText(f"{current_val} / {total_val}")
+
+    # ------------------------------------------------------------------
+    # P2: intra-cell activity (separate from the validated-cell counter).
+    # ------------------------------------------------------------------
+    def _clear_zegrid_activity(self, *, reset_state: bool = False) -> None:
+        self._zegrid_activity_cells = {}
+        self._zegrid_activity_received = {}
+        if reset_state:
+            self._zegrid_activity_generation = None
+            self._zegrid_activity_max_attempt = {}
+            self._zegrid_activity_last_seq = {}
+        text = self._tr("qt_progress_placeholder", "—")
+        self._zegrid_activity_last_text = text
+        if self._zegrid_activity_label is not None:
+            try:
+                self._zegrid_activity_label.setText(text)
+            except Exception:
+                pass
+
+    def _close_zegrid_activity(self, *, reset_state: bool = False) -> None:
+        """Close the activity lifecycle (stop/finish/phase exit) and clear."""
+        self._zegrid_activity_closed = True
+        self._zegrid_activity_accepting = False
+        self._clear_zegrid_activity(reset_state=reset_state)
+        if self._p3_progress.active:
+            self._p3_progress.update_activity_rows([])
+
+    @staticmethod
+    def _activity_progress_fingerprint(row: dict) -> tuple:
+        def _pair(value):
+            if isinstance(value, (list, tuple)) and len(value) >= 2:
+                return (value[0], value[1])
+            return None
+        return (
+            str(row.get("phase") or ""),
+            _pair(row.get("tile")),
+            _pair(row.get("block")),
+            row.get("extent_current"),
+            row.get("extent_total"),
+            row.get("micro_block_current"),
+            row.get("micro_block_total"),
+            row.get("frame_current"),
+            row.get("frame_total"),
+            row.get("frame_prepared"),
+            row.get("attempt"),
+        )
+
+    @staticmethod
+    def _activity_current_age(
+        received_map: Dict[str, Dict[str, float]],
+        cid: str,
+        now: float,
+    ) -> float:
+        info = received_map.get(cid) or {}
+        base = float(info.get("age", 0.0))
+        mono = info.get("mono")
+        if mono is None:
+            return base
+        return base + max(0.0, float(now) - float(mono))
+
+    def _on_worker_zegrid_activity(self, payload: Dict[str, Any]) -> None:
+        if not isinstance(payload, dict):
+            return
+        if not self._zegrid_run_id_allowed(payload.get("run_id")):
+            return
+        if not (self._active_run_is_zegrid or self._zegrid_active):
+            return
+        if self._zegrid_activity_closed or not self._zegrid_activity_accepting:
+            return
+        now = float(self._zegrid_activity_clock())
+        gen_val = payload.get("generation")
+        gen = None
+        if isinstance(gen_val, int) and not isinstance(gen_val, bool):
+            gen = gen_val
+        if gen is not None:
+            current_gen = self._zegrid_activity_generation
+            if current_gen is not None and gen < current_gen:
+                return
+            if current_gen is None or gen > current_gen:
+                self._zegrid_activity_cells.clear()
+                self._zegrid_activity_received.clear()
+                self._zegrid_activity_last_seq.clear()
+                self._zegrid_activity_max_attempt.clear()
+                self._zegrid_activity_generation = gen
+        snapshot = bool(payload.get("snapshot", True))
+        kind = str(payload.get("kind") or "activity").lower()
+        raw_cells = payload.get("cells")
+        if not isinstance(raw_cells, list):
+            raw_cells = []
+        if (
+            kind == "clear"
+            or payload.get("clear") is True
+            or (snapshot and not raw_cells)
+        ):
+            self._clear_zegrid_activity()
+            if self._p3_progress.active:
+                self._p3_progress.update_activity_rows([])
+                self._render_zegrid_p3_progress()
+            return
+        old_cells = dict(self._zegrid_activity_cells)
+        old_received = dict(self._zegrid_activity_received)
+        new_cells: Dict[str, Dict[str, Any]] = dict(old_cells)
+        new_received: Dict[str, Dict[str, float]] = dict(old_received)
+        raw_by_cid: Dict[str, dict] = {}
+        for row in raw_cells:
+            if not isinstance(row, dict):
+                continue
+            row_cid = str(row.get("cell_id") or "")
+            if row_cid:
+                raw_by_cid[row_cid] = row
+        if snapshot:
+            for cid in list(new_cells):
+                if cid not in raw_by_cid:
+                    new_cells.pop(cid, None)
+                    new_received.pop(cid, None)
+        accepted_any = False
+        for cid, row in raw_by_cid.items():
+            state = str(row.get("state") or "RUNNING").upper()
+            attempt_val = row.get("attempt")
+            attempt = (
+                attempt_val
+                if isinstance(attempt_val, int)
+                and not isinstance(attempt_val, bool)
+                else None
+            )
+            existing = old_cells.get(cid)
+            seq_gen = gen if gen is not None else self._zegrid_activity_generation
+            attempt_key = (cid, seq_gen)
+            max_attempt = self._zegrid_activity_max_attempt.get(attempt_key)
+            # Attempt bound is checked BEFORE any state mutation/removal and
+            # survives clear/removal until run reset or generation change.
+            if (
+                attempt is not None
+                and max_attempt is not None
+                and attempt < int(max_attempt)
+            ):
+                continue
+            if (
+                isinstance(existing, dict)
+                and isinstance(existing.get("attempt"), int)
+                and attempt is None
+            ):
+                # Cannot prove freshness without optional attempt metadata.
+                continue
+            seq_val = row.get("sample_seq")
+            seq = (
+                seq_val
+                if isinstance(seq_val, int) and not isinstance(seq_val, bool)
+                else None
+            )
+            seq_key = None
+            prev_seq = None
+            if seq is not None:
+                seq_key = (cid, seq_gen, attempt)
+                prev_seq = self._zegrid_activity_last_seq.get(seq_key)
+                if prev_seq is not None and seq < int(prev_seq):
+                    continue
+                if (
+                    existing is None
+                    and prev_seq is not None
+                    and seq <= int(prev_seq)
+                ):
+                    # Duplicate of a cleared sample never resurrects a cell.
+                    continue
+            if state != "RUNNING":
+                # Freshness of the removal is validated first; only a newer
+                # attempt/sequence (or a metadata-free legacy row) may remove.
+                if seq_key is not None and seq is not None:
+                    self._zegrid_activity_last_seq[seq_key] = (
+                        int(prev_seq)
+                        if prev_seq is not None and int(prev_seq) > seq
+                        else int(seq)
+                    )
+                if attempt is not None:
+                    self._zegrid_activity_max_attempt[attempt_key] = (
+                        int(max_attempt)
+                        if max_attempt is not None
+                        and int(max_attempt) > attempt
+                        else int(attempt)
+                    )
+                new_cells.pop(cid, None)
+                new_received.pop(cid, None)
+                accepted_any = True
+                continue
+            if attempt is not None:
+                self._zegrid_activity_max_attempt[attempt_key] = (
+                    int(max_attempt)
+                    if max_attempt is not None
+                    and int(max_attempt) > attempt
+                    else int(attempt)
+                )
+            copied = dict(row)
+            copied["cell_id"] = cid
+            copied["state"] = "RUNNING"
+            age_val = row.get("observed_age_s")
+            try:
+                age_f = (
+                    max(0.0, float(age_val))
+                    if isinstance(age_val, (int, float))
+                    and not isinstance(age_val, bool)
+                    else 0.0
+                )
+            except Exception:
+                age_f = 0.0
+            existing_fp = (
+                self._activity_progress_fingerprint(existing)
+                if isinstance(existing, dict) else None
+            )
+            incoming_fp = self._activity_progress_fingerprint(row)
+            duplicate = (
+                isinstance(existing, dict)
+                and (
+                    incoming_fp == existing_fp
+                    or (
+                        seq is not None
+                        and prev_seq is not None
+                        and seq == int(prev_seq)
+                    )
+                )
+            )
+            if seq_key is not None and seq is not None:
+                self._zegrid_activity_last_seq[seq_key] = (
+                    int(prev_seq)
+                    if prev_seq is not None and int(prev_seq) > seq
+                    else int(seq)
+                )
+            if isinstance(existing, dict) and duplicate:
+                # No measured progression: keep row values and a monotone age.
+                current_age = self._activity_current_age(
+                    old_received, cid, now
+                )
+                kept_age = max(current_age, age_f)
+                new_received[cid] = {"mono": now, "age": kept_age}
+                accepted_any = True
+                continue
+            copied["observed_age_s"] = age_f
+            new_cells[cid] = copied
+            new_received[cid] = {
+                "mono": now,
+                "age": age_f,
+            }
+            accepted_any = True
+        if snapshot and raw_cells and not accepted_any:
+            # An entirely stale snapshot never clears newer state.
+            return
+        self._zegrid_activity_cells = new_cells
+        self._zegrid_activity_received = new_received
+        self._render_zegrid_activity(now=now)
+        self._sync_p3_activity()
+
+    @staticmethod
+    def _act_int(value: Any) -> int | None:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _act_pair(cls, value: Any) -> tuple[int, int] | None:
+        if not isinstance(value, (list, tuple)) or len(value) < 2:
+            return None
+        first = cls._act_int(value[0])
+        second = cls._act_int(value[1])
+        if first is None or second is None:
+            return None
+        return first, second
+
+    def _activity_format(self, key: str, fallback: str, **kwargs) -> str:
+        template = self._tr(key, fallback)
+        try:
+            return template.format(**kwargs)
+        except Exception:
+            return fallback.format(**kwargs)
+
+    def _format_zegrid_activity_row(self, row: dict, age: float) -> str:
+        cid = str(row.get("cell_id") or "")
+        phase = str(row.get("phase") or "")
+        tile = self._act_pair(row.get("tile"))
+        block = self._act_pair(row.get("block"))
+        frame = self._act_pair(row.get("frame"))
+        frame_cur = self._act_int(row.get("frame_current"))
+        frame_tot = self._act_int(row.get("frame_total"))
+        frame_prep = self._act_int(row.get("frame_prepared"))
+        if frame is not None:
+            if frame_cur is None:
+                frame_cur = frame[0]
+            if frame_tot is None:
+                frame_tot = frame[1]
+        ext_cur = self._act_int(row.get("extent_current"))
+        ext_tot = self._act_int(row.get("extent_total"))
+        micro_cur = self._act_int(row.get("micro_block_current"))
+        micro_tot = self._act_int(row.get("micro_block_total"))
+        detail = ""
+        has_metrics = False
+        if phase == "write":
+            if frame_cur is not None or frame_prep is not None:
+                total = frame_tot if frame_tot is not None else 0
+                if (
+                    frame_prep is not None
+                    and frame_cur is not None
+                    and frame_prep != frame_cur
+                ):
+                    detail = self._activity_format(
+                        "zegrid_activity_prepare_both",
+                        "{cell} · Preparation: {prepared} / {total} "
+                        "contributions prepared, "
+                        "{written} written",
+                        cell=cid, prepared=frame_prep, written=frame_cur,
+                        total=total,
+                    )
+                elif frame_cur is not None:
+                    detail = self._activity_format(
+                        "zegrid_activity_prepare_written",
+                        "{cell} · Preparation: {written} / {total} "
+                        "contributions written",
+                        cell=cid, written=frame_cur, total=total,
+                    )
+                else:
+                    detail = self._activity_format(
+                        "zegrid_activity_prepare_prepared",
+                        "{cell} · Preparation: {prepared} / {total} "
+                        "contributions prepared",
+                        cell=cid, prepared=frame_prep, total=total,
+                    )
+                has_metrics = True
+            elif ext_cur is not None:
+                detail = self._activity_format(
+                    "zegrid_activity_write_extent",
+                    "{cell} · Preparation: extent {current} / {total} started",
+                    cell=cid, current=ext_cur,
+                    total=ext_tot if ext_tot is not None else 0,
+                )
+                has_metrics = True
+        elif phase == "cache":
+            if tile is not None:
+                detail = self._activity_format(
+                    "zegrid_activity_cache",
+                    "{cell} · Cache preparation: {current} / {total} "
+                    "contributions",
+                    cell=cid, current=tile[0], total=tile[1],
+                )
+                has_metrics = True
+        elif phase == "reduce":
+            if block is not None:
+                bc, bt = block
+                if ext_cur is not None:
+                    if (
+                        micro_cur is not None
+                        and micro_tot is not None
+                        and micro_tot > 0
+                        and micro_cur >= micro_tot
+                    ):
+                        detail = self._activity_format(
+                            "zegrid_activity_reduce_block_done",
+                            "{cell} · Reduction: block {current} / {total} "
+                            "finished",
+                            cell=cid, current=bc, total=bt,
+                        )
+                    elif micro_cur is not None:
+                        detail = self._activity_format(
+                            "zegrid_activity_reduce_block_progress",
+                            "{cell} · Reduction: block {current} / {total} "
+                            "started · {sub_current} / {sub_total} sub-blocks "
+                            "finished",
+                            cell=cid, current=bc, total=bt,
+                            sub_current=micro_cur,
+                            sub_total=micro_tot if micro_tot is not None else 0,
+                        )
+                    else:
+                        detail = self._activity_format(
+                            "zegrid_activity_reduce_block_started",
+                            "{cell} · Reduction: block {current} / {total} "
+                            "started",
+                            cell=cid, current=bc, total=bt,
+                        )
+                    has_metrics = True
+                elif tile is not None:
+                    detail = self._activity_format(
+                        "zegrid_activity_reduce_tile_block",
+                        "{cell} · Reduction: tile {tile_current} / "
+                        "{tile_total} · {block_current} / {block_total} blocks "
+                        "finished",
+                        cell=cid,
+                        tile_current=tile[0], tile_total=tile[1],
+                        block_current=bc, block_total=bt,
+                    )
+                    has_metrics = True
+                else:
+                    detail = self._activity_format(
+                        "zegrid_activity_reduce_block_started",
+                        "{cell} · Reduction: block {current} / {total} started",
+                        cell=cid, current=bc, total=bt,
+                    )
+                    has_metrics = True
+            elif tile is not None:
+                detail = self._activity_format(
+                    "zegrid_activity_reduce_tile",
+                    "{cell} · Reduction: tile {tile_current} / {tile_total} "
+                    "started",
+                    cell=cid,
+                    tile_current=tile[0], tile_total=tile[1],
+                )
+                has_metrics = True
+        elif phase == "finalize":
+            detail = self._activity_format(
+                "zegrid_activity_finalize",
+                "{cell} · Finalization in progress",
+                cell=cid,
+            )
+            has_metrics = True
+        stale = age >= ZEGRID_ACTIVITY_STALE_S
+        if stale:
+            if has_metrics and detail:
+                suffix = self._activity_format(
+                    "zegrid_activity_stale_suffix",
+                    "no progress observed for {age:.0f} s",
+                    age=age,
+                )
+                return f"{detail} · {suffix}"
+            return self._activity_format(
+                "zegrid_activity_stale",
+                "{cell} · no progress observed for {age:.0f} s",
+                cell=cid, age=age,
+            )
+        if has_metrics and detail:
+            return detail
+        return self._activity_format(
+            "zegrid_activity_running",
+            "{cell} · calculating, ETA pending",
+            cell=cid,
+        )
+
+    def _format_multi_activity(self, rows: list) -> str:
+        preparing = 0
+        reducing = 0
+        other = 0
+        oldest_age = 0.0
+        for _cid, row, age in rows:
+            oldest_age = max(oldest_age, float(age))
+            phase = str(row.get("phase") or "")
+            if phase in ("cache", "write", "phase1"):
+                preparing += 1
+            elif phase == "reduce":
+                reducing += 1
+            else:
+                other += 1
+        parts = []
+        if preparing:
+            parts.append(self._activity_format(
+                "zegrid_activity_summary_prepare",
+                "{count} preparing", count=preparing,
+            ))
+        if reducing:
+            parts.append(self._activity_format(
+                "zegrid_activity_summary_reduce",
+                "{count} reducing", count=reducing,
+            ))
+        if other:
+            parts.append(self._activity_format(
+                "zegrid_activity_summary_other",
+                "{count} other", count=other,
+            ))
+        text = self._activity_format(
+            "zegrid_activity_multi",
+            "{count} active cells — {details}",
+            count=len(rows), details=", ".join(parts) if parts else "—",
+        )
+        if oldest_age >= ZEGRID_ACTIVITY_STALE_S:
+            suffix = self._activity_format(
+                "zegrid_activity_stale_suffix",
+                "no progress observed for {age:.0f} s",
+                age=oldest_age,
+            )
+            text = f"{text} · {suffix}"
+        return text
+
+    def _render_zegrid_activity(self, *, now: float | None = None) -> None:
+        label = self._zegrid_activity_label
+        if label is None:
+            return
+        cells = self._zegrid_activity_cells
+        if not cells:
+            text = self._tr("qt_progress_placeholder", "—")
+        else:
+            stamp = (
+                float(self._zegrid_activity_clock())
+                if now is None else float(now)
+            )
+            rows = []
+            for cid in sorted(cells):
+                row = cells[cid]
+                info = self._zegrid_activity_received.get(cid) or {}
+                base_age = float(info.get("age", 0.0))
+                mono = info.get("mono")
+                local_age = (
+                    max(0.0, stamp - float(mono))
+                    if mono is not None else 0.0
+                )
+                rows.append((cid, row, base_age + local_age))
+            if len(rows) == 1:
+                _cid, row, age = rows[0]
+                text = self._format_zegrid_activity_row(row, age)
+            else:
+                text = self._format_multi_activity(rows)
+        if text == self._zegrid_activity_last_text:
+            return
+        self._zegrid_activity_last_text = text
+        try:
+            label.setText(text)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # P3: representative weighted progress (display only; separate from the
+    # legacy aggregator and from the ETA authorities).
+    # ------------------------------------------------------------------
+    def _on_worker_zegrid_progress_fact(self, payload: Dict[str, Any]) -> None:
+        if not isinstance(payload, dict):
+            return
+        if not self._zegrid_run_id_allowed(payload.get("run_id")):
+            return
+        if not (self._active_run_is_zegrid or self._zegrid_active):
+            return
+        if self._sds_progress_active:
+            return
+        was_active = self._p3_progress.active
+        self._p3_progress.apply_fact(payload)
+        if self._p3_progress.contract_disabled:
+            # Explicit non-contractual path (no nominative validated IDs):
+            # restore the legacy aggregator before the stack; never infer IDs
+            # from rank/offset.
+            self._restore_legacy_zegrid_progress()
+            return
+        if not self._p3_progress.active:
+            return
+        self._zegrid_active = True
+        self._weighted_progress_active = True
+        if not was_active and self._p3_progress.active:
+            # P3 is authoritative from its start: never keep a legacy fixed-plan
+            # accumulation before the budget/grid is known.
+            self.progress_bar.setValue(0)
+            self._last_global_progress = 0.0
+        if self._p3_progress.active:
+            self._render_zegrid_p3_progress()
+
+    def _restore_legacy_zegrid_progress(self) -> None:
+        self._p3_last_result = None
+        if self._zegrid_p3_label is not None:
+            try:
+                self._zegrid_p3_label.setText(
+                    self._tr("qt_progress_placeholder", "—")
+                )
+            except Exception:
+                pass
+        agg = self._progress_agg
+        if agg is not None:
+            pct = float(agg.global_percent or 0.0)
+            self._last_global_progress = pct
+            self.progress_bar.setValue(int(max(0.0, min(100.0, pct))))
+
+    def _p3_reason_text(self, reason: Any) -> str:
+        key = str(reason or "").strip()
+        if not key:
+            return ""
+        mapping = {
+            "areas_incomplete": (
+                "zegrid_p3_fallback_areas",
+                "areas incomplete: contributions fallback for the whole stack",
+            ),
+            "identity_or_contributions_unknown": (
+                "zegrid_p3_fallback_unknown",
+                "cell identities or contributions unknown — waiting",
+            ),
+            "zero_total": (
+                "zegrid_p3_fallback_zero",
+                "total stack work is zero — waiting",
+            ),
+            "no_cells": (
+                "zegrid_p3_fallback_no_cells",
+                "no planned cells — waiting",
+            ),
+            "invalid_workload": (
+                "zegrid_p3_fallback_invalid",
+                "workload data invalid — waiting",
+            ),
+            "plan_conflict": (
+                "zegrid_p3_fallback_conflict",
+                "conflicting workload plan — waiting",
+            ),
+            "attribution_unreliable": (
+                "zegrid_p3_fallback_attribution",
+                "cell attribution unreliable — recognized IDs only",
+            ),
+            "gauge_pending": (
+                "zegrid_p3_fallback_gauge_pending",
+                "gauge mode pending",
+            ),
+            "gauge_verification_pending": (
+                "zegrid_p3_fallback_gauge_verify",
+                "gauge verification pending",
+            ),
+            "gauge_conflict": (
+                "zegrid_p3_fallback_gauge_conflict",
+                "gauge mode conflict — waiting",
+            ),
+            "no_global_cost": (
+                "zegrid_p3_fallback_no_cost",
+                "global phase costs unavailable — waiting",
+            ),
+            "awaiting_workload": (
+                "zegrid_p3_fallback_awaiting_workload",
+                "workload pending",
+            ),
+            "cost_selection_pending": (
+                "zegrid_p3_fallback_cost_selection",
+                "waiting for initial phase-cost selection",
+            ),
+        }
+        key_name, fallback = mapping.get(
+            key, ("zegrid_p3_fallback_generic", key)
+        )
+        try:
+            template = str(self._tr(key_name, fallback))
+            if key_name == "zegrid_p3_fallback_generic":
+                return template.format(reason=key)
+            return template
+        except Exception:
+            return fallback
+
+    def _p3_gauge_text(self, mode: Any) -> str:
+        mode_s = str(mode or "").strip().lower()
+        if mode_s == "imported":
+            return str(self._tr(
+                "zegrid_p3_gauge_imported",
+                "gauge imported — verification measured once",
+            ))
+        if mode_s == "restored":
+            return str(self._tr(
+                "zegrid_p3_gauge_restored",
+                "gauge restored — verification measured once",
+            ))
+        if mode_s == "computed":
+            return str(self._tr(
+                "zegrid_p3_gauge_computed",
+                "gauge computed",
+            ))
+        return ""
+
+    def _p3_join(self, base: str, suffix: str) -> str:
+        if not suffix:
+            return base
+        try:
+            template = self._tr("zegrid_p3_join", "{base} · {suffix}")
+            return str(template).format(base=base, suffix=suffix)
+        except Exception:
+            return f"{base} · {suffix}"
+
+    def _p3_format_result(self, res: Dict[str, Any]) -> str:
+        mode = str(res.get("mode") or "pending")
+        fallback = res.get("fallback")
+        if mode == "global":
+            pct = float(res.get("global_percent") or 0.0)
+            dimension = str(res.get("dimension") or "relative")
+            if dimension == "seconds":
+                base = str(self._tr(
+                    "zegrid_p3_global_seconds",
+                    "{percent:.1f} % — comparable phase costs (seconds)",
+                )).format(percent=pct)
+            else:
+                base = str(self._tr(
+                    "zegrid_p3_global_relative",
+                    "{percent:.1f} % — relative work units (non-temporal fallback)",
+                )).format(percent=pct)
+            gauge_txt = self._p3_gauge_text(res.get("gauge_mode"))
+            if gauge_txt:
+                base = self._p3_join(base, gauge_txt)
+            if fallback and fallback != "relative_no_history":
+                reason = self._p3_reason_text(fallback)
+                if reason:
+                    base = self._p3_join(base, reason)
+            return base
+        if mode == "stack_only":
+            stack_pct = float(res.get("stack_percent") or 0.0)
+            base = str(self._tr(
+                "zegrid_p3_stack_only",
+                "Stack only: {percent:.1f} % — global progress awaiting a "
+                "reliable estimate",
+            )).format(percent=stack_pct)
+            reason = self._p3_reason_text(fallback)
+            if reason:
+                base = self._p3_join(base, reason)
+            return base
+        base = str(self._tr(
+            "zegrid_p3_pending",
+            "Global progress pending — phase and units shown above",
+        ))
+        reason = self._p3_reason_text(fallback)
+        if reason and fallback != "awaiting_workload":
+            base = self._p3_join(base, reason)
+        return base
+
+    def _render_zegrid_p3_progress(self) -> None:
+        if not self._p3_progress.active:
+            return
+        res = self._p3_progress.evaluate(now=float(self._p3_clock()))
+        self._p3_last_result = res
+        label = self._zegrid_p3_label
+        terminal = res.get("terminal")
+        if terminal == "success":
+            if label is not None:
+                try:
+                    label.setText(str(self._tr(
+                        "zegrid_p3_complete", "100.0 % — run complete"
+                    )))
+                except Exception:
+                    pass
+            self.progress_bar.setValue(100)
+            self._last_global_progress = 100.0
+            return
+        if terminal in ("fail", "cancel"):
+            # Immutable terminal state: display the frozen snapshot; never move
+            # the bar or invent a new percent after failure/cancellation.
+            text = self._p3_format_result(res)
+            frozen = str(self._tr("zegrid_p3_terminal_frozen", "frozen"))
+            text = self._p3_join(text, frozen)
+            if label is not None:
+                try:
+                    label.setText(text)
+                except Exception:
+                    pass
+            return
+        text = self._p3_format_result(res)
+        if label is not None:
+            try:
+                label.setText(text)
+            except Exception:
+                pass
+        if str(res.get("mode") or "") == "global":
+            pct = max(0.0, min(zpw.TERMINAL_CAP_PCT, float(res.get("global_percent") or 0.0)))
+            self.progress_bar.setValue(int(pct))
+            self._last_global_progress = float(pct)
+
+    def _sync_p3_activity(self) -> None:
+        if not self._p3_progress.active:
+            return
+        rows = []
+        for row in self._zegrid_activity_cells.values():
+            if not isinstance(row, dict):
+                continue
+            item = dict(row)
+            if (
+                item.get("generation") is None
+                and self._zegrid_activity_generation is not None
+            ):
+                item["generation"] = int(
+                    self._zegrid_activity_generation
+                )
+            rows.append(item)
+        self._p3_progress.update_activity_rows(rows)
+        self._render_zegrid_p3_progress()
 
     # ------------------------------------------------------------------
     # ZM-ETA-SERVICE-R30: ZeGrid hybrid ETA authority (separate from R29
@@ -9210,8 +10270,37 @@ class ZeMosaicQtMainWindow(QMainWindow):
         so the gauge/per-cell priors are rescaled as totals become known.
         """
         est = self._zegrid_eta
-        if est is None:
-            return
+        signature = zeta.build_workload_signature(
+            n_frames=self._zegrid_n_frames,
+            cell_count=self._zegrid_cell_count,
+            input_pixels_total=self._zegrid_workload.get(
+                "input_pixels_total"
+            ),
+            stack_work_px=self._zegrid_workload.get("stack_work_px"),
+            canvas_px=self._zegrid_workload.get("canvas_px"),
+        )
+        selection_ready = bool(
+            self._zegrid_backend is not None
+            and all(
+                int(signature.get(key) or 0) > 0
+                for key in (
+                    "n_frames",
+                    "cell_count",
+                    "input_pixels_total",
+                    "stack_work_px",
+                    "canvas_px",
+                )
+            )
+        )
+        priors: Dict[str, float] = {}
+        comparable = 0
+        if self._zegrid_eta_records is None:
+            # Selection must see the real cached history before it is declared
+            # complete (never a premature no-history fallback).
+            try:
+                self._zegrid_eta_records = zeta.load_eta_history()
+            except Exception:
+                self._zegrid_eta_records = []
         try:
             records = self._zegrid_eta_records or []
             priors, comparable = zeta.select_zegrid_priors(
@@ -9220,19 +10309,29 @@ class ZeMosaicQtMainWindow(QMainWindow):
                 cell_count=self._zegrid_cell_count,
                 stage_totals=self._zegrid_stage_totals or None,
                 backend=self._zegrid_backend,
-                workload=zeta.build_workload_signature(
-                    n_frames=self._zegrid_n_frames,
-                    cell_count=self._zegrid_cell_count,
-                    input_pixels_total=self._zegrid_workload.get(
-                        "input_pixels_total"
-                    ),
-                    stack_work_px=self._zegrid_workload.get("stack_work_px"),
-                    canvas_px=self._zegrid_workload.get("canvas_px"),
-                ),
+                workload=signature,
             )
-            est.set_priors(priors, comparable_histories=comparable)
+        except Exception:
+            priors, comparable = {}, 0
+        self._zegrid_priors = dict(priors or {})
+        self._zegrid_priors_comparable = int(comparable or 0)
+        # P3 update is isolated: a P3 exception must never skip the ETA
+        # estimator prior update below.
+        try:
+            self._p3_progress.set_priors(
+                self._zegrid_priors,
+                self._zegrid_priors_comparable,
+                selection_ready=selection_ready,
+            )
+            if self._p3_progress.active:
+                self._render_zegrid_p3_progress()
         except Exception:
             pass
+        if est is not None:
+            try:
+                est.set_priors(priors, comparable_histories=comparable)
+            except Exception:
+                pass
 
     def _note_zegrid_eta_context(self, payload: dict) -> None:
         """Adopt the engine's effective backend/workload ETA context.
@@ -9642,6 +10741,8 @@ class ZeMosaicQtMainWindow(QMainWindow):
 
     def _on_worker_phase_changed(self, stage: str, payload: Dict[str, Any]) -> None:
         payload_dict = payload if isinstance(payload, dict) else {}
+        if not self._zegrid_run_id_allowed(payload_dict.get("run_id")):
+            return
         phase_id = payload_dict.get("phase_id")
         if isinstance(phase_id, str):
             normalized_id = phase_id.strip()
@@ -9713,11 +10814,18 @@ class ZeMosaicQtMainWindow(QMainWindow):
 
         current = payload_dict.get("current")
         total = payload_dict.get("total")
-        if isinstance(current, int) and isinstance(total, int) and total > 0:
+        if (
+            not str(stage or "").startswith("zegrid:")
+            and isinstance(current, int)
+            and isinstance(total, int)
+            and total > 0
+        ):
             self.tiles_value_label.setText(f"{current} / {total}")
 
     def _on_worker_stats_updated(self, payload: Dict[str, Any]) -> None:
         if not isinstance(payload, dict):
+            return
+        if not self._zegrid_run_id_allowed(payload.get("run_id")):
             return
         sds_active = self._maybe_detect_sds(payload)
         phase_idx_val = payload.get("phase_index")
@@ -9750,7 +10858,12 @@ class ZeMosaicQtMainWindow(QMainWindow):
         tiles_total = payload.get("tiles_total")
         if sds_active:
             self._update_sds_tiles_counter()
-        elif isinstance(tiles_done, int) and isinstance(tiles_total, int) and tiles_total >= 0:
+        elif (
+            not self._zegrid_counter_is_authority()
+            and isinstance(tiles_done, int)
+            and isinstance(tiles_total, int)
+            and tiles_total >= 0
+        ):
             self.tiles_value_label.setText(f"{tiles_done} / {tiles_total}")
         eta_seconds = payload.get("eta_seconds")
         current_phase_idx = phase_idx if isinstance(phase_idx, int) else (self._sds_current_phase_index or 1)
@@ -9892,6 +11005,7 @@ class ZeMosaicQtMainWindow(QMainWindow):
                 self._elapsed_timer.start()
         elif normalized == "stop":
             self._elapsed_timer.stop()
+            self._close_zegrid_activity()
 
     def _on_worker_raw_file_count_updated(self, current: int, total: int) -> None:
         try:
@@ -9950,6 +11064,7 @@ class ZeMosaicQtMainWindow(QMainWindow):
         except Exception:
             pass
         self._elapsed_timer.stop()
+        self._close_zegrid_activity()
         # ZM-ETA-ALLMODES-R31 D.1: capture the GUI-observed wall duration BEFORE
         # clearing the run start (needed for the legacy/SDS success-only record).
         wall_duration: float | None = None
@@ -9997,6 +11112,9 @@ class ZeMosaicQtMainWindow(QMainWindow):
             # ZM-PROGRESS-CONTRACT-R29: a cancel never reaches 100%.
             if self._progress_agg is not None:
                 self._progress_agg.mark_cancel()
+            if self._p3_progress.active:
+                self._p3_progress.mark_terminal("cancel")
+                self._render_zegrid_p3_progress()
             # ZM-ETA-SERVICE-R30: a cancel produces no completed ETA.
             if self._zegrid_eta is not None:
                 try:
@@ -10042,6 +11160,9 @@ class ZeMosaicQtMainWindow(QMainWindow):
                     self._progress_agg.mark_success()
                     self.progress_bar.setValue(int(self._progress_agg.global_percent))
                     self._last_global_progress = float(self._progress_agg.global_percent)
+                if self._p3_progress.active:
+                    self._p3_progress.mark_terminal("success")
+                    self._render_zegrid_p3_progress()
                 # ZM-ETA-SERVICE-R30: terminal success -> ETA exactly 0.
                 if self._zegrid_eta is not None:
                     try:
@@ -10135,6 +11256,9 @@ class ZeMosaicQtMainWindow(QMainWindow):
         # ZM-PROGRESS-CONTRACT-R29: a failed run never reaches 100%.
         if self._progress_agg is not None:
             self._progress_agg.mark_fail()
+        if self._p3_progress.active:
+            self._p3_progress.mark_terminal("fail")
+            self._render_zegrid_p3_progress()
         # ZM-ETA-SERVICE-R30: a failure produces no completed ETA.
         if self._zegrid_eta is not None:
             try:
@@ -10218,6 +11342,11 @@ class ZeMosaicQtMainWindow(QMainWindow):
         elapsed_h, remainder = divmod(int(elapsed + 0.5), 3600)
         elapsed_m, elapsed_s = divmod(remainder, 60)
         self.elapsed_value_label.setText(f"{elapsed_h:02d}:{elapsed_m:02d}:{elapsed_s:02d}")
+        if self._zegrid_activity_cells:
+            try:
+                self._render_zegrid_activity()
+            except Exception:
+                pass
 
         # ZM-ETA-SERVICE-R30 F3: while ZeGrid is active, the ETA display is owned
         # by the hybrid ETA authority. Tick it (fresh countdown / stale hold) but
@@ -11336,6 +12465,13 @@ class ZeMosaicQtMainWindow(QMainWindow):
         self._run_started_monotonic = time.monotonic()
         self._elapsed_timer.start()
         self._set_processing_state(True)
+        self._bind_progress_cycle(
+            self.worker_controller.active_listener_cycle,
+            run_id=(
+                plan.get("run_id")
+                if self._active_run_is_zegrid else None
+            ),
+        )
         if getattr(self, "_save_stop_when_spawned", False):
             self._save_stop_when_spawned = False
             self._begin_zegrid_save_stop()
