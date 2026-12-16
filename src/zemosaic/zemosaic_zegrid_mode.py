@@ -1273,7 +1273,7 @@ def runtime_concurrency_snapshot() -> dict:
 
 
 def _vram_reservation_bytes_from_plan(
-    retained, decision, mapping, fallback_tile
+    retained, decision, mapping, fallback_tile, *, external_bundle=None
 ):
     """Device bytes the ADMITTED plan reserved for the executing GPU tile.
 
@@ -1285,6 +1285,28 @@ def _vram_reservation_bytes_from_plan(
         if chosen is None and isinstance(retained, dict):
             chosen = retained.get("decision")
         if chosen is None:
+            if external_bundle is not None:
+                contract = getattr(
+                    external_bundle, "external_contract", None
+                )
+                if isinstance(contract, dict):
+                    rec = contract.get("gpu")
+                    if isinstance(rec, dict) and bool(rec.get("admitted")):
+                        batch = rec.get("batch") or {}
+                        host_comp = contract.get("host_components") or {}
+                        n_frames = int(host_comp.get("n_frames") or 0)
+                        positions = int(
+                            batch.get("positions")
+                            or batch.get("selected")
+                            or 0
+                        )
+                        if n_frames > 0 and positions > 0:
+                            return int(
+                                zgex.external_gpu_block_bytes(
+                                    n_frames=int(n_frames),
+                                    positions=int(positions),
+                                )
+                            )
             return None
         tile = None
         if isinstance(mapping, dict):
@@ -11808,6 +11830,7 @@ def _wire_prepare_once_external_selection(
     rejection,
     combine,
     cpu_count,
+    require_prepare_once=False,
 ):
     """Conservative fresh-run A1 policy on the selected external class."""
     info = {
@@ -11820,25 +11843,48 @@ def _wire_prepare_once_external_selection(
         "gpu_admission_binding": None,
     }
     selection["prepare_once"] = info
-    if frozen_admission is not None:
+    frozen_ws = None
+    frozen_a1_enabled = False
+    frozen_checkpoint_tile_size = None
+    if isinstance(frozen_admission, dict):
+        _fws = frozen_admission.get("working_set")
+        if isinstance(_fws, dict):
+            frozen_ws = _fws
+            frozen_a1_enabled = bool(_fws.get("prepare_once_enabled", False))
+            frozen_checkpoint_tile_size = _fws.get("checkpoint_tile_size")
+    _strict_a1 = bool(frozen_a1_enabled or require_prepare_once)
+
+    def _reject(reason, detail=None):
+        info["reason"] = str(reason)
+        info["detail"] = detail
+        if _strict_a1:
+            raise RuntimeError(
+                "A1 prepare_once contract cannot be preserved: "
+                f"{reason}"
+                + (f" ({detail})" if detail else "")
+            )
+        return selection
+
+    if frozen_admission is not None and not frozen_a1_enabled:
         info["reason"] = "frozen_resume_stays_legacy_external"
         return selection
-    if restored_geometry is not None:
+    if restored_geometry is not None and not frozen_a1_enabled:
         info["reason"] = "restored_geometry_stays_legacy_external"
         return selection
-    if checkpoint_run_id is not None:
+    if (
+        checkpoint_run_id is not None
+        and not _strict_a1
+        and frozen_admission is None
+    ):
         info["reason"] = "durable_resume_run_stays_legacy_external"
         return selection
     if not zsp.is_bounded(_STACK_STORAGE_PROFILE):
-        info["reason"] = "bounded_storage_required_for_a1"
-        return selection
+        return _reject("bounded_storage_required_for_a1")
     mode = str(cell_gauge_mode or "global").strip().lower()
     if mode == "per_cell":
-        info["reason"] = "per_cell_gauge_conservative_legacy_fallback"
-        return selection
+        return _reject("per_cell_gauge_conservative_legacy_fallback")
     if mode not in ("global", "auto"):
-        info["reason"] = f"unsupported_cell_gauge_mode:{mode}"
-        return selection
+        return _reject(f"unsupported_cell_gauge_mode:{mode}")
     source_h = source_w = 0
     for _d in descs or ():
         try:
@@ -11927,17 +11973,18 @@ def _wire_prepare_once_external_selection(
                     cache_active = True
     if plan.get("refused"):
         if str(plan.get("reason", "")).startswith("plan_error:"):
-            info["reason"] = "a1_" + str(plan["reason"])
-            info["detail"] = str(plan.get("detail"))
-            return selection
-        info["reason"] = f"a1_plan_refused:{plan.get('reason')}"
+            return _reject(
+                "a1_" + str(plan["reason"]), str(plan.get("detail"))
+            )
         smallest = plan.get("smallest_unit") or {}
-        info["detail"] = (
+        _plan_detail = (
             f"smallest exact unit peak "
             f"{(smallest.get('ram') or {}).get('peak_bytes')} B / disk "
             f"{(smallest.get('disk') or {}).get('disk_envelope_bytes')} B"
         )
-        return selection
+        return _reject(
+            f"a1_plan_refused:{plan.get('reason')}", _plan_detail
+        )
     checkpoints_required = bool(
         _tile_checkpoints_requested() and output_dir is not None
     )
@@ -11945,14 +11992,12 @@ def _wire_prepare_once_external_selection(
         str(plan.get("mode")) != "whole_cell"
         or int(plan.get("extent_count") or 0) != 1
     ):
-        info["reason"] = (
+        return _reject(
             "durable_tile_checkpoints_require_whole_cell_prepare_once"
         )
-        return selection
     serial_peak, two_peak, plan_producers, effective_peak = _peak_for(plan)
     if effective_peak > phase_budget:
-        info["reason"] = "a1_host_peak_exceeds_external_phase_budget"
-        return selection
+        return _reject("a1_host_peak_exceeds_external_phase_budget")
     resources = _a1_resources(cache_active)
     host_src = (
         dict(plan["two_producer_ram"]["host"])
@@ -11989,6 +12034,18 @@ def _wire_prepare_once_external_selection(
         plan["disk"]["disk_envelope_bytes"]
     )
     selection["pricing"] = pricing
+    _pb = dict(selection.get("phase_budgets") or {})
+    if _pb:
+        _pb.update({
+            "margin_ceiling_bytes": int(phase_budget),
+            "reduction_budget_bytes": int(phase_budget),
+            "host_peak_bytes": int(effective_peak),
+            "host_components": dict(host_comp),
+            "residual_batch_budget_bytes": max(
+                0, int(phase_budget) - int(effective_peak)
+            ),
+        })
+        selection["phase_budgets"] = _pb
     options = {
         "ram_budget_bytes": int(effective_peak),
         "reduction_block": int(tile),
@@ -12014,6 +12071,42 @@ def _wire_prepare_once_external_selection(
         "preparation_resources": dict(resources),
         "planned_cache_active": bool(cache_active),
     }
+    if frozen_a1_enabled:
+        _frozen_ck_expected = (
+            None
+            if frozen_checkpoint_tile_size is None
+            else int(frozen_checkpoint_tile_size)
+        )
+        _planned_ck = (
+            None
+            if options.get("checkpoint_tile_size") is None
+            else int(options["checkpoint_tile_size"])
+        )
+        if _planned_ck != _frozen_ck_expected:
+            return _reject(
+                "frozen_prepare_once_checkpoint_tile_mismatch",
+                (
+                    f"frozen A1 checkpoint_tile_size "
+                    f"{_frozen_ck_expected!r} cannot be preserved "
+                    f"(planned {_planned_ck!r})"
+                ),
+            )
+        if (
+            frozen_checkpoint_tile_size is not None
+            and (
+                str(plan.get("mode")) != "whole_cell"
+                or int(plan.get("extent_count") or 0) != 1
+                or int(tile) != int(frozen_checkpoint_tile_size)
+            )
+        ):
+            return _reject(
+                "frozen_prepare_once_whole_cell_mismatch",
+                (
+                    f"frozen A1 whole_cell tile "
+                    f"{int(frozen_checkpoint_tile_size)} cannot be preserved "
+                    f"(mode={plan.get('mode')!r}, tile={int(tile)})"
+                ),
+            )
     info.update({
         "enabled": True,
         "reason": "fresh_external_a1_admitted",
@@ -12025,6 +12118,170 @@ def _wire_prepare_once_external_selection(
         "plan": plan,
     })
     return selection
+
+
+def _reconcile_frozen_external_batch_transition(
+    selection,
+    *,
+    frozen_batch: int,
+    gpu_record,
+    prepare_once_enabled: bool,
+) -> dict | None:
+    """Produce ONE truthful shrink-only transition for a frozen resume.
+
+    Host RAM and GPU device-block repricing can both shrink the staging batch
+    before task construction. The durable transition must describe the
+    ORIGINAL frozen batch -> the FINAL executed batch, with accounting for the
+    governing bottleneck domain. Growth or an unprovable shrink fails closed;
+    no transition is fabricated for an unchanged batch.
+    """
+    frozen = int(frozen_batch)
+    if frozen < 1:
+        raise RuntimeError(
+            f"frozen external column_batch must be >= 1, got {frozen_batch!r}"
+        )
+    final_raw = selection.get("column_batch")
+    if final_raw is None:
+        raise RuntimeError(
+            "frozen external selection has no final column_batch"
+        )
+    final = int(final_raw)
+    if final < 1:
+        raise RuntimeError(
+            f"external selection column_batch must be >= 1, got {final_raw!r}"
+        )
+    if final > frozen:
+        raise RuntimeError(
+            "frozen external column_batch growth refused: "
+            f"frozen={frozen} -> selection={final}"
+        )
+    gpu_transition = selection.pop("gpu_batch_transition", None)
+    host_transition = selection.get("batch_transition")
+    a1_note = (
+        "; A1 prepare_once whole-cell contract preserved"
+        if bool(prepare_once_enabled) else ""
+    )
+    if final == frozen:
+        # No shrink: no transition may remain (a stale candidate key would
+        # otherwise claim a move that never happened).
+        selection.pop("batch_transition", None)
+        return None
+
+    host_ok = False
+    required = admitted = budget = None
+    reason = None
+    if isinstance(host_transition, dict):
+        try:
+            h_from = int(host_transition["from_batch"])
+            h_to = int(host_transition["to_batch"])
+            h_frozen = int(host_transition["frozen_batch"])
+            h_required = int(host_transition["required_peak_bytes"])
+            h_admitted = int(host_transition["admitted_peak_bytes"])
+            h_budget = int(host_transition["phase_budget_bytes"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError(
+                f"malformed frozen external host batch transition: {exc}"
+            ) from exc
+        if (
+            h_from == frozen
+            and h_frozen == frozen
+            and h_to == final
+            and h_required > h_budget >= h_admitted
+        ):
+            host_ok = True
+            required, admitted, budget = h_required, h_admitted, h_budget
+            reason = str(host_transition.get("reason") or "")
+
+    device_ok = False
+    if (
+        isinstance(gpu_transition, dict)
+        and isinstance(gpu_record, dict)
+    ):
+        try:
+            gt_from = int(gpu_transition["from_batch"])
+            gt_to = int(gpu_transition["to_batch"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError(
+                f"malformed frozen external GPU batch transition: {exc}"
+            ) from exc
+        if gt_to != final or gt_from < final or gt_from > frozen:
+            raise RuntimeError(
+                "inconsistent GPU batch transition vs final selection "
+                f"(gpu {gt_from}->{gt_to}, frozen={frozen}, final={final})"
+            )
+        device = gpu_record.get("device")
+        if isinstance(device, dict):
+            try:
+                n_frames = int(gpu_record["n_frames"])
+                block_budget = int(device["block_budget_bytes"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    f"malformed external GPU device record: {exc}"
+                ) from exc
+            if n_frames >= 1 and block_budget >= 1:
+                req_dev = int(zgex.external_gpu_block_bytes(
+                    n_frames=n_frames, positions=frozen
+                ))
+                adm_dev = int(zgex.external_gpu_block_bytes(
+                    n_frames=n_frames, positions=final
+                ))
+                if req_dev > block_budget >= adm_dev:
+                    device_ok = True
+                    required, admitted, budget = (
+                        req_dev, adm_dev, block_budget
+                    )
+
+    if device_ok:
+        scopes = []
+        if isinstance(host_transition, dict):
+            scopes.append("external host peak")
+        scopes.append("GPU device block")
+        scope_text = " and ".join(scopes)
+        reason = (
+            f"frozen column_batch {frozen} did not fit the governing "
+            f"{scope_text} budget (required {required} B > budget "
+            f"{budget} B); the largest smaller admissible batch {final} "
+            f"fits at {admitted} B (staging-only change; backend/class/tile/"
+            f"geometry/science unchanged; identity unchanged{a1_note})"
+        )
+        domain = "gpu_device_block"
+    elif host_ok:
+        if not reason or not reason.strip():
+            reason = (
+                f"frozen column_batch {frozen} exceeded the external host "
+                f"phase budget {budget} B at {required} B; the re-derived "
+                f"batch {final} fits at {admitted} B (staging-only change, "
+                f"identity unchanged{a1_note})"
+            )
+        elif bool(prepare_once_enabled) and "A1 prepare_once" not in reason:
+            reason = (
+                reason.rstrip(". ")
+                + a1_note
+                + " (staging-only change, identity unchanged)"
+            )
+        domain = "host_peak"
+    else:
+        raise RuntimeError(
+            "frozen external column_batch shrink cannot be proven against "
+            f"the governing budget (frozen={frozen}, final={final}, "
+            f"host_transition={host_transition!r}, "
+            f"gpu_transition={gpu_transition!r}, gpu_record_present="
+            f"{isinstance(gpu_record, dict)})"
+        )
+
+    transition = {
+        "schema": zres.COLUMN_BATCH_TRANSITION_SCHEMA,
+        "from_batch": int(frozen),
+        "to_batch": int(final),
+        "frozen_batch": int(frozen),
+        "required_peak_bytes": int(required),
+        "admitted_peak_bytes": int(admitted),
+        "phase_budget_bytes": int(budget),
+        "reason": str(reason),
+        "budget_domain": str(domain),
+    }
+    selection["batch_transition"] = transition
+    return transition
 
 
 def _working_set_block(
@@ -12165,6 +12422,39 @@ def _cell_task(cell, patch, mem, cache_dir, mode, bound, storage_profile, extern
     return task
 
 
+def _cell_external_task_info(external_info, mem):
+    """Project the global external GPU record to ONE Cell's contributor count.
+
+    The external GPU admission is priced once for the worst Cell (max N
+    contributors). A Cell with fewer contributors consumes strictly less device
+    workspace; its task carries a copy whose ``n_frames`` is the ACTUAL provider
+    count so the A1 binding revalidation can prove that conservative subset
+    against the SAME original caps. Caps/budgets are never changed, and a Cell
+    with MORE contributors than admitted is left unprojected (fail closed).
+    """
+    info = dict(external_info)
+    gpu = info.get("gpu")
+    if not isinstance(gpu, dict):
+        return info
+    try:
+        admitted_n = int(gpu.get("n_frames"))
+        cell_n = int(len(getattr(mem, "patch_ids", ()) or ()))
+    except Exception:  # noqa: BLE001 - malformed record stays unprojected
+        return info
+    if (
+        admitted_n >= 1
+        and cell_n >= 1
+        and cell_n < admitted_n
+        and not isinstance(gpu.get("n_frames"), bool)
+    ):
+        projected = dict(gpu)
+        projected["n_frames"] = int(cell_n)
+        projected["admitted_n_frames"] = int(admitted_n)
+        projected["cell_projection"] = "actual_n_frames_le_admitted"
+        info["gpu"] = projected
+    return info
+
+
 def _build_execution_bundle(
     canvas,
     descs,
@@ -12210,6 +12500,7 @@ def _build_execution_bundle(
     gpu_probe=None,
     active_scheduler=False,
     cell_gauge_mode=None,
+    require_prepare_once=False,
 ):
     """Build the COMPLETE executable bundle under the PLAN budget (ZM-ZEGRID-R41-B).
 
@@ -12287,6 +12578,9 @@ def _build_execution_bundle(
         and _frozen_external
         and _frozen_admission is not None
         and str(_frozen_admission.get("backend")) == "cpu"
+        and not bool((_frozen_ws_policy or {}).get(
+            "prepare_once_enabled", False
+        ))
         # The external class lives on the bounded (file-backed) profile; the
         # upgrade must stay in that SAME profile, never a dense re-derivation.
         and zsp.is_bounded(zsp.normalize_storage_profile(_STACK_STORAGE_PROFILE))
@@ -13027,6 +13321,7 @@ def _build_execution_bundle(
                     rejection=str(rejection),
                     combine=str(combine),
                     cpu_count=int(cpu_count or os.cpu_count() or 1),
+                    require_prepare_once=bool(require_prepare_once),
                 )
                 _po_info = external_selection.get("prepare_once") or {}
                 if bool(_po_info.get("enabled")) and isinstance(
@@ -13099,6 +13394,10 @@ def _build_execution_bundle(
                 if _external_gpu_used:
                     plan["gpu_serialized"] = True
                     plan["gpu_owner"] = zgex.GPU_EXTERNAL_OWNER_MODE
+                    # Single-owner external GPU is strictly K=1 serialized:
+                    # never publish a multi-cell reservation/dispatch cap that
+                    # would let the CPU-wave executor run a parallel pool.
+                    plan.pop("reservation", None)
                     # The batch may have been SHRUNK to fit the device; the
                     # published host envelope must be the re-priced one.
                     plan["stack_total_bytes"] = int(
@@ -13123,6 +13422,25 @@ def _build_execution_bundle(
                         "working_set_class": WORKING_SET_EXTERNAL,
                         "external_gpu": dict(_external_gpu_record),
                     }
+                if (
+                    _frozen_external
+                    and _frozen_ws_policy is not None
+                    and _frozen_ws_policy.get("column_batch") is not None
+                ):
+                    # F1: host and GPU device-block repricing may both have
+                    # shrunk the staging batch. Produce ONE transition from
+                    # the DURABLE frozen batch to the FINAL selected batch
+                    # before tasks/working-set block/contract are built.
+                    _reconcile_frozen_external_batch_transition(
+                        external_selection,
+                        frozen_batch=int(
+                            _frozen_ws_policy["column_batch"]
+                        ),
+                        gpu_record=_external_gpu_record,
+                        prepare_once_enabled=bool(
+                            (_po_info or {}).get("enabled")
+                        ),
+                    )
             else:
                 # The RAM class is exhausted and the NEXT (external) class was
                 # priced at this geometry. Its disk/observation refusal must be
@@ -13552,7 +13870,8 @@ def _build_execution_bundle(
                 cell_tasks.append(_cell_task(
                     cell, patch, mem, cache_dir, "external",
                     int(external_selection["host_peak_bytes"]),
-                    _profile, _external_task_info))
+                    _profile,
+                    _cell_external_task_info(_external_task_info, mem)))
             else:
                 bound_b = (
                     gpu_stream_b
@@ -17163,6 +17482,41 @@ def _r55_external_a1_gpu_candidate_status(
     return status
 
 
+def _r55_bundle_external_gpu_admitted(bundle) -> bool:
+    """True only for an external_spool bundle whose GPU admission is genuine."""
+    if bundle is None:
+        return False
+    if str(getattr(bundle, "stack_working_set", "")) != WORKING_SET_EXTERNAL:
+        return False
+    if not bool(getattr(bundle, "gpu_used", False)):
+        return False
+    contract = getattr(bundle, "external_contract", None)
+    if not isinstance(contract, dict):
+        return False
+    if str(contract.get("class")) != WORKING_SET_EXTERNAL:
+        return False
+    if str(contract.get("backend")) != "gpu":
+        return False
+    rec = getattr(bundle, "external_gpu", None)
+    if not isinstance(rec, dict):
+        rec = contract.get("gpu")
+    if not isinstance(rec, dict) or not bool(rec.get("admitted")):
+        return False
+    if str(rec.get("selected_backend")) != "gpu":
+        return False
+    if str(rec.get("effective_backend")) != "gpu":
+        return False
+    return True
+
+
+def _r55_bundle_external_a1_enabled(bundle) -> bool:
+    contract = getattr(bundle, "external_contract", None)
+    if not isinstance(contract, dict):
+        return False
+    po = contract.get("prepare_once")
+    return isinstance(po, dict) and bool(po.get("enabled"))
+
+
 def _r55_external_grid_candidates(
     *,
     canvas,
@@ -19119,7 +19473,7 @@ def _r55_active_apply(
                 # never the column-batch block alone.
                 int(external_contract["host_peak_bytes"]),
                 getattr(bundle, "storage_profile", _STACK_STORAGE_PROFILE),
-                external_contract))
+                _cell_external_task_info(external_contract, mem)))
         else:
             cell_tasks.append(_cell_task(
                 cell, patch, mem, cache_dir, "stream", stream_b,
@@ -21653,6 +22007,343 @@ def _r55_external_batch_repricing(contract, *, column_batch: int) -> dict:
     }
 
 
+def _r55_external_a1_batch_successor(*, contract, phase_budget_bytes: int) -> dict:
+    """A1-aware shrink-only column-batch repricing for a frozen contract.
+
+    Preserves the frozen A1 whole-cell contract, checkpoint tile and GPU
+    admission cap while re-pricing the staging batch, host peak, A1 RAM budget
+    and GPU binding. A bounded deterministic batch ladder is tried strictly
+    downwards; if none can preserve A1 (or its GPU binding), the returned
+    record is an explicit ``admissible=False`` refusal (never a silent A1
+    drop or backend switch).
+    """
+    budget = int(phase_budget_bytes)
+    if budget < 1:
+        raise ValueError(
+            f"phase_budget_bytes must be positive, got {phase_budget_bytes!r}"
+        )
+    if not isinstance(contract, dict):
+        raise zsched.SchedulerConfigError(
+            "A1 external contract must be a mapping"
+        )
+    frozen = int(contract.get("column_batch") or 0)
+    if frozen < 1:
+        raise zsched.SchedulerConfigError(
+            f"frozen A1 column_batch must be >= 1, got {frozen!r}"
+        )
+    po = contract.get("prepare_once")
+    opts = contract.get("prepare_once_options")
+    if not isinstance(po, dict) or not bool(po.get("enabled")):
+        raise zsched.SchedulerConfigError(
+            "A1 contract is missing its enabled prepare_once block"
+        )
+    if not isinstance(opts, dict) or not isinstance(
+        opts.get("preparation_resources"), dict
+    ):
+        raise zsched.SchedulerConfigError(
+            "frozen A1 contract is missing prepare_once_options resources"
+        )
+    components = contract.get("host_components")
+    if not isinstance(components, dict) or not components:
+        raise zsched.SchedulerConfigError(
+            "frozen A1 contract must carry its explicit HOST component model"
+        )
+    try:
+        n = int(components["n_frames"])
+        h = int(components["patch_hw"][0])
+        w = int(components["patch_hw"][1])
+        c = int(components["channels"])
+        tile = int(contract["tile_size"])
+        halo = int(contract.get("halo_px") or 0)
+    except (KeyError, TypeError, ValueError, IndexError) as exc:
+        raise zsched.SchedulerConfigError(
+            f"the frozen A1 external HOST component model is malformed: {exc}"
+        ) from exc
+    reduction_block = opts.get("reduction_block", tile)
+    checkpoint_tile = opts.get("checkpoint_tile_size")
+    checkpoints_required = bool(
+        contract.get("checkpoint_root") is not None
+        or checkpoint_tile is not None
+    )
+    planned_mode = str(opts.get("planned_mode") or "whole_cell")
+    max_extent_rows = opts.get("max_extent_rows")
+    resources = dict(opts["preparation_resources"])
+    requested_producers = int(opts.get("producers") or 1)
+    free_disk_bytes = int(
+        contract.get("free_bytes_observed")
+        or contract.get("disk_envelope_bytes")
+        or 0
+    )
+    resident_unit_bytes = int(contract.get("resident_unit_bytes") or 0)
+    result_unit_bytes = int(contract.get("result_unit_bytes") or 0)
+    equalize_rgb = bool(contract.get("equalize_rgb", False))
+    rejection = str(
+        contract.get("rejection", "winsorized_sigma_clip")
+    )
+    combine = str(contract.get("combine", "mean"))
+    required_peak = int(contract.get("host_peak_bytes") or 0)
+    if required_peak < 1:
+        raise zsched.SchedulerConfigError(
+            "frozen A1 contract carries no positive host_peak_bytes"
+        )
+    if required_peak <= budget:
+        return {
+            "already_fits": True,
+            "admissible": False,
+            "required_peak_bytes": int(required_peak),
+            "phase_budget_bytes": int(budget),
+        }
+
+    def _ladder():
+        vals = []
+        if int(frozen) <= 64:
+            vals = list(range(int(frozen) - 1, 0, -1))
+        else:
+            for frac in (
+                0.875, 0.75, 0.625, 0.5, 0.375, 0.25, 0.125,
+                0.0625, 0.03125, 0.015625, 0.0078125,
+            ):
+                candidate = max(1, int(int(frozen) * frac))
+                if candidate < int(frozen) and candidate not in vals:
+                    vals.append(int(candidate))
+            candidate = int(frozen) // 2
+            while candidate > 1:
+                if candidate not in vals:
+                    vals.append(int(candidate))
+                candidate = max(1, candidate // 2)
+            if 1 not in vals:
+                vals.append(1)
+            vals = sorted(set(vals), reverse=True)
+        return [v for v in vals if 1 <= int(v) < int(frozen)]
+
+    old_effective = int(
+        contract.get("effective_column_batch") or frozen
+    )
+    trials = []
+    last_reason = "no_admissible_column_batch"
+    for candidate_batch in _ladder():
+        try:
+            plan = zext.plan_prepare_once_extents(
+                n_frames=n,
+                height=h,
+                width=w,
+                channels=c,
+                halo_px=halo,
+                reduction_block=reduction_block,
+                column_batch=int(candidate_batch),
+                ram_budget_bytes=int(budget),
+                free_disk_bytes=int(free_disk_bytes),
+                resident_unit_bytes=int(resident_unit_bytes),
+                result_unit_bytes=int(result_unit_bytes),
+                rejection_sink=True,
+                equalize_rgb=equalize_rgb,
+                rejection=rejection,
+                combine=combine,
+                max_extent_rows=max_extent_rows,
+                preparation_resources=resources,
+            )
+        except Exception as exc:  # noqa: BLE001 - explicit trial refusal
+            last_reason = f"a1_plan_error:{type(exc).__name__}"
+            trials.append({
+                "column_batch": int(candidate_batch),
+                "reason": last_reason,
+                "detail": str(exc),
+            })
+            continue
+        if plan.get("refused"):
+            last_reason = f"a1_plan_refused:{plan.get('reason')}"
+            trials.append({
+                "column_batch": int(candidate_batch),
+                "reason": last_reason,
+            })
+            continue
+        if checkpoints_required:
+            if (
+                str(plan.get("mode")) != "whole_cell"
+                or int(plan.get("extent_count") or 0) != 1
+                or checkpoint_tile is None
+                or int(reduction_block) != int(checkpoint_tile)
+                or int(tile) != int(checkpoint_tile)
+            ):
+                last_reason = "a1_checkpoint_whole_cell_not_preserved"
+                trials.append({
+                    "column_batch": int(candidate_batch),
+                    "reason": last_reason,
+                })
+                continue
+        elif planned_mode and str(plan.get("mode")) != planned_mode:
+            last_reason = "a1_plan_mode_changed"
+            trials.append({
+                "column_batch": int(candidate_batch),
+                "reason": last_reason,
+            })
+            continue
+        serial_peak = int(plan["ram"]["peak_bytes"])
+        two_peak = int(plan["two_producer_ram"]["peak_bytes"])
+        effective_producers = 1
+        if int(requested_producers) == 2 and two_peak <= int(budget):
+            effective_producers = 2
+            effective_peak = max(serial_peak, two_peak)
+        else:
+            effective_peak = serial_peak
+        if effective_peak > int(budget):
+            last_reason = "a1_host_peak_exceeds_phase_budget"
+            trials.append({
+                "column_batch": int(candidate_batch),
+                "reason": last_reason,
+                "peak_bytes": int(effective_peak),
+            })
+            continue
+        extents = list(plan.get("extents") or [])
+        max_bh = max(
+            (int(e["reduction_block_hw"][0]) for e in extents),
+            default=1,
+        )
+        max_bw = max(
+            (int(e["reduction_block_hw"][1]) for e in extents),
+            default=1,
+        )
+        resolved = zext.resolve_column_batch(
+            int(candidate_batch),
+            interior_hw=(int(max_bh), int(max_bw)),
+            channels=c,
+        )
+        positions = int(resolved["batch_positions"])
+        new_effective = int(resolved["effective_column_batch"])
+        if int(new_effective) >= int(old_effective):
+            last_reason = "a1_batch_effective_gain_none"
+            trials.append({
+                "column_batch": int(candidate_batch),
+                "reason": last_reason,
+                "effective_column_batch": int(new_effective),
+            })
+            continue
+        binding = None
+        if str(contract.get("backend")) == "gpu":
+            binding = zext.validate_prepare_once_gpu_admission(
+                contract.get("gpu"),
+                n_frames=n,
+                channels=c,
+                actual_positions=int(positions),
+                actual_interior_hw=(int(max_bh), int(max_bw)),
+                a1_host_peak_bytes=int(effective_peak),
+                a1_ram_budget_bytes=int(budget),
+            )
+            if not bool(binding.get("ok")):
+                last_reason = str(
+                    binding.get("reason") or "gpu_admission_binding_failed"
+                )
+                trials.append({
+                    "column_batch": int(candidate_batch),
+                    "reason": last_reason,
+                    "binding": dict(binding),
+                })
+                continue
+            if not isinstance(binding, dict):
+                last_reason = "gpu_admission_binding_failed"
+                trials.append({
+                    "column_batch": int(candidate_batch),
+                    "reason": last_reason,
+                })
+                continue
+        new_opts = dict(opts)
+        new_opts.update({
+            "ram_budget_bytes": int(effective_peak),
+            "reduction_block": int(reduction_block),
+            "max_extent_rows": (
+                int(plan["band_rows"])
+                if str(plan.get("mode")) == "banded" else None
+            ),
+            "producers": int(effective_producers),
+            "planned_host_peak_bytes": int(effective_peak),
+            "planned_serial_ram_bytes": int(serial_peak),
+            "planned_two_producer_ram_bytes": int(two_peak),
+            "planned_mode": str(plan["mode"]),
+            "planned_extent_count": int(plan["extent_count"]),
+            "planned_producers_requested": int(effective_producers),
+            "planned_disk_envelope_bytes": int(
+                plan["disk"]["disk_envelope_bytes"]
+            ),
+        })
+        new_po = dict(po)
+        new_po["plan"] = dict(plan)
+        new_po["options"] = dict(new_opts)
+        new_po["detail"] = (
+            f"repriced column_batch={int(candidate_batch)} "
+            f"host_peak={int(effective_peak)} B"
+        )
+        if binding is not None:
+            new_po["gpu_admission_binding"] = dict(binding)
+        successor = dict(contract)
+        host_comp = dict(contract.get("host_components") or {})
+        host_comp["peak_bytes"] = int(effective_peak)
+        host_comp["disk_bytes_in_host_peak"] = 0
+        host_comp["equalize_rgb"] = bool(equalize_rgb)
+        successor.update({
+            "column_batch": int(candidate_batch),
+            "requested_column_batch": int(resolved["requested_column_batch"]),
+            "effective_column_batch": int(resolved["effective_column_batch"]),
+            "column_batch_clamped": bool(resolved["column_batch_clamped"]),
+            "cache_budget_bytes": max(0, int(budget) - int(effective_peak)),
+            "reduction_workspace_bytes": int(effective_peak),
+            "host_peak_bytes": int(effective_peak),
+            "host_components": host_comp,
+            "phase_budget_bytes": int(budget),
+            "reduction_budget_bytes": int(budget),
+            "residual_batch_budget_bytes": max(
+                0, int(budget) - int(effective_peak)
+            ),
+            "prepare_once": new_po,
+            "prepare_once_options": dict(new_opts),
+        })
+        phase_budgets = dict(contract.get("phase_budgets") or {})
+        if phase_budgets:
+            phase_budgets.update({
+                "margin_ceiling_bytes": int(budget),
+                "reduction_budget_bytes": int(budget),
+                "host_peak_bytes": int(effective_peak),
+                "host_components": dict(host_comp),
+                "residual_batch_budget_bytes": max(
+                    0, int(budget) - int(effective_peak)
+                ),
+            })
+            successor["phase_budgets"] = phase_budgets
+        return {
+            "already_fits": False,
+            "admissible": True,
+            "required_peak_bytes": int(required_peak),
+            "admitted_peak_bytes": int(effective_peak),
+            "phase_budget_bytes": int(budget),
+            "contract": successor,
+            "trials": trials,
+            "transition": {
+                "schema": zres.COLUMN_BATCH_TRANSITION_SCHEMA,
+                "from_batch": int(frozen),
+                "to_batch": int(candidate_batch),
+                "frozen_batch": int(frozen),
+                "required_peak_bytes": int(required_peak),
+                "admitted_peak_bytes": int(effective_peak),
+                "phase_budget_bytes": int(budget),
+                "reason": (
+                    f"A1 RUN checkpoint phase budget {int(budget)} B < the "
+                    f"frozen external host peak {int(required_peak)} B; the "
+                    f"frozen column_batch {int(frozen)} was re-derived to "
+                    f"{int(candidate_batch)} while preserving the whole-cell "
+                    "A1 prepare_once contract, checkpoint tile and GPU admission "
+                    "binding (staging-only change, identity unchanged)"
+                ),
+            },
+        }
+    return {
+        "already_fits": False,
+        "admissible": False,
+        "reason_code": str(last_reason or "no_admissible_column_batch"),
+        "required_peak_bytes": int(required_peak),
+        "phase_budget_bytes": int(budget),
+        "trials": trials,
+    }
+
+
 def _r55_external_batch_successor(*, contract, phase_budget_bytes: int) -> dict:
     """Derive the SHRINK-ONLY column-batch successor of a frozen contract.
 
@@ -21673,6 +22364,14 @@ def _r55_external_batch_successor(*, contract, phase_budget_bytes: int) -> dict:
     if budget < 1:
         raise ValueError(
             f"phase_budget_bytes must be positive, got {phase_budget_bytes!r}"
+        )
+    _a1_po = (
+        contract.get("prepare_once")
+        if isinstance(contract, dict) else None
+    )
+    if isinstance(_a1_po, dict) and bool(_a1_po.get("enabled")):
+        return _r55_external_a1_batch_successor(
+            contract=contract, phase_budget_bytes=budget
         )
     frozen = int(contract["column_batch"])
     priced = _r55_external_batch_repricing(contract, column_batch=frozen)
@@ -21789,6 +22488,84 @@ def _r55_external_batch_successor(*, contract, phase_budget_bytes: int) -> dict:
             "helper": "external_stream.shrink_frozen_column_batch",
         },
     }
+
+
+def _r55_rebind_external_decision_after_batch_shrink(
+    decision, bundle, *, mapping: dict
+):
+    """Rebind the ACTIVE decision to a successor external contract's host peak.
+
+    A column-batch shrink lowers the frozen external host peak. The scheduler
+    context and candidate MUST price that successor (never the pre-shrink
+    peak), otherwise the next wave's checkpoint sees a stale infeasible
+    candidate and refuses although the successor fits. Only the same tuple
+    (or a shrink of it) is admitted; growth or a failed rematerialization is a
+    hard internal refusal.
+    """
+    contract = _r55_external_contract(bundle)
+    ctx = _r55_active_external_context(
+        decision.facts,
+        bundle,
+        cache_workers_cap=int(decision.cache_workers),
+    )
+    current = decision.plan_set.chosen
+    materialized = zsched.materialize_active_candidate(ctx, current)
+    if not bool(materialized.feasible):
+        raise zsched.SchedulerConfigError(
+            "the successor external contract candidate is infeasible after "
+            f"batch shrink ({materialized.reason_code}: "
+            f"{materialized.infeasible_reason})"
+        )
+    zsched.assert_shrink_only(current, materialized)
+    tile_ladder = (int(contract["tile_size"]),)
+    workers_ladder = tuple(int(w) for w in zsched.WORKERS_LADDER)
+    new_mapping = zsched.active_mapping_for_candidate(
+        materialized,
+        tile_ladder=tile_ladder,
+        workers_ladder=workers_ladder,
+    )
+    for _key in (
+        "units_in_flight", "workers_per_unit", "prefetch_units",
+    ):
+        if int(new_mapping[_key]) > int(mapping[_key]):
+            raise zsched.SchedulerConfigError(
+                "successor external decision grew mapping field "
+                f"{_key}: {new_mapping[_key]} > {mapping[_key]}"
+            )
+    if (
+        mapping.get("cpu_streaming_tile") is not None
+        and new_mapping.get("cpu_streaming_tile") is not None
+        and int(new_mapping["cpu_streaming_tile"])
+        > int(mapping["cpu_streaming_tile"])
+    ):
+        raise zsched.SchedulerConfigError(
+            "successor external decision grew the spool tile"
+        )
+    plan_set = zsched.plan_joint(
+        zsched.JointPlanInput(contexts=(ctx,)),
+        phase_requests=_r55_active_phase_requests(decision.facts),
+        mode=zsched.MODE_ACTIVE,
+    )
+    zsched.assert_shrink_only(current, plan_set.chosen)
+    chosen_mapping = zsched.active_mapping_for_candidate(
+        plan_set.chosen,
+        tile_ladder=tile_ladder,
+        workers_ladder=workers_ladder,
+    )
+    for _key in (
+        "units_in_flight", "workers_per_unit", "prefetch_units",
+    ):
+        if int(chosen_mapping[_key]) > int(mapping[_key]):
+            raise zsched.SchedulerConfigError(
+                "replanned successor external decision grew mapping field "
+                f"{_key}: {chosen_mapping[_key]} > {mapping[_key]}"
+            )
+    return replace(
+        decision,
+        plan_set=plan_set,
+        mapping=chosen_mapping,
+        stream_context=ctx,
+    )
 
 
 def _r55_run_checkpoint(
@@ -22133,6 +22910,35 @@ def _r55_run_checkpoint(
                             _internal_record["detail"],
                             record=_internal_record,
                         )
+                    try:
+                        _successor_decision = (
+                            _r55_rebind_external_decision_after_batch_shrink(
+                                decision, _shrunk_bundle, mapping=mapping
+                            )
+                        )
+                    except (
+                        zsched.SchedulerError,
+                        rcontract.RamContractError,
+                    ) as exc:
+                        _internal_record = _record(
+                            "refused", candidate, mapping, examined, False
+                        )
+                        _internal_record["reason_code"] = (
+                            renv.REASON_INTERNAL_ERROR
+                        )
+                        _internal_record["detail"] = (
+                            "the successor external contract cannot be rebound "
+                            f"to the ACTIVE decision: {exc}"
+                        )
+                        raise _R55RunRefused(
+                            renv.REASON_INTERNAL_ERROR,
+                            _internal_record["detail"],
+                            record=_internal_record,
+                        ) from exc
+                    _successor_candidate = (
+                        _successor_decision.plan_set.chosen
+                    )
+                    _successor_mapping = dict(_successor_decision.mapping)
                     examined.append(
                         {
                             "step": "column_batch",
@@ -22170,7 +22976,8 @@ def _r55_run_checkpoint(
                         }
                     )
                     record = _record(
-                        "accepted", candidate, mapping, examined, True
+                        "accepted", _successor_candidate,
+                        _successor_mapping, examined, True,
                     )
                     record["batch_shrink"] = dict(_transition)
                     record["phase_budget_bytes"] = int(_phase_budget)
@@ -22178,8 +22985,9 @@ def _r55_run_checkpoint(
                         "record": record,
                         "deterministic_record": _deterministic(record),
                         "bundle": _shrunk_bundle,
-                        "candidate": candidate,
-                        "mapping": mapping,
+                        "candidate": _successor_candidate,
+                        "mapping": _successor_mapping,
+                        "decision": _successor_decision,
                     }
             record = _record("refused", candidate, mapping, examined, False)
             record["reason_code"] = reason
@@ -22653,20 +23461,37 @@ def _r55_run_store_working_set(bundle, execution_contract) -> dict:
         ):
             block = getattr(bundle, "working_set_block", None) or {}
             _ext = getattr(bundle, "external_contract", None) or {}
-            return {
+            _ws = {
                 "class": WORKING_SET_EXTERNAL,
                 "tile_px": int(_ext.get("tile_size") or block.get("tile_size") or 0),
                 "column_batch": int(
                     _ext.get("column_batch") or block.get("column_batch") or 0
                 ),
             }
+            _po = (
+                dict(_ext.get("prepare_once") or {})
+                if isinstance(_ext, dict) else {}
+            )
+            if bool(_po.get("enabled")):
+                _opts = (
+                    dict(_ext.get("prepare_once_options") or {})
+                    if isinstance(_ext.get("prepare_once_options"), dict)
+                    else {}
+                )
+                _ws["prepare_once_enabled"] = True
+                _ws["checkpoint_tile_size"] = (
+                    None
+                    if _opts.get("checkpoint_tile_size") is None
+                    else int(_opts["checkpoint_tile_size"])
+                )
+            return _ws
         return {
             "class": WORKING_SET_RAM_TILE,
             "tile_px": int(execution_contract["tile_px"]),
             "column_batch": None,
         }
     block = getattr(bundle, "working_set_block", None) or {}
-    return {
+    _ws_cpu = {
         "class": (
             None if not block.get("class") else str(block["class"])
         ),
@@ -22677,6 +23502,28 @@ def _r55_run_store_working_set(bundle, execution_contract) -> dict:
             else int(block["column_batch"])
         ),
     }
+    if str(_ws_cpu.get("class")) == WORKING_SET_EXTERNAL:
+        _ext_cpu = getattr(bundle, "external_contract", None) or {}
+        _po_cpu = (
+            dict(_ext_cpu.get("prepare_once") or {})
+            if isinstance(_ext_cpu, dict) else {}
+        )
+        if bool(_po_cpu.get("enabled")):
+            _opts_cpu = (
+                dict(_ext_cpu.get("prepare_once_options") or {})
+                if isinstance(_ext_cpu, dict)
+                and isinstance(
+                    _ext_cpu.get("prepare_once_options"), dict
+                )
+                else {}
+            )
+            _ws_cpu["prepare_once_enabled"] = True
+            _ws_cpu["checkpoint_tile_size"] = (
+                None
+                if _opts_cpu.get("checkpoint_tile_size") is None
+                else int(_opts_cpu["checkpoint_tile_size"])
+            )
+    return _ws_cpu
 
 
 def _r55_frame_input_rows(descs) -> list[dict]:
@@ -24792,6 +25639,22 @@ def _run_single(
     _r55_active_preflight_trail = []
     _r55_active_launch_adm = None
     _r55_active_launch_trail = []
+    _frozen_ws_meta = {}
+    if isinstance(_frozen_admission, dict):
+        _frozen_ws_raw = _frozen_admission.get("working_set")
+        if isinstance(_frozen_ws_raw, dict):
+            _frozen_ws_meta = dict(_frozen_ws_raw)
+    _frozen_external_gpu_resume = bool(
+        isinstance(_frozen_admission, dict)
+        and str(_frozen_admission.get("backend")) == "gpu"
+        and str(_frozen_ws_meta.get("class")) == WORKING_SET_EXTERNAL
+    )
+    _frozen_external_a1_enabled = bool(
+        _frozen_ws_meta.get("prepare_once_enabled", False)
+    )
+    _frozen_external_checkpoint_tile = _frozen_ws_meta.get(
+        "checkpoint_tile_size"
+    )
     if scheduler_mode == zsched.MODE_ACTIVE:
         _r55_frame_ids = tuple(
             getattr(getattr(f, "frame_id", None), "logical_path", str(f))
@@ -24804,6 +25667,112 @@ def _run_single(
         # The bundle consistency check below still fails closed the inverse
         # case (GPU-shaped bundle while the product backend is CPU).
         _r55_gpu_active_requested = bool(gpu_used)
+        if _frozen_external_gpu_resume:
+            # A GPU-frozen external_spool resume is owned by the EXTERNAL
+            # bounded-block admission path, never by the resident whole-tile
+            # `_r55_gpu_attempt` trap. The external class must really be present
+            # (never silently downgraded to a different working set).
+            if (
+                str(getattr(_initial_bundle, "stack_working_set", ""))
+                != WORKING_SET_EXTERNAL
+            ):
+                raise _frozen_gpu_admission_refusal(
+                    _frozen_admission,
+                    detail=(
+                        "a GPU-frozen external_spool resume did not build the "
+                        "frozen external working-set class before admission "
+                        f"(got {getattr(_initial_bundle, 'stack_working_set', None)!r})"
+                    ),
+                )
+            if not _r55_bundle_external_gpu_admitted(_initial_bundle):
+                _early_ext_rec = getattr(_initial_bundle, "external_gpu", None)
+                _early_ext_contract = getattr(
+                    _initial_bundle, "external_contract", None
+                )
+                if not isinstance(_early_ext_rec, dict) and isinstance(
+                    _early_ext_contract, dict
+                ):
+                    _early_ext_rec = _early_ext_contract.get("gpu")
+                raise _frozen_gpu_admission_refusal(
+                    _frozen_admission,
+                    detail=(
+                        "the GPU-frozen external_spool resume bundle did NOT "
+                        "genuinely admit the GPU bounded-block path BEFORE "
+                        "gauge/setup (pre-gauge fail-closed refusal; "
+                        "gpu_used="
+                        f"{bool(getattr(_initial_bundle, 'gpu_used', False))}, "
+                        "record="
+                        f"{None if not isinstance(_early_ext_rec, dict) else {k: _early_ext_rec.get(k) for k in ('admitted', 'selected_backend', 'effective_backend', 'reason')}}"
+                        "); a GPU-frozen store is never continued on CPU"
+                    ),
+                )
+            _early_contract = getattr(
+                _initial_bundle, "external_contract", None
+            )
+            _early_po = (
+                dict(_early_contract.get("prepare_once") or {})
+                if isinstance(_early_contract, dict) else {}
+            )
+            _early_opts = (
+                dict(_early_contract.get("prepare_once_options") or {})
+                if isinstance(_early_contract, dict)
+                and isinstance(
+                    _early_contract.get("prepare_once_options"), dict
+                )
+                else {}
+            )
+            if bool(_early_po.get("enabled")) != bool(
+                _frozen_external_a1_enabled
+            ):
+                raise _frozen_gpu_admission_refusal(
+                    _frozen_admission,
+                    detail=(
+                        "the resumed external A1 prepare_once state does not "
+                        "match the frozen store contract BEFORE gauge/setup "
+                        f"(frozen={bool(_frozen_external_a1_enabled)}, "
+                        f"resumed={bool(_early_po.get('enabled'))}, "
+                        f"a1_reason={_early_po.get('reason')!r}); never "
+                        "silently drop or inject A1 on resume"
+                    ),
+                )
+            if _frozen_external_a1_enabled:
+                _early_binding = _early_po.get("gpu_admission_binding")
+                if not (
+                    isinstance(_early_binding, dict)
+                    and bool(_early_binding.get("ok"))
+                ):
+                    raise _frozen_gpu_admission_refusal(
+                        _frozen_admission,
+                        detail=(
+                            "the resumed A1 external GPU binding is not valid "
+                            "BEFORE gauge/setup (binding_reason="
+                            f"{None if not isinstance(_early_binding, dict) else _early_binding.get('reason')!r}); "
+                            "refusing instead of dropping A1 or switching "
+                            "backend"
+                        ),
+                    )
+                _early_frozen_ck = (
+                    None
+                    if _frozen_external_checkpoint_tile is None
+                    else int(_frozen_external_checkpoint_tile)
+                )
+                _early_resumed_ck = (
+                    None
+                    if _early_opts.get("checkpoint_tile_size") is None
+                    else int(_early_opts["checkpoint_tile_size"])
+                )
+                if _early_resumed_ck != _early_frozen_ck:
+                    raise _frozen_gpu_admission_refusal(
+                        _frozen_admission,
+                        detail=(
+                            "the resumed A1 checkpoint_tile_size "
+                            f"{_early_resumed_ck!r} does not equal the frozen "
+                            f"checkpoint_tile_size {_early_frozen_ck!r} "
+                            "BEFORE gauge/setup; refusing to change the "
+                            "frozen A1 contract"
+                        ),
+                    )
+            _r55_gpu_active_requested = False
         # ZM-GPU-PERCELL-PRODUCT: relevant ONLY for the ACTIVE scheduler with a
         # GPU request. A user GPU OFF always wins; the saved option is kept.
         _r55_gpu_percell_enabled = bool(
@@ -24813,7 +25782,14 @@ def _run_single(
         )
         if _frozen_percell_plan is not None:
             _r55_gpu_percell_enabled = True
-        if bool(_initial_bundle.gpu_used) and not _r55_gpu_active_requested:
+        if (
+            bool(_initial_bundle.gpu_used)
+            and not _r55_gpu_active_requested
+            and not (
+                _frozen_external_gpu_resume
+                and _r55_bundle_external_gpu_admitted(_initial_bundle)
+            )
+        ):
             # Fail closed on an INCONSISTENT bundle (GPU-shaped but the product
             # GPU backend is not selected): never silently execute it on CPU.
             raise RuntimeError(
@@ -27449,6 +28425,7 @@ def _run_single(
     _vram_hw_reservation_bytes = _vram_reservation_bytes_from_plan(
         None, _r55_active_gpu_decision,
         _r55_active_mapping, gpu_streaming_tile,
+        external_bundle=_final,
     )
     _vram_hw_disabled_reason = _vram_high_water_disabled_reason(
         telemetry, gpu_used, gpu_ctx
@@ -27589,7 +28566,7 @@ def _run_single(
             })
 
     def _cpu_cell_receipt(*, result, wave_generation, wave_index, progress,
-                          durable_intent):
+                          durable_intent, effective_backend="cpu"):
         """THE single parent transaction for ONE computed CPU cell.
 
         accept (registry / generation fence) -> durable commit -> verification
@@ -27616,7 +28593,34 @@ def _run_single(
         (no array reference) so the caller can drop the payload immediately.
         """
         cid = str(result.get("cell_id", ""))
-        backend = str(result.get("backend_used") or "cpu")
+        _wave_backend = str(effective_backend or "cpu")
+        _declared_backend = result.get("backend_used")
+        _declared_record = result.get("record")
+        if _declared_backend is None and isinstance(
+            _declared_record, Mapping
+        ):
+            _declared_backend = _declared_record.get("backend_used")
+        if _declared_backend is None:
+            if str(result.get("status")) == "empty":
+                backend = _wave_backend
+                # Empty cells carry no scientific payload and no backend
+                # execution; under an admitted external GPU wave they belong to
+                # that GPU run and must declare the run's effective backend
+                # (a populated cell that genuinely ran/fell back still keeps
+                # its own declaration so run_store fails closed on mismatch).
+                try:
+                    result["backend_used"] = str(backend)
+                    if (
+                        isinstance(result.get("record"), dict)
+                        and result["record"].get("backend_used") is None
+                    ):
+                        result["record"]["backend_used"] = str(backend)
+                except Exception:  # noqa: BLE001 - immutable result stays explicit
+                    pass
+            else:
+                backend = "cpu"
+        else:
+            backend = str(_declared_backend)
         try:
             stack_s = float(
                 result.get("stack_seconds")
@@ -27656,7 +28660,13 @@ def _run_single(
             )
             return None
         progress["processed"].add(cid)
-        attempt = f"cpu-wave:{int(wave_generation)}:{int(wave_index)}:{cid}"
+        _attempt_prefix = (
+            "ext-gpu-wave" if _wave_backend == "gpu" else "cpu-wave"
+        )
+        attempt = (
+            f"{_attempt_prefix}:{int(wave_generation)}:"
+            f"{int(wave_index)}:{cid}"
+        )
         try:
             if _m3_fence is not None:
                 _env = zrec.TaskGeneration(
@@ -27854,7 +28864,7 @@ def _run_single(
         }
 
     def _cpu_result_consumer(*, wave_generation, wave_index, progress,
-                             durable_intent):
+                             durable_intent, effective_backend="cpu"):
         """Bind the DISPATCH-TIME generation and durable intent to a consumer."""
 
         def _consume(index, result):
@@ -27864,6 +28874,7 @@ def _run_single(
                 wave_index=int(wave_index),
                 progress=progress,
                 durable_intent=bool(durable_intent),
+                effective_backend=str(effective_backend or "cpu"),
             )
 
         return _consume
@@ -28971,6 +29982,8 @@ def _run_single(
             candidate = checkpoint["candidate"]
             mapping = checkpoint["mapping"]
             record = checkpoint["record"]
+            if checkpoint.get("decision") is not None:
+                run_decision = checkpoint["decision"]
             if record.get("batch_shrink"):
                 # ZM-M33 P1: the durable transition is written BEFORE any cell
                 # of this wave is dispatched, and the executable task list is
@@ -29047,11 +30060,22 @@ def _run_single(
             # K == 1, and slicing by it made every wave ONE cell — the queue was
             # downstream of a size-1 wave and could never engage. A
             # non-dispatchable plan (in-memory, no cap) keeps the historical K.
-            units_bound = zpar.dispatch_wave_bound(
-                bundle.chosen_mode,
-                getattr(bundle, "cell_dispatch_cap", 0),
-                int(mapping["units_in_flight"]),
+            _wave_external_gpu = bool(
+                _r55_bundle_external_gpu_admitted(bundle)
             )
+            _wave_effective_backend = (
+                "gpu" if _wave_external_gpu else "cpu"
+            )
+            if _wave_external_gpu:
+                # Single-owner external GPU: exactly ONE cell unit and ONE
+                # worker; never the CPU reservation queue/dispatch cap.
+                units_bound = 1
+            else:
+                units_bound = zpar.dispatch_wave_bound(
+                    bundle.chosen_mode,
+                    getattr(bundle, "cell_dispatch_cap", 0),
+                    int(mapping["units_in_flight"]),
+                )
             start, end = zrt.next_wave_bound(
                 offset, total_tasks, units_bound
             )
@@ -29123,33 +30147,48 @@ def _run_single(
                     wave_index=int(wave_index),
                     progress=_cpu_progress,
                     durable_intent=_durable_intent,
+                    effective_backend=_wave_effective_backend,
                 )
                 if _consumed_online
                 else None
             )
-            try:
-                wave_results, wave_meta = _run_cell_batch(
-                    science_cfg,
-                    int(bundle.cpu_streaming_tile),
-                    gpu_attempt=False,
-                    tasks=wave_tasks,
-                    workers=units_bound,
-                    cache_workers=int(bundle.cache_workers_per_cell),
-                    progress_callback=(
-                        (lambda _done, _total: None)
-                        if _consumed_online
-                        else _wave_progress(start)
-                    ),
-                    heartbeat=_heartbeat,
-                    heartbeat_interval_s=zrt.RUN_MAX_SAMPLE_INTERVAL_S,
-                    consume=_wave_consumer,
-                    emit_done=not _consumed_online,
-                    live_telemetry=_wave_live,
-                    state_registry=_live_states,
-                    live_tick=_live_tick,
-                    on_fatal=None,
-                    wave_generation=int(wave_generation),
+            if _wave_external_gpu:
+                publish_runtime_concurrency(
+                    1,
+                    source="active_gpu_single_owner",
+                    unavailable_reason=None,
                 )
+            try:
+                try:
+                    wave_results, wave_meta = _run_cell_batch(
+                        science_cfg,
+                        int(bundle.cpu_streaming_tile),
+                        gpu_attempt=bool(_wave_external_gpu),
+                        tasks=wave_tasks,
+                        workers=int(units_bound),
+                        cache_workers=int(bundle.cache_workers_per_cell),
+                        progress_callback=(
+                            (lambda _done, _total: None)
+                            if _consumed_online
+                            else _wave_progress(start)
+                        ),
+                        heartbeat=_heartbeat,
+                        heartbeat_interval_s=zrt.RUN_MAX_SAMPLE_INTERVAL_S,
+                        consume=_wave_consumer,
+                        emit_done=not _consumed_online,
+                        live_telemetry=_wave_live,
+                        state_registry=_live_states,
+                        live_tick=_live_tick,
+                        on_fatal=None,
+                        wave_generation=int(wave_generation),
+                    )
+                finally:
+                    if _wave_external_gpu:
+                        publish_runtime_concurrency(
+                            None,
+                            source="active_gpu_single_owner",
+                            unavailable_reason="per_cell_stack_finished",
+                        )
             except Exception as _wave_exc:
                 # ZM-CELL-LIVE-OBS: publish the last known live state BEFORE the
                 # terminal report below, so the run log shows the in-flight set
@@ -29257,6 +30296,7 @@ def _run_single(
                                 wave_index=int(wave_index),
                                 progress=_cpu_progress,
                                 durable_intent=_durable_intent,
+                                effective_backend=_wave_effective_backend,
                             )
                             wave_results[_index] = None
                     finally:
@@ -29414,6 +30454,11 @@ def _run_single(
         )
         meta["seconds"] = float(total_run_wall)
         meta["seconds_per_unit"] = float(total_run_wall) / max(1, total_tasks)
+        _run_wave_backend = (
+            "gpu"
+            if _r55_bundle_external_gpu_admitted(bundle)
+            else "cpu"
+        )
         run_block = {
             "schema": zrt.RUN_DECISION_SCHEMA,
             "mission": _R55E1_RUN_MISSION,
@@ -29443,7 +30488,11 @@ def _run_single(
                     else []
                 ),
                 "prefetch_units": 0,
-                "backend": "cpu",
+                "backend": str(_run_wave_backend),
+                **(
+                    {"gpu_owner": zgex.GPU_EXTERNAL_OWNER_MODE}
+                    if _run_wave_backend == "gpu" else {}
+                ),
                 "recovery_growth": "forbidden",
                 "latched_pressure": (
                     "consumed_once_at_next_boundary_min_combined"
@@ -33641,6 +34690,16 @@ def _run_single(
         ),
         "checkpoint_cleanup_failures": [],
     }
+    try:
+        if _r55_bundle_external_a1_enabled(
+            _run_scope_bundle(_r55_active_bundle, _final)
+        ):
+            # The durable run store opens AFTER admission and binds its run id
+            # into later rebuilds; an A1-enabled external run must preserve its
+            # prepare_once contract across those rebuilds / post-auto rebinds.
+            _bundle_common["require_prepare_once"] = True
+    except Exception:  # noqa: BLE001 - conservative: no flag on uncertainty
+        pass
     global _EXTERNAL_RETAIN_FOR_COMMIT
     _EXTERNAL_RETAIN_FOR_COMMIT = False
     _store_dir = (
@@ -33904,6 +34963,64 @@ def _run_single(
                 f"(identity_sha256={_batch_transition_record['identity_sha256']}). "
                 "Committed Cells are untouched; only pending Cells run.",
                 lvl="WARN",
+                callback=progress_callback,
+            )
+        # F1 fail-closed execution boundary: the durable state and the actual
+        # run-scope external contract must name the SAME column_batch. The
+        # transition writer above is the only authority allowed to move it;
+        # any unrecorded divergence (e.g. a GPU-only shrink that skipped the
+        # record) refuses BEFORE a pending Cell executes.
+        _batch_state_check = zres.read_state(_store.root)
+        _batch_ws_check = (
+            (_batch_state_check.get("admission") or {}).get("working_set")
+            or {}
+        )
+        if str(_batch_ws_check.get("class")) == WORKING_SET_EXTERNAL:
+            _batch_scope_bundle = _run_scope_bundle(
+                _r55_active_bundle, _final
+            )
+            _batch_contract_check = getattr(
+                _batch_scope_bundle, "external_contract", None
+            )
+            if (
+                not isinstance(_batch_contract_check, dict)
+                or _batch_contract_check.get("column_batch") is None
+            ):
+                _batch_mismatch_msg = (
+                    "resume REFUSED — durable external state has no matching "
+                    "run-scope external contract column_batch; no pending "
+                    "Cell was executed"
+                )
+                _resume_runtime["refusal"] = _batch_mismatch_msg
+                _emit(
+                    "ZeGrid: " + _batch_mismatch_msg,
+                    lvl="ERROR",
+                    callback=progress_callback,
+                )
+                raise zres.ResumeStateError(_batch_mismatch_msg)
+            _state_batch_check = int(_batch_ws_check.get("column_batch"))
+            _bundle_batch_check = int(
+                _batch_contract_check["column_batch"]
+            )
+            if _state_batch_check != _bundle_batch_check:
+                _batch_mismatch_msg = (
+                    "resume REFUSED — durable state column_batch "
+                    f"{_state_batch_check} does not equal the executed "
+                    f"external contract column_batch {_bundle_batch_check}; "
+                    "refusing every pending Cell instead of silently "
+                    "diverging state/manifest/execution"
+                )
+                _resume_runtime["refusal"] = _batch_mismatch_msg
+                _emit(
+                    "ZeGrid: " + _batch_mismatch_msg,
+                    lvl="ERROR",
+                    callback=progress_callback,
+                )
+                raise zres.ResumeStateError(_batch_mismatch_msg)
+            _emit(
+                "ZeGrid: resume batch verified — durable state "
+                f"column_batch={_state_batch_check} equals executed contract "
+                f"column_batch={_bundle_batch_check}",
                 callback=progress_callback,
             )
         _bundle_cids = sorted(
@@ -34287,19 +35404,28 @@ def _run_single(
                         ),
                     )
                     if _ws_identity.get("class"):
+                        _ws_attach = {
+                            "class": str(_ws_identity["class"]),
+                            "tile_px": int(
+                                _ws_identity.get("tile_px") or 0
+                            ),
+                            "column_batch": (
+                                None
+                                if _ws_identity.get("column_batch") is None
+                                else int(_ws_identity["column_batch"])
+                            ),
+                        }
+                        for _ws_a1_key in (
+                            "prepare_once_enabled",
+                            "checkpoint_tile_size",
+                        ):
+                            if _ws_a1_key in _ws_identity:
+                                _ws_attach[_ws_a1_key] = _ws_identity[
+                                    _ws_a1_key
+                                ]
                         zres.attach_working_set(
                             _store.root,
-                            {
-                                "class": str(_ws_identity["class"]),
-                                "tile_px": int(
-                                    _ws_identity.get("tile_px") or 0
-                                ),
-                                "column_batch": (
-                                    None
-                                    if _ws_identity.get("column_batch") is None
-                                    else int(_ws_identity["column_batch"])
-                                ),
-                            },
+                            _ws_attach,
                         )
                 except Exception as _ws_identity_exc:
                     _emit(
@@ -34442,6 +35568,97 @@ def _run_single(
     # The control-flow variable is cleared (the CPU path owns execution), but the
     # decision, its effective mapping and its runtime adaptation are retained so
     # the manifest can report what the GPU actually attempted.
+    if _frozen_external_gpu_resume:
+        _resume_ext_bundle = _run_scope_bundle(
+            _r55_active_bundle, _final
+        )
+        if not _r55_bundle_external_gpu_admitted(_resume_ext_bundle):
+            _resume_ext_contract_tmp = getattr(
+                _resume_ext_bundle, "external_contract", None
+            )
+            _resume_ext_rec = getattr(
+                _resume_ext_bundle, "external_gpu", None
+            )
+            if not isinstance(_resume_ext_rec, dict) and isinstance(
+                _resume_ext_contract_tmp, dict
+            ):
+                _resume_ext_rec = _resume_ext_contract_tmp.get("gpu")
+            raise _frozen_gpu_admission_refusal(
+                _frozen_admission,
+                detail=(
+                    "the resumed external_spool bundle did NOT genuinely admit "
+                    "the GPU bounded-block path (gpu_used="
+                    f"{bool(getattr(_resume_ext_bundle, 'gpu_used', False))}, "
+                    "record="
+                    f"{None if not isinstance(_resume_ext_rec, dict) else {k: _resume_ext_rec.get(k) for k in ('admitted', 'selected_backend', 'effective_backend', 'reason')}}"
+                    "); a GPU-frozen store is never continued on CPU"
+                ),
+            )
+        _resume_ext_contract = (
+            getattr(_resume_ext_bundle, "external_contract", None) or {}
+        )
+        _resume_ext_po = (
+            dict(_resume_ext_contract.get("prepare_once") or {})
+            if isinstance(_resume_ext_contract, dict)
+            else {}
+        )
+        _resume_ext_opts = (
+            dict(_resume_ext_contract.get("prepare_once_options") or {})
+            if isinstance(_resume_ext_contract, dict)
+            and isinstance(
+                _resume_ext_contract.get("prepare_once_options"), dict
+            )
+            else {}
+        )
+        _resume_ext_binding = _resume_ext_po.get("gpu_admission_binding")
+        if bool(_resume_ext_po.get("enabled")) != bool(
+            _frozen_external_a1_enabled
+        ):
+            raise _frozen_gpu_admission_refusal(
+                _frozen_admission,
+                detail=(
+                    "the resumed external A1 prepare_once state does not match "
+                    "the frozen store contract (frozen="
+                    f"{bool(_frozen_external_a1_enabled)}, resumed="
+                    f"{bool(_resume_ext_po.get('enabled'))}, a1_reason="
+                    f"{_resume_ext_po.get('reason')!r}); never silently drop or "
+                    "inject A1 on resume"
+                ),
+            )
+        if _frozen_external_a1_enabled:
+            if not (
+                isinstance(_resume_ext_binding, dict)
+                and bool(_resume_ext_binding.get("ok"))
+            ):
+                raise _frozen_gpu_admission_refusal(
+                    _frozen_admission,
+                    detail=(
+                        "the resumed A1 external GPU binding is not valid "
+                        f"(binding_reason="
+                        f"{None if not isinstance(_resume_ext_binding, dict) else _resume_ext_binding.get('reason')!r}); "
+                        "refusing instead of dropping A1 or switching backend"
+                    ),
+                )
+            _frozen_ck = (
+                None
+                if _frozen_external_checkpoint_tile is None
+                else int(_frozen_external_checkpoint_tile)
+            )
+            _resumed_ck = (
+                None
+                if _resume_ext_opts.get("checkpoint_tile_size") is None
+                else int(_resume_ext_opts["checkpoint_tile_size"])
+            )
+            if _resumed_ck != _frozen_ck:
+                raise _frozen_gpu_admission_refusal(
+                    _frozen_admission,
+                    detail=(
+                        "the resumed A1 checkpoint_tile_size "
+                        f"{_resumed_ck!r} does not equal the frozen "
+                        f"checkpoint_tile_size {_frozen_ck!r}; refusing to "
+                        "change the frozen A1 contract"
+                    ),
+                )
     _r55_complete_replay_active = None
     if _resume_boot is not None and _resume_pending_ids is not None:
         if not _resume_pending_ids:
@@ -34470,7 +35687,12 @@ def _run_single(
             # refused BEFORE any Cell, cache or commit is written.
             _resume_gpu_refusal = _resume_partial_gpu_refusal(
                 _frozen_admission,
-                gpu_plan_selected=_r55_active_gpu_decision is not None,
+                gpu_plan_selected=(
+                    _r55_active_gpu_decision is not None
+                    or _r55_bundle_external_gpu_admitted(
+                        _run_scope_bundle(_r55_active_bundle, _final)
+                    )
+                ),
                 pending_count=len(_resume_pending_ids),
             )
             if _resume_gpu_refusal is not None:
@@ -35346,6 +36568,7 @@ def _run_single(
     _vram_hw_reservation_final = _vram_reservation_bytes_from_plan(
         _r55_gpu_retained, _r55_active_gpu_decision,
         _r55_active_mapping, gpu_streaming_tile,
+        external_bundle=_final,
     )
     if _vram_hw_reservation_final is None:
         _vram_hw_reservation_final = _vram_hw_reservation_bytes

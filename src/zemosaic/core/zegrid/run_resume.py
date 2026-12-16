@@ -519,6 +519,7 @@ def validate_admission(admission: Any) -> dict:
         _strict_keys(
             working_set, "admission.working_set",
             ("class", "tile_px", "column_batch"),
+            ("prepare_once_enabled", "checkpoint_tile_size"),
         )
         ws_class = str(working_set["class"])
         if ws_class not in ("inmem", "ram_tile", "external_spool"):
@@ -546,6 +547,50 @@ def validate_admission(admission: Any) -> dict:
             "tile_px": int(ws_tile),
             "column_batch": (None if ws_batch is None else int(ws_batch)),
         }
+        # Additive A1 metadata: absent for legacy pre-A1 stores (keeps their
+        # exact old normalized working_set), present only when the run froze an
+        # external prepare-once contract. The checkpoint tile is the frozen
+        # canonical tile identity (None when checkpoints were not active).
+        if "prepare_once_enabled" in working_set:
+            _a1_enabled = working_set["prepare_once_enabled"]
+            if not isinstance(_a1_enabled, bool):
+                raise ResumeStateError(
+                    "admission.working_set.prepare_once_enabled must be a "
+                    "boolean"
+                )
+            if _a1_enabled and ws_class != "external_spool":
+                raise ResumeStateError(
+                    "admission.working_set.prepare_once_enabled requires "
+                    "class='external_spool'"
+                )
+            norm_ws["prepare_once_enabled"] = bool(_a1_enabled)
+        if "checkpoint_tile_size" in working_set:
+            _ck_tile = working_set["checkpoint_tile_size"]
+            if _ck_tile is not None:
+                _ck_tile = _as_int(
+                    _ck_tile,
+                    "admission.working_set.checkpoint_tile_size",
+                    minimum=1,
+                )
+            norm_ws["checkpoint_tile_size"] = (
+                None if _ck_tile is None else int(_ck_tile)
+            )
+        if norm_ws.get("prepare_once_enabled") is True:
+            if "checkpoint_tile_size" not in norm_ws:
+                raise ResumeStateError(
+                    "admission.working_set.prepare_once_enabled requires the "
+                    "additive checkpoint_tile_size field (int or null)"
+                )
+            if (
+                norm_ws.get("checkpoint_tile_size") is not None
+                and int(norm_ws["checkpoint_tile_size"]) != int(ws_tile)
+            ):
+                raise ResumeStateError(
+                    "admission.working_set.checkpoint_tile_size "
+                    f"{norm_ws.get('checkpoint_tile_size')!r} must equal the "
+                    f"frozen external tile_px {int(ws_tile)} for a prepare-once "
+                    "whole-cell contract"
+                )
     norm_percell = None
     if _has_percell:
         if str(backend) != "gpu":
@@ -692,7 +737,8 @@ def validate_column_batch_transition(raw: Any) -> dict:
     strictly smaller, never a growth, never a class/tile change.
     """
     _strict_keys(
-        raw, "column_batch_transitions[]", COLUMN_BATCH_TRANSITION_REQUIRED
+        raw, "column_batch_transitions[]", COLUMN_BATCH_TRANSITION_REQUIRED,
+        ("budget_domain",),
     )
     if raw["schema"] != COLUMN_BATCH_TRANSITION_SCHEMA:
         raise ResumeStateError(
@@ -761,7 +807,7 @@ def validate_column_batch_transition(raw: Any) -> dict:
             "column_batch_transitions[].identity_unchanged must be True: the "
             "column batch is a staging parameter, never a science parameter"
         )
-    return {
+    out = {
         "schema": COLUMN_BATCH_TRANSITION_SCHEMA,
         "from_batch": int(from_batch),
         "to_batch": int(to_batch),
@@ -783,6 +829,16 @@ def validate_column_batch_transition(raw: Any) -> dict:
             minimum=0,
         ),
     }
+    if "budget_domain" in raw:
+        _domain = str(raw["budget_domain"])
+        if _domain not in ("host_peak", "gpu_device_block"):
+            raise ResumeStateError(
+                "column_batch_transitions[].budget_domain must be "
+                "'host_peak' or 'gpu_device_block', got "
+                f"{raw['budget_domain']!r}"
+            )
+        out["budget_domain"] = _domain
+    return out
 
 
 def build_admission(
@@ -1161,6 +1217,15 @@ def _record_working_set_transition(
             f"{existing.get('class')!r} is not the transition's from_class "
             f"{from_class!r}"
         )
+    if (
+        existing.get("prepare_once_enabled") is True
+        and str(to_class) != "external_spool"
+    ):
+        raise ResumeStateError(
+            f"cannot record a working-set {kind}: prepare_once_enabled is "
+            "pinned to class='external_spool'; refusing "
+            f"{from_class!r} -> {to_class!r}"
+        )
     prior = state.get("working_set_transitions") or []
     if prior:
         raise ResumeStateError(
@@ -1212,6 +1277,11 @@ def _record_working_set_transition(
                 if record["column_batch"] is None
                 else int(record["column_batch"])
             ),
+            **{
+                _k: existing[_k]
+                for _k in ("prepare_once_enabled", "checkpoint_tile_size")
+                if _k in existing and str(to_class) == "external_spool"
+            },
         },
     )
     write_state(
@@ -1401,6 +1471,8 @@ def record_column_batch_shrink(
         "identity_unchanged": True,
         "recorded_unix_ns": int(time.time_ns()),
     }
+    if proposal.get("budget_domain") is not None:
+        record["budget_domain"] = str(proposal["budget_domain"])
     validate_column_batch_transition(record)
     new_admission = build_admission(
         backend=admission["backend"],
@@ -1410,6 +1482,11 @@ def record_column_batch_shrink(
             "class": str(existing["class"]),
             "tile_px": int(existing["tile_px"]),
             "column_batch": int(to_batch),
+            **{
+                _k: existing[_k]
+                for _k in ("prepare_once_enabled", "checkpoint_tile_size")
+                if _k in existing
+            },
         },
     )
     write_state(

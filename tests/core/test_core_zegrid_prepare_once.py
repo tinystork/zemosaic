@@ -3306,6 +3306,9 @@ def _active_ingress_fixture(
     vram_free=80 * 1024 ** 2, storage_effective="dense",
     fallback_count=0, pinned_layout=(1, 1),
     available_memory_bytes=4 * 1024 ** 3,
+    durable_store_dir=None, durable_store_budget_bytes=64 * 1024 ** 2,
+    write_frames=False, frame_crval_offsets=None,
+    science_backend="gpu", gpu_enabled=True,
 ):
     import zemosaic.zemosaic_zegrid_mode as zz
     from zemosaic.core.zegrid import gpu_readiness as zgr
@@ -3371,24 +3374,32 @@ def _active_ingress_fixture(
         zz.zart, "precheck_gauge_import", lambda *a, **k: None
     )
 
-    def _make_tan_header():
+    offsets = (
+        [(0.0, 0.0)] * int(n)
+        if frame_crval_offsets is None
+        else [tuple(float(v) for v in pair) for pair in frame_crval_offsets]
+    )
+    if len(offsets) != int(n):
+        raise ValueError("frame_crval_offsets must match n")
+
+    def _make_tan_header(i=0):
         from astropy.wcs import WCS
 
+        dx, dy = offsets[int(i)]
         wcs = WCS(naxis=2)
         wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
-        wcs.wcs.crval = [10.0, 30.0]
+        wcs.wcs.crval = [10.0 + dx, 30.0 + dy]
         wcs.wcs.crpix = [w / 2.0, h / 2.0]
         wcs.wcs.cd = np.array([[-0.001, 0.0], [0.0, 0.001]])
         wcs.array_shape = (h, w)
         return wcs.to_header(relax=True).tostring()
 
-    header = _make_tan_header()
     descs = [
         zg.FrameDescriptor(
             frame_id=zg.FrameId(f"f{i:05d}.fits"),
             source_path=str(tmp_path / "in" / f"f{i:05d}.fits"),
             shape_hw=(h, w),
-            wcs_header=header,
+            wcs_header=_make_tan_header(i),
             header_sha256="",
             instrument="",
         )
@@ -3404,14 +3415,35 @@ def _active_ingress_fixture(
         }
         for i in range(int(n))
     ]
+    if write_frames:
+        import hashlib
+        from astropy.io import fits
+        from astropy.wcs import WCS
+
+        in_dir = tmp_path / "in"
+        in_dir.mkdir(parents=True, exist_ok=True)
+        for i, desc in enumerate(descs):
+            rng = np.random.default_rng(1000 + i)
+            hdr = WCS(desc.wcs_header).to_header(relax=True)
+            data = (
+                1000.0 + 10.0 * rng.standard_normal((int(h), int(w)))
+            ).astype(np.float32)
+            fits.PrimaryHDU(data=data, header=hdr).writeto(
+                desc.source_path, overwrite=True
+            )
+            raw = Path(desc.source_path).read_bytes()
+            rows[i]["content_sha256"] = hashlib.sha256(raw).hexdigest()
+            rows[i]["nbytes"] = int(len(raw))
+
+    from zemosaic.core.zegrid.science_adapter import MiniTileScienceConfig
+
+    _gauge_obj = _varying_fixed(int(n), int(c), seed=13)
+    _gauge_obj.coefficients[0, :, 0] = 1.0
+    _gauge_obj.coefficients[0, :, 1] = 0.0
 
     def _import_gauge(*args, **kwargs):
         return (
-            types.SimpleNamespace(
-                name="synthetic-imported-gauge",
-                reference_index=0,
-                exclusions=(),
-            ),
+            _gauge_obj,
             [str(d.frame_id.logical_path) for d in descs],
             str(descs[0].frame_id.logical_path),
             {
@@ -3433,36 +3465,56 @@ def _active_ingress_fixture(
         zz, "_r55_frame_input_rows", lambda ds: [dict(row) for row in rows]
     )
 
-    science_config = types.SimpleNamespace(
+    science_config = MiniTileScienceConfig(
         normalization="none", weighting="none",
         rejection="winsorized_sigma_clip", combine="median",
-        reference_index=0, taper="footprint", taper_px=1.0,
-        taper_floor=0.0, backend="gpu", equalize_rgb=False,
+        backend=str(science_backend), taper="footprint", taper_px=1.0,
+        taper_floor=0.0, reference_index=0, equalize_rgb=False,
         sigma_low=3.0, sigma_high=3.0,
-        winsor_limit_low=0.2, winsor_limit_high=0.2, max_iters=1,
+        winsor_limit_low=0.2, winsor_limit_high=0.2,
         cell_gauge_mode="global",
     )
     zconfig = types.SimpleNamespace(
         temporary_work_dir="",
         zegrid_gauge_counts_decoupling=False,
     )
-    free = int(vram_free)
-    total = max(int(free), 128 * 1024 ** 2)
-    policy = zgr.VramPolicy()
-    budget = int(
-        policy.candidate(free, policy.initial_percent).budget_bytes
-    )
-    gpu_context = {
-        "requested": True,
-        "available": True,
-        "effective": True,
-        "device": "synthetic-gpu",
-        "cupy_version": "synthetic",
-        "vram_total_bytes": int(total),
-        "vram_free_bytes": int(free),
-        "vram_budget_bytes": int(budget),
-        "fallback_reason": None,
-    }
+    if durable_store_dir is not None:
+        zconfig.zegrid_durable_store_dir = str(durable_store_dir)
+        zconfig.zegrid_durable_store_budget_bytes = int(
+            durable_store_budget_bytes
+        )
+        zconfig.zegrid_resource_recovery_enabled = False
+        zconfig.zegrid_resume_mode = "never"
+    if gpu_enabled:
+        free = int(vram_free)
+        total = max(int(free), 128 * 1024 ** 2)
+        policy = zgr.VramPolicy()
+        budget = int(
+            policy.candidate(free, policy.initial_percent).budget_bytes
+        )
+        gpu_context = {
+            "requested": True,
+            "available": True,
+            "effective": True,
+            "device": "synthetic-gpu",
+            "cupy_version": "synthetic",
+            "vram_total_bytes": int(total),
+            "vram_free_bytes": int(free),
+            "vram_budget_bytes": int(budget),
+            "fallback_reason": None,
+        }
+    else:
+        gpu_context = {
+            "requested": False,
+            "available": False,
+            "effective": False,
+            "device": None,
+            "cupy_version": None,
+            "vram_total_bytes": 0,
+            "vram_free_bytes": 0,
+            "vram_budget_bytes": 0,
+            "fallback_reason": "disabled_for_cpu_reference",
+        }
     gauge_import = {
         "gauge_path": "synthetic-gauge.json",
         "origin_run_json": {"schema": "synthetic-origin"},
@@ -3474,7 +3526,7 @@ def _active_ingress_fixture(
         if args:
             logs.append(str(args[0]))
 
-    def _run(out_dir=None):
+    def _run(out_dir=None, *, resume_mode="never", with_gauge_import=True):
         del logs[:]
         out = tmp_path / "out" if out_dir is None else Path(out_dir)
         return zz._run_single(
@@ -3488,8 +3540,10 @@ def _active_ingress_fixture(
             gpu_context=dict(gpu_context),
             halo_px=int(halo),
             scheduler_mode=zsched.MODE_ACTIVE,
-            resume_mode=zres.RESUME_MODE_NEVER,
-            gauge_import=dict(gauge_import),
+            resume_mode=resume_mode,
+            gauge_import=(
+                dict(gauge_import) if bool(with_gauge_import) else None
+            ),
         )
 
     return types.SimpleNamespace(
@@ -4230,3 +4284,1186 @@ def test_active_ingress_imported_gauge_incompatible_refused_before_grid_search(
     )
     assert zz._STORAGE_EFFECTIVE == fx.zsp.STORAGE_PROFILE_DENSE
     assert zz._STORAGE_FALLBACK_COUNT == 0
+
+
+# ---------------------------------------------------------------------------
+# ZM-M45-A1 rework-wiring-4 — REAL _run_single end-to-end tests (no
+# _IngressCaptureStop): multi-cell external A1 GPU, durable store/checkpoints,
+# bit-exact CPU parity, partial/complete resume and column_batch continuity.
+# ---------------------------------------------------------------------------
+
+_E2E_MULTI_CELL_OFFSETS = [
+    (-0.014, -0.014)
+] * 7 + [(0.014, 0.014)]
+
+
+def _e2e_multi_cell_fixture(
+    tmp_path, monkeypatch, *, durable_store_dir=None,
+    science_backend="gpu", gpu_enabled=True,
+):
+    return _active_ingress_fixture(
+        tmp_path,
+        monkeypatch,
+        n=8,
+        h=4,
+        w=4,
+        c=3,
+        halo=8,
+        vram_free=80 * 1024 ** 2,
+        pinned_layout=(3, 3),
+        available_memory_bytes=512 * 1024 ** 2,
+        durable_store_dir=durable_store_dir,
+        write_frames=True,
+        frame_crval_offsets=_E2E_MULTI_CELL_OFFSETS,
+        science_backend=science_backend,
+        gpu_enabled=gpu_enabled,
+    )
+
+
+def _mock_numpy_gpu_backend(monkeypatch, fx):
+    zz = fx.zz
+    monkeypatch.setattr(
+        zz.zext, "_resolve_backend", lambda backend: str(backend)
+    )
+    monkeypatch.setattr(zz.zext, "_get_xp", lambda backend: np)
+    monkeypatch.setattr(
+        zz.zgpu, "probe_gpu_backend", lambda *a, **k: dict(fx.gpu_context)
+    )
+
+
+def _assert_mosaic_fits_bit_equal(gpu_fits_path, cpu_fits_path):
+    from astropy.io import fits
+
+    _gpu = Path(gpu_fits_path)
+    _cpu = Path(cpu_fits_path)
+    sci_g = fits.getdata(str(_gpu))
+    sci_c = fits.getdata(str(_cpu))
+    assert sci_g.shape == sci_c.shape
+    assert sci_g.dtype == sci_c.dtype
+    assert np.array_equal(sci_g, sci_c, equal_nan=True)
+    cov_g = fits.getdata(str(_gpu.with_name("mosaic_grid_coverage.fits")))
+    cov_c = fits.getdata(str(_cpu.with_name("mosaic_grid_coverage.fits")))
+    assert cov_g.shape == cov_c.shape
+    assert np.array_equal(cov_g, cov_c, equal_nan=True)
+
+
+def _run_cpu_reference(tmp_path, monkeypatch, *, subdir="cpu_ref"):
+    import json
+
+    _ref_dir = tmp_path / subdir
+    _fx_cpu = _e2e_multi_cell_fixture(
+        _ref_dir,
+        monkeypatch,
+        durable_store_dir=None,
+        science_backend="cpu",
+        gpu_enabled=False,
+    )
+    _fits_cpu = _fx_cpu.run()
+    _man_cpu = json.loads(
+        (_ref_dir / "out" / "zegrid_manifest.json").read_text()
+    )
+    assert _man_cpu["gpu"]["actually_used"] is False
+    assert _man_cpu["gpu"]["final_backend"] == "cpu"
+    return _fits_cpu
+
+
+def _assert_a1_gpu_cell_storage(cell_record, *, checkpoints=True):
+    storage = cell_record.get("storage") or {}
+    po = storage.get("prepare_once") or {}
+    assert po.get("mode") == "whole_cell", po
+    assert po.get("refused") is False, po
+    assert po.get("effective_backend") == "gpu", po
+    assert int(po.get("cpu_blocks") or 0) == 0, po
+    assert int(po.get("gpu_blocks") or 0) >= 1, po
+    binding = po.get("gpu_admission_binding") or {}
+    assert binding.get("ok") is True, binding
+    assert binding.get("cap_not_enlarged") is True, binding
+    assert (cell_record.get("external") or {}).get("backend", {}).get(
+        "effective"
+    ) == "gpu"
+    if checkpoints:
+        tcp = storage.get("tile_checkpoints") or {}
+        assert tcp.get("schema") == (
+            "zemosaic-zegrid-tile-checkpoint-runtime-v1"
+        )
+        assert tcp.get("requested_backend") == "gpu"
+        assert tcp.get("effective_backend") == "gpu"
+        assert int(tcp.get("tile_total") or 0) >= 1
+        assert int(tcp.get("recomputed_tiles") or 0) >= 1
+
+
+def test_e2e_external_a1_gpu_full_run_with_empty_cells_durable_store_cpu_parity(
+    tmp_path, monkeypatch
+):
+    import json
+    from zemosaic.core.zegrid import run_store as zrs
+
+    root = tmp_path / "gpu_run"
+    store_dir = root / "store"
+    fx = _e2e_multi_cell_fixture(
+        root, monkeypatch, durable_store_dir=store_dir
+    )
+    _mock_numpy_gpu_backend(monkeypatch, fx)
+    res_gpu = fx.run()
+    assert Path(res_gpu).is_file()
+    assert Path(res_gpu).name == "mosaic_grid.fits"
+
+    man = json.loads(
+        (root / "out" / "zegrid_manifest.json").read_text()
+    )
+    assert tuple(int(v) for v in (
+        man["layout"]["nx"], man["layout"]["ny"]
+    )) == (3, 3)
+    cells = [c for c in man["cells"]]
+    assert len(cells) == 9
+    complete = [c for c in cells if c["status"] == "complete"]
+    empty = [c for c in cells if c["status"] == "empty"]
+    assert len(complete) == 6
+    assert len(empty) == 3
+    assert sorted(man["complete_cells"]) == sorted(
+        c["cell_id"] for c in complete
+    )
+    assert sorted(man["incomplete_cells"]) == sorted(
+        c["cell_id"] for c in empty
+    )
+    assert int(man["hole_pixels"]) > 0
+    for cell in cells:
+        assert cell["backend_used"] == "gpu"
+    for cell in complete:
+        assert cell["working_set"] == "external_spool"
+        _assert_a1_gpu_cell_storage(cell)
+        assert int(cell["external"]["tile_size"]) == 128
+
+    assert man["gpu"]["used"] is True
+    assert man["gpu"]["actually_used"] is True
+    assert man["gpu"]["final_backend"] == "gpu"
+    assert int(man["gpu"]["gpu_executed_cells"]) == 6
+    assert int(man["gpu"]["executed_this_attempt"]) == 9
+    assert man["gpu"]["durable_historical_execution"] is None
+    assert man["working_set"]["class"] == "external_spool"
+    assert man["working_set"]["backend"] == "gpu"
+    assert man["working_set"]["gpu"]["admitted"] is True
+    assert int(man["working_set"]["host_peak_bytes"]) == int(
+        man["working_set"]["phase_budgets"]["host_peak_bytes"]
+    )
+    assert int(man["working_set"]["host_peak_bytes"]) == int(
+        man["working_set"]["host_components"]["peak_bytes"]
+    )
+    assert any(
+        "external A1 GPU ADMITTED" in line
+        and "grid 3x3" in line
+        for line in fx.logs
+    ), fx.logs[-30:]
+    assert any("gpu_serialized=True" in line for line in fx.logs)
+    assert any(
+        "pmap: serial (workers=1" in line for line in fx.logs
+    )
+
+    store = zrs.RunCellStore.open(
+        store_dir, read_only=True, create=False
+    )
+    try:
+        records = list(store.iter_commit_records())
+        assert len(records) == 9
+        by_status = {}
+        for rec in records:
+            assert rec.backend == "gpu"
+            by_status.setdefault(rec.status, []).append(rec.cell_id)
+        assert len(by_status.get("COMPLETE", [])) == 6
+        assert len(by_status.get("EMPTY_VALIDATED", [])) == 3
+    finally:
+        store.close()
+
+    _fits_cpu = _run_cpu_reference(tmp_path, monkeypatch)
+    _assert_mosaic_fits_bit_equal(res_gpu, _fits_cpu)
+
+
+def test_e2e_partial_resume_auto_restores_artifacts_keeps_a1_gpu_no_recompute(
+    tmp_path, monkeypatch
+):
+    import json
+    from zemosaic.core.zegrid import run_store as zrs
+
+    root = tmp_path / "gpu_resume"
+    store_dir = root / "store"
+    fx = _e2e_multi_cell_fixture(
+        root, monkeypatch, durable_store_dir=store_dir
+    )
+    zz = fx.zz
+    _mock_numpy_gpu_backend(monkeypatch, fx)
+    original_ext = zz._run_cell_external
+    interrupted_calls = []
+
+    def _interrupt_third(*args, **kwargs):
+        interrupted_calls.append(kwargs.get("cell_id"))
+        if len(interrupted_calls) == 3:
+            raise RuntimeError("synthetic interruption after two commits")
+        return original_ext(*args, **kwargs)
+
+    monkeypatch.setattr(zz, "_run_cell_external", _interrupt_third)
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        fx.run()
+    assert len(interrupted_calls) == 3
+
+    state_path = store_dir / "state.json"
+    state_before = json.loads(state_path.read_text())
+    assert state_before["finalized"] is False
+    ws_before = state_before["admission"]["working_set"]
+    assert ws_before["class"] == "external_spool"
+    assert ws_before["prepare_once_enabled"] is True
+    assert int(ws_before["checkpoint_tile_size"]) == 128
+    assert (store_dir / "gauge.json").is_file()
+    assert (store_dir / "geometry.json").is_file()
+    store0 = zrs.RunCellStore.open(
+        store_dir, read_only=True, create=False
+    )
+    try:
+        committed_before = list(store0.iter_commit_records())
+        assert len(committed_before) == 2
+        assert all(rec.status == "COMPLETE" for rec in committed_before)
+        assert all(rec.backend == "gpu" for rec in committed_before)
+        committed_ids = {rec.cell_id for rec in committed_before}
+    finally:
+        store0.close()
+    assert committed_ids == {"r0000c0000", "r0000c0001"}
+
+    resumed_calls = []
+
+    def _count_resumed(*args, **kwargs):
+        resumed_calls.append(kwargs.get("cell_id"))
+        return original_ext(*args, **kwargs)
+
+    monkeypatch.setattr(zz, "_run_cell_external", _count_resumed)
+    res_resume = fx.run(resume_mode="auto", with_gauge_import=False)
+    assert Path(res_resume).is_file()
+    assert set(resumed_calls) == {
+        "r0000c0002", "r0002c0000", "r0002c0001", "r0002c0002"
+    }
+    assert committed_ids.isdisjoint(resumed_calls)
+    assert not any(cid.startswith("r0001") for cid in resumed_calls)
+
+    assert any(
+        "resume artifacts RESTORED" in line
+        and "3x3" in line
+        and "gauge" in line
+        for line in fx.logs
+    ), fx.logs[-40:]
+    assert any(
+        "global photometric gauge RESTORED from the durable artifact" in line
+        for line in fx.logs
+    )
+    assert not any(
+        "IMPORTED from a verified artifact" in line for line in fx.logs
+    )
+    assert any(
+        "resume plan — expected=9 complete=2 empty_validated=0 pending=7"
+        in line for line in fx.logs
+    ), fx.logs[-40:]
+
+    man = json.loads(
+        (root / "out" / "zegrid_manifest.json").read_text()
+    )
+    resumed_pending = {"r0000c0002", "r0002c0000", "r0002c0001", "r0002c0002"}
+    for cell in man["cells"]:
+        assert cell["backend_used"] == "gpu"
+        if cell["cell_id"] in resumed_pending:
+            _assert_a1_gpu_cell_storage(cell)
+    assert set(man["complete_cells"]) == {
+        "r0000c0000", "r0000c0001", "r0000c0002",
+        "r0002c0000", "r0002c0001", "r0002c0002",
+    }
+    assert set(man["incomplete_cells"]) == {
+        "r0001c0000", "r0001c0001", "r0001c0002",
+    }
+    assert man["gpu"]["actually_used"] is True
+    assert man["gpu"]["final_backend"] == "gpu"
+    assert int(man["gpu"]["gpu_executed_cells"]) == 4
+    assert int(man["gpu"]["executed_this_attempt"]) == 7
+    hist = man["gpu"]["durable_historical_execution"]
+    assert isinstance(hist, dict)
+    assert hist["backend"] == "gpu"
+    assert int(hist["cells"]) == 2
+    assert hist["backend_counts"]["gpu"] == 2
+    assert int(hist["executed_this_attempt"]) == 0
+    assert man["working_set"]["class"] == "external_spool"
+    assert man["working_set"]["backend"] == "gpu"
+
+    state_after = json.loads(state_path.read_text())
+    assert state_after["finalized"] is True
+    ws_after = state_after["admission"]["working_set"]
+    assert ws_after["prepare_once_enabled"] is True
+    assert int(ws_after["checkpoint_tile_size"]) == 128
+    store1 = zrs.RunCellStore.open(
+        store_dir, read_only=True, create=False
+    )
+    try:
+        records = list(store1.iter_commit_records())
+        assert len(records) == 9
+        assert all(rec.backend == "gpu" for rec in records)
+    finally:
+        store1.close()
+
+    fits_cpu = _run_cpu_reference(tmp_path, monkeypatch)
+    _assert_mosaic_fits_bit_equal(res_resume, fits_cpu)
+
+
+def test_e2e_complete_resume_nonfinalized_replays_assembly_zero_restack_preserves_a1(
+    tmp_path, monkeypatch
+):
+    import json
+    from zemosaic.core.zegrid import run_store as zrs
+
+    root = tmp_path / "gpu_complete"
+    store_dir = root / "store"
+    fx = _e2e_multi_cell_fixture(
+        root, monkeypatch, durable_store_dir=store_dir
+    )
+    zz = fx.zz
+    _mock_numpy_gpu_backend(monkeypatch, fx)
+    original_assemble = zz.zmosaic.assemble_canvas
+
+    def _interrupt_before_assembly(*args, **kwargs):
+        raise RuntimeError("synthetic interruption before assembly")
+
+    monkeypatch.setattr(
+        zz.zmosaic, "assemble_canvas", _interrupt_before_assembly
+    )
+    with pytest.raises(RuntimeError, match="before assembly"):
+        fx.run()
+    state_before = json.loads((store_dir / "state.json").read_text())
+    assert state_before["finalized"] is False
+    store0 = zrs.RunCellStore.open(
+        store_dir, read_only=True, create=False
+    )
+    try:
+        committed = list(store0.iter_commit_records())
+        assert len(committed) == 9
+        assert all(rec.backend == "gpu" for rec in committed)
+    finally:
+        store0.close()
+    assert not (root / "out" / "zegrid_manifest.json").exists()
+
+    monkeypatch.setattr(zz.zmosaic, "assemble_canvas", original_assemble)
+    original_ext = zz._run_cell_external
+    replay_calls = []
+
+    def _count_replay(*args, **kwargs):
+        replay_calls.append(kwargs.get("cell_id"))
+        return original_ext(*args, **kwargs)
+
+    monkeypatch.setattr(zz, "_run_cell_external", _count_replay)
+    res_complete = fx.run(resume_mode="auto", with_gauge_import=False)
+    assert Path(res_complete).is_file()
+    assert replay_calls == []
+    assert any(
+        "COMPLETE resume replay — executed_this_attempt=0" in line
+        for line in fx.logs
+    ), fx.logs[-40:]
+    assert any(
+        "durable replay assembly — this attempt executed 0 cell stacks"
+        in line for line in fx.logs
+    ), fx.logs[-40:]
+    assert any(
+        "Replaying assembly/finishing" in line
+        or "replaying assembly/finishing" in line
+        for line in fx.logs
+    ), fx.logs[-40:]
+
+    man = json.loads(
+        (root / "out" / "zegrid_manifest.json").read_text()
+    )
+    assert len(man["cells"]) == 9
+    assert len(man["complete_cells"]) == 6
+    assert len(man["incomplete_cells"]) == 3
+    for cell in man["cells"]:
+        assert cell["backend_used"] == "gpu"
+        if cell["status"] == "complete":
+            _assert_a1_gpu_cell_storage(cell)
+    assert man["gpu"]["actually_used"] is False
+    assert man["gpu"]["final_backend"] == "cpu"
+    assert int(man["gpu"]["gpu_executed_cells"]) == 0
+    assert int(man["gpu"]["executed_this_attempt"]) == 0
+    hist = man["gpu"]["durable_historical_execution"]
+    assert isinstance(hist, dict)
+    assert hist["backend"] == "gpu"
+    assert int(hist["cells"]) == 9
+    assert hist["backend_counts"]["gpu"] == 9
+    assert int(hist["executed_this_attempt"]) == 0
+    assert man["working_set"]["class"] == "external_spool"
+    assert man["working_set"]["backend"] == "gpu"
+    state_after = json.loads((store_dir / "state.json").read_text())
+    assert state_after["finalized"] is True
+    assert (
+        state_after["admission"]["working_set"]["prepare_once_enabled"]
+        is True
+    )
+    assert int(
+        state_after["admission"]["working_set"]["checkpoint_tile_size"]
+    ) == 128
+    store1 = zrs.RunCellStore.open(
+        store_dir, read_only=True, create=False
+    )
+    try:
+        assert len(list(store1.iter_commit_records())) == 9
+    finally:
+        store1.close()
+
+    fits_cpu = _run_cpu_reference(tmp_path, monkeypatch)
+    _assert_mosaic_fits_bit_equal(res_complete, fits_cpu)
+
+
+def test_e2e_wave_column_batch_shrink_preserves_a1_whole_cell_gpu_across_waves(
+    tmp_path, monkeypatch
+):
+    import json
+    from zemosaic.core.zegrid import run_store as zrs
+
+    root = tmp_path / "gpu_shrink"
+    store_dir = root / "store"
+    fx = _e2e_multi_cell_fixture(
+        root, monkeypatch, durable_store_dir=store_dir
+    )
+    zz = fx.zz
+    _mock_numpy_gpu_backend(monkeypatch, fx)
+    original_ext = zz._run_cell_external
+    calls = []
+
+    def _lower_ram_after_first(*args, **kwargs):
+        result = original_ext(*args, **kwargs)
+        calls.append(kwargs.get("cell_id"))
+        if len(calls) == 1:
+            monkeypatch.setattr(
+                zz, "available_memory_bytes", lambda: 320 * 1024 ** 2
+            )
+        return result
+
+    monkeypatch.setattr(
+        zz, "_run_cell_external", _lower_ram_after_first
+    )
+    res_shrink = fx.run()
+    assert Path(res_shrink).is_file()
+    assert len(calls) == 6
+    shrink_lines = [
+        line for line in fx.logs
+        if "frozen external column_batch SHRUNK" in line
+    ]
+    assert shrink_lines, fx.logs[-40:]
+    assert "414 -> " in shrink_lines[0]
+
+    man = json.loads(
+        (root / "out" / "zegrid_manifest.json").read_text()
+    )
+    bt = man["working_set"]["batch_transition"]
+    assert int(bt["from_batch"]) == 414
+    assert int(bt["to_batch"]) < 414
+    assert bt["identity_unchanged"] is True
+    assert int(bt["plan_generation"]) == 0
+    assert "whole-cell" in bt["reason"]
+    to_batch = int(bt["to_batch"])
+
+    state = json.loads((store_dir / "state.json").read_text())
+    transitions = state["column_batch_transitions"]
+    assert len(transitions) == 1
+    assert int(transitions[0]["from_batch"]) == 414
+    assert int(transitions[0]["to_batch"]) == to_batch
+    assert transitions[0]["identity_unchanged"] is True
+    ws_state = state["admission"]["working_set"]
+    assert ws_state["class"] == "external_spool"
+    assert int(ws_state["column_batch"]) == to_batch
+    assert ws_state["prepare_once_enabled"] is True
+    assert int(ws_state["checkpoint_tile_size"]) == 128
+    assert state["finalized"] is True
+
+    complete = [c for c in man["cells"] if c["status"] == "complete"]
+    empty = [c for c in man["cells"] if c["status"] == "empty"]
+    assert len(complete) == 6
+    assert len(empty) == 3
+    first_exec = None
+    for cell in sorted(complete, key=lambda c: c["cell_id"]):
+        assert cell["backend_used"] == "gpu"
+        _assert_a1_gpu_cell_storage(cell)
+        assert int(cell["external"]["tile_size"]) == 128
+        executed_cb = int(cell["external"]["executed_column_batch"])
+        if cell["cell_id"] == "r0000c0000":
+            first_exec = executed_cb
+        else:
+            assert executed_cb < first_exec, (
+                cell["cell_id"], executed_cb, first_exec
+            )
+    assert first_exec == 396
+    for cell in empty:
+        assert cell["backend_used"] == "gpu"
+    assert man["gpu"]["actually_used"] is True
+    assert man["gpu"]["final_backend"] == "gpu"
+    assert int(man["gpu"]["gpu_executed_cells"]) == 6
+    assert man["working_set"]["backend"] == "gpu"
+
+    store = zrs.RunCellStore.open(
+        store_dir, read_only=True, create=False
+    )
+    try:
+        records = list(store.iter_commit_records())
+        assert len(records) == 9
+        assert all(rec.backend == "gpu" for rec in records)
+    finally:
+        store.close()
+
+    fits_cpu = _run_cpu_reference(tmp_path, monkeypatch)
+    _assert_mosaic_fits_bit_equal(res_shrink, fits_cpu)
+
+
+def test_cell_external_task_info_projects_contributor_count_without_enlarging_caps():
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    gpu_record = {
+        "schema": zz.zgex.GPU_EXTERNAL_SCHEMA,
+        "admitted": True,
+        "selected_backend": "gpu",
+        "effective_backend": "gpu",
+        "n_frames": 7,
+        "channels": 3,
+        "batch": {"selected": 414, "positions": 414},
+        "device": {
+            "budget_bytes": 75497472,
+            "block_budget_bytes": 58720256,
+            "block_positions": 414,
+        },
+        "host": {"phase_budget_bytes": 420159843, "batch": 414},
+        "policy": {"fixed_residual_bytes": 16777216},
+    }
+    info = {
+        "class": zz.WORKING_SET_EXTERNAL,
+        "backend": "gpu",
+        "tile_size": 128,
+        "gpu": gpu_record,
+    }
+    mem_one = types.SimpleNamespace(patch_ids=("f00000.fits",))
+    projected = zz._cell_external_task_info(info, mem_one)
+    assert projected is not info
+    assert projected["gpu"] is not gpu_record
+    assert int(projected["gpu"]["n_frames"]) == 1
+    assert int(projected["gpu"]["admitted_n_frames"]) == 7
+    assert (
+        projected["gpu"]["cell_projection"]
+        == "actual_n_frames_le_admitted"
+    )
+    for key in (
+        "schema", "admitted", "selected_backend", "effective_backend",
+        "n_frames", "channels", "batch", "device", "host", "policy",
+    ):
+        if key in ("n_frames", "admitted_n_frames", "cell_projection"):
+            continue
+        assert projected["gpu"][key] == gpu_record[key]
+    assert projected["gpu"]["batch"] is gpu_record["batch"]
+    assert projected["gpu"]["device"] is gpu_record["device"]
+    assert int(info["gpu"]["n_frames"]) == 7
+    assert "admitted_n_frames" not in info["gpu"]
+
+    mem_equal = types.SimpleNamespace(
+        patch_ids=tuple(f"f{i:05d}.fits" for i in range(7))
+    )
+    unchanged = zz._cell_external_task_info(info, mem_equal)
+    assert unchanged["gpu"] == gpu_record
+    assert "admitted_n_frames" not in unchanged["gpu"]
+
+    mem_more = types.SimpleNamespace(
+        patch_ids=tuple(f"f{i:05d}.fits" for i in range(8))
+    )
+    unprojected = zz._cell_external_task_info(info, mem_more)
+    assert unprojected["gpu"] == gpu_record
+    assert int(unprojected["gpu"]["n_frames"]) == 7
+
+
+# ---------------------------------------------------------------------------
+# ZM-M45-A1 rework-wiring-5 — F1/F2/O1/O3 regressions.
+# ---------------------------------------------------------------------------
+
+def _controlled_resume_gpu_batch_plan(zz, *, target_positions=200):
+    """Wrap the real plan_external_gpu to simulate a lower-VRAM resume.
+
+    The product VRAM floor (64 MiB) makes the tiny 3x3 fixture unable to
+    naturally reach a device-block shrink below residual. This controlled
+    wrapper preserves every real admission field but lowers the device block
+    cap and selected batch, as a smaller VRAM observation would.
+    """
+    real_plan = zz.zgex.plan_external_gpu
+    state = {}
+
+    def _wrapped(**kwargs):
+        rec = real_plan(**kwargs)
+        if not rec.get("admitted"):
+            return rec
+        n = int(rec["n_frames"])
+        frozen_b0 = int(rec["batch"]["requested"])
+        rows, cols, selected = zz.zgex.block_geometry_for_positions(
+            int(target_positions),
+            interior_hw=tuple(kwargs["interior_hw"]),
+            channels=int(kwargs["channels"]),
+        )
+        if int(selected) >= frozen_b0:
+            return rec
+        block_budget = int(zz.zgex.external_gpu_block_bytes(
+            n_frames=n, positions=int(selected)
+        ))
+        device_budget = int(
+            block_budget + int(zz.zgex.GPU_EXTERNAL_FIXED_RESIDUAL_BYTES)
+        )
+        rec["device"]["budget_bytes"] = int(device_budget)
+        rec["device"]["block_budget_bytes"] = int(block_budget)
+        rec["device"]["block_bytes"] = int(block_budget)
+        rec["device"]["block_positions"] = int(selected)
+        rec["batch"].update({
+            "requested": int(frozen_b0),
+            "selected": int(selected),
+            "rows": int(rows),
+            "cols": int(cols),
+            "positions": int(selected),
+            "clamped": True,
+        })
+        rec["host"]["batch"] = int(selected)
+        rec["detail"] = (
+            "controlled lower-VRAM resume: device block shrunk to "
+            f"{int(selected)} positions ({int(block_budget)} B); "
+            "real caps/geometry fields preserved"
+        )
+        state["selected"] = int(selected)
+        state["block_budget"] = int(block_budget)
+        return rec
+
+    return _wrapped, real_plan, state
+
+
+def test_e2e_resume_boundary_gpu_column_batch_shrink_preserves_a1_and_durable_state(
+    tmp_path, monkeypatch
+):
+    import json
+    from zemosaic.core.zegrid import run_store as zrs
+
+    root = tmp_path / "gpu_resume_shrink"
+    store_dir = root / "store"
+    fx = _e2e_multi_cell_fixture(
+        root, monkeypatch, durable_store_dir=store_dir
+    )
+    zz = fx.zz
+    _mock_numpy_gpu_backend(monkeypatch, fx)
+    original_ext = zz._run_cell_external
+    calls = []
+
+    def _interrupt_third(*args, **kwargs):
+        calls.append(kwargs.get("cell_id"))
+        if len(calls) == 3:
+            raise RuntimeError("synthetic interruption before third cell")
+        return original_ext(*args, **kwargs)
+
+    monkeypatch.setattr(zz, "_run_cell_external", _interrupt_third)
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        fx.run()
+    assert len(calls) == 3
+
+    state_before = json.loads((store_dir / "state.json").read_text())
+    ws_before = state_before["admission"]["working_set"]
+    assert ws_before["class"] == "external_spool"
+    assert ws_before["prepare_once_enabled"] is True
+    assert int(ws_before["checkpoint_tile_size"]) == 128
+    frozen_b0 = int(ws_before["column_batch"])
+    assert frozen_b0 > 200
+    store0 = zrs.RunCellStore.open(
+        store_dir, read_only=True, create=False
+    )
+    try:
+        committed_before = list(store0.iter_commit_records())
+        assert len(committed_before) == 2
+        committed_ids = {rec.cell_id for rec in committed_before}
+        assert all(rec.backend == "gpu" for rec in committed_before)
+    finally:
+        store0.close()
+
+    controlled_plan, real_plan, plan_state = _controlled_resume_gpu_batch_plan(
+        zz, target_positions=200
+    )
+    monkeypatch.setattr(zz.zgex, "plan_external_gpu", controlled_plan)
+    resumed_calls = []
+
+    def _count_resumed(*args, **kwargs):
+        resumed_calls.append(kwargs.get("cell_id"))
+        return original_ext(*args, **kwargs)
+
+    monkeypatch.setattr(zz, "_run_cell_external", _count_resumed)
+    res_resume = fx.run(resume_mode="auto", with_gauge_import=False)
+    assert Path(res_resume).is_file()
+    selected = int(plan_state["selected"])
+    assert 0 < selected < frozen_b0
+    assert set(resumed_calls).isdisjoint(committed_ids)
+    assert len(resumed_calls) >= 1
+
+    state_after = json.loads((store_dir / "state.json").read_text())
+    transitions = state_after["column_batch_transitions"]
+    assert len(transitions) == 1
+    tr = transitions[0]
+    assert int(tr["from_batch"]) == frozen_b0
+    assert int(tr["to_batch"]) == selected
+    assert int(tr["frozen_batch"]) == frozen_b0
+    assert tr["budget_domain"] == "gpu_device_block"
+    assert int(tr["required_peak_bytes"]) > int(tr["phase_budget_bytes"])
+    assert int(tr["admitted_peak_bytes"]) <= int(tr["phase_budget_bytes"])
+    assert int(tr["required_peak_bytes"]) == int(
+        zz.zgex.external_gpu_block_bytes(
+            n_frames=7, positions=frozen_b0
+        )
+    )
+    assert "GPU device block" in tr["reason"]
+    assert "A1 prepare_once whole-cell contract preserved" in tr["reason"]
+    ws_after = state_after["admission"]["working_set"]
+    assert int(ws_after["column_batch"]) == selected
+    assert ws_after["prepare_once_enabled"] is True
+    assert int(ws_after["checkpoint_tile_size"]) == 128
+    assert state_after["finalized"] is True
+
+    man = json.loads(
+        (root / "out" / "zegrid_manifest.json").read_text()
+    )
+    bt = man["working_set"]["batch_transition"]
+    assert int(bt["from_batch"]) == frozen_b0
+    assert int(bt["to_batch"]) == selected
+    assert bt["budget_domain"] == "gpu_device_block"
+    assert bt["identity_unchanged"] is True
+    assert any(
+        "frozen column_batch SHRUNK on resume — "
+        f"{frozen_b0} -> {selected}" in line
+        for line in fx.logs
+    ), fx.logs[-40:]
+    assert any(
+        "resume batch verified — durable state "
+        f"column_batch={selected} equals executed contract "
+        f"column_batch={selected}" in line
+        for line in fx.logs
+    ), fx.logs[-40:]
+
+    cells_by_id = {c["cell_id"]: c for c in man["cells"]}
+    for cid in resumed_calls:
+        cell = cells_by_id[cid]
+        assert cell["status"] == "complete"
+        assert cell["backend_used"] == "gpu"
+        _assert_a1_gpu_cell_storage(cell)
+        assert int(cell["external"]["tile_size"]) == 128
+        assert int(cell["external"]["executed_column_batch"]) <= selected
+    for cid in committed_ids:
+        assert cells_by_id[cid]["status"] == "complete"
+        assert cells_by_id[cid]["backend_used"] == "gpu"
+        _assert_a1_gpu_cell_storage(cells_by_id[cid])
+    assert man["gpu"]["actually_used"] is True
+    assert man["gpu"]["final_backend"] == "gpu"
+    assert int(man["gpu"]["gpu_executed_cells"]) == 4
+    assert man["working_set"]["class"] == "external_spool"
+    assert man["working_set"]["backend"] == "gpu"
+
+    store1 = zrs.RunCellStore.open(
+        store_dir, read_only=True, create=False
+    )
+    try:
+        records = list(store1.iter_commit_records())
+        assert len(records) == 9
+        assert all(rec.backend == "gpu" for rec in records)
+    finally:
+        store1.close()
+
+    monkeypatch.setattr(zz.zgex, "plan_external_gpu", real_plan)
+    fits_cpu = _run_cpu_reference(tmp_path, monkeypatch)
+    _assert_mosaic_fits_bit_equal(res_resume, fits_cpu)
+
+
+def test_reconcile_frozen_external_batch_transition_combined_host_and_gpu_shrink():
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    frozen_b0 = 414
+    host_b1 = 300
+    selected_s = 198
+    gpu_record = {
+        "schema": zz.zgex.GPU_EXTERNAL_SCHEMA,
+        "admitted": True,
+        "n_frames": 7,
+        "device": {
+            "block_budget_bytes": int(
+                zz.zgex.external_gpu_block_bytes(
+                    n_frames=7, positions=selected_s
+                )
+            ),
+        },
+    }
+    host_transition = {
+        "schema": "zemosaic-zegrid-frozen-batch-shrink-v1",
+        "from_batch": frozen_b0,
+        "to_batch": host_b1,
+        "frozen_batch": frozen_b0,
+        "required_peak_bytes": 500_000,
+        "admitted_peak_bytes": 400_000,
+        "phase_budget_bytes": 450_000,
+        "reason": "frozen host batch shrink",
+    }
+    selection = {
+        "column_batch": selected_s,
+        "batch_transition": dict(host_transition),
+        "gpu_batch_transition": {
+            "from_batch": host_b1,
+            "to_batch": selected_s,
+            "reason": "controlled GPU shrink",
+            "host_peak_bytes": 400_000,
+        },
+    }
+    rec = zz._reconcile_frozen_external_batch_transition(
+        selection,
+        frozen_batch=frozen_b0,
+        gpu_record=gpu_record,
+        prepare_once_enabled=True,
+    )
+    assert selection["column_batch"] == selected_s
+    assert selection["batch_transition"] == rec
+    assert "gpu_batch_transition" not in selection
+    assert rec["from_batch"] == frozen_b0
+    assert rec["frozen_batch"] == frozen_b0
+    assert rec["to_batch"] == selected_s
+    assert rec["budget_domain"] == "gpu_device_block"
+    assert rec["required_peak_bytes"] == int(
+        zz.zgex.external_gpu_block_bytes(
+            n_frames=7, positions=frozen_b0
+        )
+    )
+    assert rec["admitted_peak_bytes"] == int(
+        zz.zgex.external_gpu_block_bytes(
+            n_frames=7, positions=selected_s
+        )
+    )
+    assert (
+        rec["required_peak_bytes"]
+        > rec["phase_budget_bytes"]
+        >= rec["admitted_peak_bytes"]
+    )
+    assert "external host peak and GPU device block" in rec["reason"]
+    assert "A1 prepare_once whole-cell contract preserved" in rec["reason"]
+
+    # Host-only shrink keeps the truthful host domain and mentions A1.
+    host_only = {
+        "column_batch": host_b1,
+        "batch_transition": dict(host_transition),
+    }
+    rec_host = zz._reconcile_frozen_external_batch_transition(
+        host_only,
+        frozen_batch=frozen_b0,
+        gpu_record=None,
+        prepare_once_enabled=True,
+    )
+    assert rec_host["budget_domain"] == "host_peak"
+    assert rec_host["to_batch"] == host_b1
+    assert "A1 prepare_once whole-cell contract preserved" in rec_host[
+        "reason"
+    ]
+
+    # Equal batch: no transition, stale candidate keys are cleared.
+    same = {
+        "column_batch": frozen_b0,
+        "batch_transition": dict(host_transition),
+        "gpu_batch_transition": {"from_batch": 300, "to_batch": 198},
+    }
+    assert zz._reconcile_frozen_external_batch_transition(
+        same,
+        frozen_batch=frozen_b0,
+        gpu_record=gpu_record,
+        prepare_once_enabled=True,
+    ) is None
+    assert "batch_transition" not in same
+    assert "gpu_batch_transition" not in same
+
+    # Growth and unprovable shrink fail closed.
+    with pytest.raises(RuntimeError, match="growth refused"):
+        zz._reconcile_frozen_external_batch_transition(
+            {"column_batch": frozen_b0 + 1},
+            frozen_batch=frozen_b0,
+            gpu_record=None,
+            prepare_once_enabled=True,
+        )
+    with pytest.raises(RuntimeError, match="cannot be proven"):
+        zz._reconcile_frozen_external_batch_transition(
+            {
+                "column_batch": selected_s,
+                "gpu_batch_transition": {
+                    "from_batch": host_b1,
+                    "to_batch": selected_s,
+                },
+            },
+            frozen_batch=frozen_b0,
+            gpu_record={
+                "admitted": True,
+                "n_frames": 7,
+                "device": {"block_budget_bytes": 10_000_000},
+            },
+            prepare_once_enabled=True,
+        )
+
+
+def test_e2e_cpu_a1_external_durable_resume_abundant_ram_stays_external(
+    tmp_path, monkeypatch
+):
+    import json
+
+    root = tmp_path / "cpu_a1_resume"
+    store_dir = root / "store"
+    _stream_big = lambda *_a, **_k: 300 * 1024 ** 2
+    _stream_normal = lambda *_a, _tile=128, **_k: max(1, int(_tile)) * 1_000_000
+    fx = _active_ingress_fixture(
+        root,
+        monkeypatch,
+        n=8,
+        h=4,
+        w=4,
+        c=3,
+        halo=8,
+        vram_free=80 * 1024 ** 2,
+        pinned_layout=(3, 3),
+        available_memory_bytes=300 * 1024 ** 2,
+        durable_store_dir=store_dir,
+        write_frames=True,
+        frame_crval_offsets=_E2E_MULTI_CELL_OFFSETS,
+        science_backend="cpu",
+        gpu_enabled=False,
+    )
+    zz = fx.zz
+    monkeypatch.setattr(zz.zpar, "external_dispatch_reservation", lambda **kw: None)
+    monkeypatch.setattr(zz, "_estimate_streaming_bytes", _stream_big)
+    original_ext = zz._run_cell_external
+    calls = []
+
+    def _interrupt_third(*args, **kwargs):
+        calls.append(kwargs.get("cell_id"))
+        if len(calls) == 3:
+            raise RuntimeError("interruption before third CPU cell")
+        return original_ext(*args, **kwargs)
+
+    monkeypatch.setattr(zz, "_run_cell_external", _interrupt_third)
+    with pytest.raises(RuntimeError, match="interruption before third"):
+        fx.run()
+    assert len(calls) == 3
+
+    state_before = json.loads((store_dir / "state.json").read_text())
+    ws_before = state_before["admission"]["working_set"]
+    assert ws_before["class"] == "external_spool"
+    assert ws_before["prepare_once_enabled"] is True
+    assert int(ws_before["checkpoint_tile_size"]) == 128
+    assert state_before["finalized"] is False
+    frozen_batch = int(ws_before["column_batch"])
+
+    # Resume with abundant RAM and the normal streaming bound: without F2 the
+    # frozen external CPU A1 store would take the ram_tile upgrade and fail.
+    monkeypatch.setattr(zz, "_run_cell_external", original_ext)
+    monkeypatch.setattr(zz, "_estimate_streaming_bytes", _stream_normal)
+    monkeypatch.setattr(
+        zz, "available_memory_bytes", lambda: 512 * 1024 ** 2
+    )
+    res_resume = fx.run(resume_mode="auto", with_gauge_import=False)
+    assert Path(res_resume).is_file()
+    assert any(
+        "resume batch verified" in line for line in fx.logs
+    ), fx.logs[-40:]
+    assert not any(
+        "working-set class UPGRADED" in line
+        or "working-set class DOWNGRADED" in line
+        for line in fx.logs
+    ), fx.logs[-40:]
+
+    man = json.loads(
+        (root / "out" / "zegrid_manifest.json").read_text()
+    )
+    assert man["working_set"]["class"] == "external_spool"
+    assert man["working_set"]["backend"] == "cpu"
+    assert len(man["complete_cells"]) == 6
+    assert len(man["incomplete_cells"]) == 3
+    for cell in man["cells"]:
+        assert cell["backend_used"] == "cpu"
+        if cell["status"] == "complete":
+            storage = cell.get("storage") or {}
+            po = storage.get("prepare_once") or {}
+            assert cell.get("working_set") == "external_spool"
+            assert po.get("mode") == "whole_cell"
+            assert po.get("effective_backend") == "cpu"
+            assert po.get("refused") is False
+            tcp = storage.get("tile_checkpoints") or {}
+            assert tcp.get("schema") == (
+                "zemosaic-zegrid-tile-checkpoint-runtime-v1"
+            )
+            assert tcp.get("requested_backend") == "cpu"
+
+    state_after = json.loads((store_dir / "state.json").read_text())
+    ws_after = state_after["admission"]["working_set"]
+    assert state_after["finalized"] is True
+    assert ws_after["class"] == "external_spool"
+    assert ws_after["prepare_once_enabled"] is True
+    assert int(ws_after["checkpoint_tile_size"]) == 128
+    assert int(ws_after["column_batch"]) == frozen_batch
+    assert not state_after.get("working_set_transitions")
+
+    # Bit-exact vs an uninterrupted fresh CPU external A1 run.
+    full_root = tmp_path / "cpu_a1_full"
+    fx_full = _active_ingress_fixture(
+        full_root,
+        monkeypatch,
+        n=8,
+        h=4,
+        w=4,
+        c=3,
+        halo=8,
+        vram_free=80 * 1024 ** 2,
+        pinned_layout=(3, 3),
+        available_memory_bytes=300 * 1024 ** 2,
+        durable_store_dir=None,
+        write_frames=True,
+        frame_crval_offsets=_E2E_MULTI_CELL_OFFSETS,
+        science_backend="cpu",
+        gpu_enabled=False,
+    )
+    monkeypatch.setattr(zz.zpar, "external_dispatch_reservation", lambda **kw: None)
+    monkeypatch.setattr(zz, "_estimate_streaming_bytes", _stream_big)
+    res_full = fx_full.run()
+    _assert_mosaic_fits_bit_equal(res_resume, res_full)
+
+
+def test_e2e_auto_grid_promotion_durable_commit_assembly_fits_smoke(
+    tmp_path, monkeypatch
+):
+    import json
+    from zemosaic.core.zegrid import run_store as zrs
+
+    root = tmp_path / "auto_run"
+    store_dir = root / "store"
+    fx = _active_ingress_fixture(
+        root,
+        monkeypatch,
+        n=8,
+        h=4,
+        w=4,
+        c=3,
+        halo=8,
+        vram_free=80 * 1024 ** 2,
+        pinned_layout=None,
+        available_memory_bytes=512 * 1024 ** 2,
+        durable_store_dir=store_dir,
+        write_frames=True,
+        frame_crval_offsets=_E2E_MULTI_CELL_OFFSETS,
+    )
+    zz = fx.zz
+    _mock_numpy_gpu_backend(monkeypatch, fx)
+    res = fx.run()
+    assert Path(res).is_file()
+    assert Path(res).name == "mosaic_grid.fits"
+    assert any(
+        "layout scan: CHOSEN" in line
+        and "source=auto" in line
+        and "origin=auto_refinement" in line
+        for line in fx.logs
+    ), fx.logs[-60:]
+    man = json.loads(
+        (root / "out" / "zegrid_manifest.json").read_text()
+    )
+    nx, ny = int(man["layout"]["nx"]), int(man["layout"]["ny"])
+    assert (nx, ny) != (3, 3)
+    layout = [nx, ny]
+    assert list(man["working_set"]["layout"]) == layout
+    ident = man["r55_scheduler"]["identity"]
+    assert list(ident["layout"]) == layout
+    assert len(man["cells"]) == nx * ny
+    assert any(
+        "external A1 GPU ADMITTED before gauge/stack at grid "
+        f"{nx}x{ny}" in line
+        for line in fx.logs
+    ), fx.logs[-40:]
+    complete = [c for c in man["cells"] if c["status"] == "complete"]
+    empty = [c for c in man["cells"] if c["status"] == "empty"]
+    assert len(complete) == 12
+    assert len(empty) == 4
+    assert len(ident["cell_ids"]) == len(complete)
+    for cell in man["cells"]:
+        assert cell["backend_used"] == "gpu"
+    for cell in complete:
+        _assert_a1_gpu_cell_storage(cell)
+    assert man["gpu"]["actually_used"] is True
+    assert man["gpu"]["final_backend"] == "gpu"
+    assert int(man["gpu"]["gpu_executed_cells"]) == 12
+    assert man["working_set"]["class"] == "external_spool"
+    assert man["working_set"]["backend"] == "gpu"
+    store = zrs.RunCellStore.open(
+        store_dir, read_only=True, create=False
+    )
+    try:
+        records = list(store.iter_commit_records())
+        assert len(records) == nx * ny
+        assert all(rec.backend == "gpu" for rec in records)
+    finally:
+        store.close()
+    state = json.loads((store_dir / "state.json").read_text())
+    assert state["finalized"] is True
+    assert state["admission"]["working_set"]["prepare_once_enabled"] is True
+    assert int(state["admission"]["working_set"]["checkpoint_tile_size"]) == 128
+
+
+def test_e2e_frozen_external_gpu_resume_early_refusal_before_gauge(
+    tmp_path, monkeypatch
+):
+    import json
+    from zemosaic.core.zegrid import run_store as zrs
+
+    root = tmp_path / "gpu_early_refusal"
+    store_dir = root / "store"
+    fx = _e2e_multi_cell_fixture(
+        root, monkeypatch, durable_store_dir=store_dir
+    )
+    zz = fx.zz
+    _mock_numpy_gpu_backend(monkeypatch, fx)
+    original_ext = zz._run_cell_external
+    calls = []
+
+    def _interrupt_second(*args, **kwargs):
+        calls.append(kwargs.get("cell_id"))
+        if len(calls) == 2:
+            raise RuntimeError("synthetic interruption before second cell")
+        return original_ext(*args, **kwargs)
+
+    monkeypatch.setattr(zz, "_run_cell_external", _interrupt_second)
+    with pytest.raises(RuntimeError, match="synthetic interruption"):
+        fx.run()
+    assert len(calls) == 2
+    store0 = zrs.RunCellStore.open(
+        store_dir, read_only=True, create=False
+    )
+    try:
+        commits_before = len(list(store0.iter_commit_records()))
+        assert commits_before == 1
+    finally:
+        store0.close()
+
+    # Make the GPU unavailable at resume while the process still selects GPU
+    # (so the frozen backend check passes and the external admission declines).
+    fx.gpu_context.update({
+        "requested": True,
+        "available": False,
+        "effective": True,
+        "vram_free_bytes": 0,
+        "vram_budget_bytes": 0,
+        "fallback_reason": "unavailable_at_resume",
+    })
+    monkeypatch.setattr(zz, "_run_cell_external", original_ext)
+    with pytest.raises(Exception) as _early_exc:
+        fx.run(resume_mode="auto", with_gauge_import=False)
+    _early_text = str(_early_exc.value)
+    assert "BEFORE gauge/setup" in _early_text, _early_text
+    assert "did NOT genuinely admit" in _early_text, _early_text
+    assert not any(
+        "phase START: gauge" in line for line in fx.logs
+    ), fx.logs[-40:]
+    store1 = zrs.RunCellStore.open(
+        store_dir, read_only=True, create=False
+    )
+    try:
+        commits_after = len(list(store1.iter_commit_records()))
+        assert commits_after == commits_before
+    finally:
+        store1.close()
+    state = json.loads((store_dir / "state.json").read_text())
+    assert state["finalized"] is False
