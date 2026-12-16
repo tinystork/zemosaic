@@ -7053,6 +7053,7 @@ def _plan_bundle_auto(
     frozen_admission=None,
     allow_frozen_external_upgrade=False,
     gauge_memory_model=None,
+    attempt_state=None,
 ):
     """Build the initial bundle; in AUTO ACTIVE mode retry bounded ONCE.
 
@@ -7083,10 +7084,11 @@ def _plan_bundle_auto(
     # (the exact condition that triggers the bounded retry). Those artifacts are
     # published by ``_build_execution_bundle`` as soon as they exist, so the
     # retry receives the SAME footprints + descriptor instead of re-projecting.
-    _attempt = {
-        "footprints": footprints,
-        "gauge_memory_model": gauge_memory_model,
-    }
+    _attempt = attempt_state if isinstance(attempt_state, dict) else {}
+    if "footprints" not in _attempt:
+        _attempt["footprints"] = footprints
+    if "gauge_memory_model" not in _attempt:
+        _attempt["gauge_memory_model"] = gauge_memory_model
 
     def _build():
         bundle = _build_execution_bundle(
@@ -12411,6 +12413,18 @@ def _build_execution_bundle(
                 footprints, canvas, nx, ny, layout_substep, halo_px=_halo
             )
         nx, ny = int(layout["nx"]), int(layout["ny"])
+        if attempt_state is not None:
+            _layout_probe = {
+                "layout": [int(nx), int(ny)],
+                "refinement_rank": int(nx) * int(ny),
+                "layout_source": str(layout.get("layout_source") or ""),
+                "layout_origin": str(layout.get("layout_origin") or ""),
+                "refinement_factor": layout.get("refinement_factor"),
+            }
+            # Keep the FIRST grid computed for this attempt across any later
+            # bounded rebuild; update the last-attempted/current grid.
+            attempt_state.setdefault("initial_layout", dict(_layout_probe))
+            attempt_state["last_layout"] = dict(_layout_probe)
         worst_patch_px = 0
         patch_px_for_workers = 0
         worst_patch_hw = (1, 1)
@@ -17032,6 +17046,216 @@ def _r55_external_a1_gpu_promotion_allowed(
         and resume_boot is None
         and resume_geometry is None
     )
+
+
+_R55_EXTERNAL_GRID_SEARCH_MAX = 8
+
+
+def _r55_external_a1_gpu_candidate_status(
+    candidate, *, checkpoints_required, expected_layout
+):
+    """Return the genuine-admission status of ONE external A1 GPU candidate.
+
+    Pure inspection of the real bundle/contract/binding and cell task bounds;
+    no mutation. ``reason`` names the first failed guarantee, while the A1
+    policy and GPU binding reasons are carried verbatim for the run log.
+    """
+    contract = getattr(candidate, "external_contract", None)
+    gpu_rec = getattr(candidate, "external_gpu", None)
+    po = (
+        dict(contract.get("prepare_once") or {})
+        if isinstance(contract, dict)
+        else {}
+    )
+    binding = po.get("gpu_admission_binding")
+    opts = (
+        dict(contract.get("prepare_once_options") or {})
+        if isinstance(contract, dict)
+        and isinstance(contract.get("prepare_once_options"), dict)
+        else {}
+    )
+    declared_layout = tuple(int(v) for v in expected_layout)
+    envelope = getattr(candidate, "envelope", None)
+    actual_layout = (
+        None
+        if envelope is None
+        else tuple(int(v) for v in envelope.layout)
+    )
+    status = {
+        "ok": False,
+        "reason": None,
+        "mode": getattr(candidate, "chosen_mode", None),
+        "backend": (
+            None if not isinstance(contract, dict) else contract.get("backend")
+        ),
+        "gpu_used": bool(getattr(candidate, "gpu_used", False)),
+        "a1_enabled": bool(po.get("enabled")),
+        "a1_reason": po.get("reason"),
+        "a1_detail": str(po.get("detail") or "")[:500],
+        "binding_ok": (
+            None if not isinstance(binding, dict) else bool(binding.get("ok"))
+        ),
+        "binding_reason": (
+            None if not isinstance(binding, dict) else binding.get("reason")
+        ),
+        "layout": actual_layout,
+        "expected_layout": declared_layout,
+    }
+
+    def _fail(reason):
+        status["reason"] = str(reason)
+        return status
+
+    if str(getattr(candidate, "chosen_mode", "")) != "external":
+        return _fail("mode_not_external")
+    if not isinstance(contract, dict):
+        return _fail("external_contract_missing")
+    if str(contract.get("class")) != WORKING_SET_EXTERNAL:
+        return _fail("working_set_not_external")
+    if not bool(getattr(candidate, "gpu_used", False)):
+        return _fail("gpu_used_false")
+    if str(contract.get("backend")) != "gpu":
+        return _fail("backend_not_gpu")
+    if not isinstance(gpu_rec, dict) or not bool(gpu_rec.get("admitted")):
+        return _fail("external_gpu_not_admitted")
+    if str(gpu_rec.get("selected_backend")) != "gpu":
+        return _fail("external_gpu_not_selected")
+    if str(gpu_rec.get("effective_backend")) != "gpu":
+        return _fail("external_gpu_not_effective")
+    if not bool(po.get("enabled")):
+        return _fail("prepare_once_disabled")
+    if not isinstance(binding, dict):
+        return _fail("gpu_admission_binding_missing")
+    if not bool(binding.get("ok")):
+        return _fail("gpu_admission_binding_failed")
+    if actual_layout != declared_layout:
+        return _fail("layout_mismatch")
+    if envelope is not None and (
+        int(envelope.aggregate_bytes) > int(envelope.budget_bytes)
+    ):
+        return _fail("envelope_budget_exceeded")
+    if envelope is not None:
+        _budget = int(envelope.budget_bytes)
+        for task in getattr(candidate, "cell_tasks", ()) or ():
+            if (
+                isinstance(task, tuple)
+                and len(task) >= 6
+                and task[4] == "external"
+                and int(task[5]) > _budget
+            ):
+                return _fail("cell_task_budget_exceeded")
+            if (
+                isinstance(task, tuple)
+                and len(task) >= 6
+                and task[4] == "external"
+                and str(contract.get("backend")) != "gpu"
+            ):
+                return _fail("external_task_backend_not_gpu")
+    if checkpoints_required:
+        if contract.get("checkpoint_root") is None:
+            return _fail("checkpoint_root_missing")
+        if int(opts.get("checkpoint_tile_size") or 0) != int(
+            contract.get("tile_size") or 0
+        ):
+            return _fail("checkpoint_tile_mismatch")
+    status["ok"] = True
+    status["reason"] = "external_a1_gpu_genuine"
+    return status
+
+
+def _r55_external_grid_candidates(
+    *,
+    canvas,
+    footprints,
+    current_layout,
+    initial_layout=None,
+    auto_layout_allowed,
+    halo_px,
+    halo_policy=None,
+    max_candidates=_R55_EXTERNAL_GRID_SEARCH_MAX,
+):
+    """Ordered bounded candidate grids for fresh external A1 GPU selection.
+
+    Order:
+    1. the FIRST already-computed Auto grid preserved across a bounded rebuild
+       (when present); no layout search is repeated for it;
+    2. the current bundle grid (when different);
+    3. only for an Auto-layout run, a deterministic bounded list of FINER
+       grids derived arithmetically from the already-projected footprints and
+       canvas geometry (``REFINEMENT_FACTORS`` order, nearest finer first),
+       honouring the existing scientific floors/halo policy.
+
+    Explicit/pinned layouts never receive substitute candidates. No pixels,
+    FITS, gauge, spool or stack work happens here.
+    """
+    out = []
+    seen = set()
+    base_rank = 0
+
+    def _add(layout_value, source, factor=None):
+        nonlocal base_rank
+        try:
+            nx, ny = int(layout_value[0]), int(layout_value[1])
+        except (TypeError, ValueError, IndexError):
+            return
+        if nx < 1 or ny < 1:
+            return
+        rank = int(nx) * int(ny)
+        if (nx, ny) in seen:
+            return
+        seen.add((nx, ny))
+        base_rank = max(int(base_rank), int(rank))
+        out.append({
+            "layout": (int(nx), int(ny)),
+            "refinement_rank": int(rank),
+            "source": str(source),
+            "factor": factor,
+        })
+
+    if initial_layout is not None and bool(auto_layout_allowed):
+        _add(initial_layout, "initial_auto")
+    if current_layout is not None:
+        _add(current_layout, "current_bundle")
+    if not bool(auto_layout_allowed):
+        return out
+    if footprints is None:
+        return out
+    try:
+        mw = float(footprints.median_w)
+        mh = float(footprints.median_h)
+    except Exception:  # noqa: BLE001 - no candidate family from bad metadata
+        return out
+    if not (mw > 0.0 and mh > 0.0):
+        return out
+    floors = zal.ScientificFloors()
+    policy = normalize_halo_overhead_policy(halo_policy)
+    advisory = policy == HALO_OVERHEAD_POLICY_ADVISORY
+    finer = []
+    for factor in zal.REFINEMENT_FACTORS:
+        nx = max(1, int(math.ceil(canvas.width / (mw / factor))))
+        ny = max(1, int(math.ceil(canvas.height / (mh / factor))))
+        nx = min(int(nx), int(canvas.width))
+        ny = min(int(ny), int(canvas.height))
+        if (nx, ny) in seen:
+            continue
+        rank = int(nx) * int(ny)
+        if rank <= int(base_rank):
+            continue
+        geom = zal._nominal_geometry(
+            canvas, int(nx), int(ny), int(halo_px)
+        )
+        if int(geom["min_patch_area"]) < int(floors.min_patch_area_px):
+            break
+        if (
+            not advisory
+            and float(geom["halo_overhead"]) > float(floors.max_halo_overhead)
+        ):
+            break
+        finer.append((int(rank), float(factor), int(nx), int(ny)))
+    finer.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    for rank, factor, nx, ny in finer[: max(0, int(max_candidates))]:
+        _add((nx, ny), "finer_auto", factor=float(factor))
+    return out
 
 
 def _r55_active_gpu_decide_single(
@@ -24410,6 +24634,9 @@ def _run_single(
     # ZM-ZEGRID-GPU-ADMISSION-FALLBACK: the EXACT initial-bundle request is kept
     # in one place so a later bounded retry rebuilds the initial bundle with the
     # SAME raw/budget/layout/halo/science demand (never a re-derived guess).
+    # Shared attempt state preserves the already-projected footprints/gauge
+    # descriptor and the FIRST computed Auto grid across a bounded rebuild.
+    _plan_attempt_state = {}
     _plan_request = dict(
         canvas=canvas,
         descs=descs,
@@ -24429,6 +24656,7 @@ def _run_single(
         # attempt the ONE external_spool -> ram_tile upgrade at this boundary.
         # A fresh run has no frozen admission and records nothing.
         allow_frozen_external_upgrade=bool(_frozen_admission is not None),
+        attempt_state=_plan_attempt_state,
     )
     try:
         with timings.timed("layout"):
@@ -24689,6 +24917,20 @@ def _run_single(
                 _temp_profile = _profile_before != zsp.STORAGE_PROFILE_BOUNDED
                 if _temp_profile and not _storage_fallback_available():
                     return False
+                if (
+                    _bundle_common.get("frame_rows") is None
+                    and _tile_checkpoints_requested()
+                    and output_dir is not None
+                ):
+                    _emit(
+                        "ZeGrid: resident GPU VRAM refusal — external A1 GPU "
+                        "grid probes require frozen frame rows for checkpoint "
+                        "identity; refusing to read source pixels/FITS during "
+                        "probes and keeping the existing fallback/refusal "
+                        "unchanged",
+                        lvl="WARN", callback=progress_callback,
+                    )
+                    return False
                 _committed = False
                 try:
                     if _temp_profile:
@@ -24698,107 +24940,181 @@ def _run_single(
                         _set_stack_storage_profile(
                             zsp.STORAGE_PROFILE_BOUNDED
                         )
-                    _pinned_layout = tuple(
+                    _initial_meta = {}
+                    if isinstance(_plan_attempt_state, dict):
+                        _initial_meta = dict(
+                            _plan_attempt_state.get("initial_layout") or {}
+                        )
+                    _footprints_for_probe = (
+                        _plan_attempt_state.get("footprints")
+                        if isinstance(_plan_attempt_state, dict)
+                        else None
+                    )
+                    if _footprints_for_probe is None:
+                        _footprints_for_probe = getattr(
+                            initial_bundle, "footprints", None
+                        )
+                    if _footprints_for_probe is None:
+                        _footprints_for_probe = footprints
+                    _gauge_for_probe = (
+                        _plan_attempt_state.get("gauge_memory_model")
+                        if isinstance(_plan_attempt_state, dict)
+                        else None
+                    )
+                    if _gauge_for_probe is None:
+                        _gauge_for_probe = getattr(
+                            initial_bundle, "gauge_memory_model", None
+                        )
+                    _current_layout = tuple(
                         int(v) for v in initial_bundle.envelope.layout
                     )
-                    _pinned_rank = int(
-                        initial_bundle.envelope.refinement_rank
+                    _current_layout_source = ""
+                    _current_layout_dict = getattr(initial_bundle, "layout", None)
+                    if isinstance(_current_layout_dict, dict):
+                        _current_layout_source = str(
+                            _current_layout_dict.get("layout_source") or ""
+                        )
+                    _auto_layout_allowed = bool(
+                        pinned_layout is None
+                        and _resume_geometry is None
+                        and _frozen_admission is None
+                        and _resume_boot is None
+                        and _current_layout_source != "pinned"
                     )
-                    try:
-                        _candidate = _build_execution_bundle(
-                            canvas, descs, footprints,
-                            raw_available_bytes=int(plan_raw_bytes),
-                            budget_bytes=int(plan_budget_bytes),
-                            pinned_layout=_pinned_layout,
-                            min_refinement_rank=_pinned_rank,
-                            max_refinement_rank=_pinned_rank,
-                            layout_substep=None,
-                            force_external=True,
-                            gauge_memory_model=(
-                                initial_bundle.gauge_memory_model
+                    _grid_candidates = _r55_external_grid_candidates(
+                        canvas=canvas,
+                        footprints=_footprints_for_probe,
+                        current_layout=_current_layout,
+                        initial_layout=(
+                            _initial_meta.get("layout")
+                            if _auto_layout_allowed else None
+                        ),
+                        auto_layout_allowed=_auto_layout_allowed,
+                        halo_px=int(halo_px),
+                        halo_policy=_bundle_common.get("halo_policy"),
+                        max_candidates=_R55_EXTERNAL_GRID_SEARCH_MAX,
+                    )
+                    if not _grid_candidates:
+                        _grid_candidates = [{
+                            "layout": tuple(_current_layout),
+                            "refinement_rank": int(
+                                initial_bundle.envelope.refinement_rank
                             ),
-                            **_bundle_common,
-                        )
-                    except Exception as _ext_exc:  # noqa: BLE001
-                        _emit(
-                            "ZeGrid: resident GPU VRAM refusal — external A1 "
-                            "GPU admission attempt unavailable ("
-                            f"{type(_ext_exc).__name__}: {_ext_exc}); keeping "
-                            "the existing fallback/refusal unchanged",
-                            lvl="WARN", callback=progress_callback,
-                        )
-                        return False
-                    _contract = getattr(
-                        _candidate, "external_contract", None
-                    )
-                    _gpu_rec = getattr(_candidate, "external_gpu", None)
-                    _po = (
-                        dict(_contract.get("prepare_once") or {})
-                        if isinstance(_contract, dict)
-                        else {}
-                    )
-                    _binding = _po.get("gpu_admission_binding")
-                    _opts = (
-                        dict(_contract.get("prepare_once_options") or {})
-                        if isinstance(_contract, dict)
-                        and isinstance(
-                            _contract.get("prepare_once_options"), dict
-                        )
-                        else {}
-                    )
+                            "source": "current_bundle",
+                            "factor": None,
+                        }]
                     _checkpoints_required = bool(
                         _tile_checkpoints_requested()
                         and output_dir is not None
                     )
-                    _genuine = (
-                        str(getattr(_candidate, "chosen_mode", ""))
-                        == "external"
-                        and isinstance(_contract, dict)
-                        and str(_contract.get("class"))
-                        == WORKING_SET_EXTERNAL
-                        and bool(getattr(_candidate, "gpu_used", False))
-                        and str(_contract.get("backend")) == "gpu"
-                        and isinstance(_gpu_rec, dict)
-                        and bool(_gpu_rec.get("admitted"))
-                        and str(_gpu_rec.get("selected_backend")) == "gpu"
-                        and str(_gpu_rec.get("effective_backend")) == "gpu"
-                        and bool(_po.get("enabled"))
-                        and isinstance(_binding, dict)
-                        and bool(_binding.get("ok"))
-                        and tuple(
-                            int(v) for v in _candidate.envelope.layout
-                        ) == _pinned_layout
-                        and (
-                            not _checkpoints_required
-                            or (
-                                _contract.get("checkpoint_root") is not None
-                                and int(
-                                    _opts.get("checkpoint_tile_size") or 0
-                                )
-                                == int(_contract.get("tile_size") or 0)
-                            )
+                    _grid_trials = []
+                    _chosen = None
+                    _chosen_meta = None
+                    for _grid_meta in _grid_candidates:
+                        _grid_layout = tuple(
+                            int(v) for v in _grid_meta["layout"]
                         )
-                    )
-                    if not _genuine:
+                        _grid_rank = int(_grid_meta["refinement_rank"])
+                        _grid_source = str(
+                            _grid_meta.get("source") or ""
+                        )
+                        _grid_label = (
+                            f"{_grid_layout[0]}x{_grid_layout[1]}"
+                        )
+                        _probe_common = dict(_bundle_common)
+                        if "checkpoint_source_cache" in _probe_common:
+                            _probe_common["checkpoint_source_cache"] = {}
+                        try:
+                            _candidate = _build_execution_bundle(
+                                canvas, descs, _footprints_for_probe,
+                                raw_available_bytes=int(plan_raw_bytes),
+                                budget_bytes=int(plan_budget_bytes),
+                                pinned_layout=_grid_layout,
+                                min_refinement_rank=_grid_rank,
+                                max_refinement_rank=_grid_rank,
+                                layout_substep=None,
+                                force_external=True,
+                                gauge_memory_model=(
+                                    dict(_gauge_for_probe)
+                                    if isinstance(_gauge_for_probe, dict)
+                                    else _gauge_for_probe
+                                ),
+                                **_probe_common,
+                            )
+                        except Exception as _ext_exc:  # noqa: BLE001
+                            _grid_trials.append({
+                                "layout": list(_grid_layout),
+                                "source": _grid_source,
+                                "reason": (
+                                    f"{type(_ext_exc).__name__}: {_ext_exc}"
+                                ),
+                            })
+                            _emit(
+                                "ZeGrid: resident GPU VRAM refusal — external "
+                                "A1 GPU admission attempt unavailable (grid "
+                                f"{_grid_label} source={_grid_source}): "
+                                f"{type(_ext_exc).__name__}: {_ext_exc}; "
+                                "continuing candidate scan",
+                                lvl="WARN", callback=progress_callback,
+                            )
+                            continue
+                        _status = _r55_external_a1_gpu_candidate_status(
+                            _candidate,
+                            checkpoints_required=_checkpoints_required,
+                            expected_layout=_grid_layout,
+                        )
+                        if not bool(_status.get("ok")):
+                            _grid_trials.append({
+                                "layout": list(_grid_layout),
+                                "source": _grid_source,
+                                "reason": str(_status.get("reason")),
+                                "a1_reason": _status.get("a1_reason"),
+                                "binding_reason": _status.get(
+                                    "binding_reason"
+                                ),
+                            })
+                            _emit(
+                                "ZeGrid: resident GPU VRAM refusal — external "
+                                "A1 GPU was not genuinely admitted (grid "
+                                f"{_grid_label} source={_grid_source}, mode="
+                                f"{_status.get('mode')!r}, backend="
+                                f"{_status.get('backend')!r}, gpu_used="
+                                f"{_status.get('gpu_used')}, prepare_once="
+                                f"{_status.get('a1_enabled')}, a1_reason="
+                                f"{_status.get('a1_reason')!r}, a1_detail="
+                                f"{_status.get('a1_detail')!r}, "
+                                f"checkpoints_required={_checkpoints_required}, "
+                                f"binding={_status.get('binding_ok')!r}, "
+                                "binding_reason="
+                                f"{_status.get('binding_reason')!r}, reason="
+                                f"{_status.get('reason')!r}); continuing "
+                                "candidate scan",
+                                lvl="WARN", callback=progress_callback,
+                            )
+                            continue
+                        _chosen = _candidate
+                        _chosen_meta = dict(_grid_meta)
+                        break
+                    if _chosen is None:
                         _emit(
-                            "ZeGrid: resident GPU VRAM refusal — external A1 "
-                            "GPU was not genuinely admitted (mode="
-                            f"{getattr(_candidate, 'chosen_mode', None)!r}, "
-                            "backend="
-                            f"{None if not isinstance(_contract, dict) else _contract.get('backend')!r}, "
-                            f"gpu_used={bool(getattr(_candidate, 'gpu_used', False))}, "
-                            f"prepare_once={bool(_po.get('enabled'))}, "
-                            f"a1_reason={_po.get('reason')!r}, "
-                            f"a1_detail={str(_po.get('detail') or '')[:500]!r}, "
-                            f"checkpoints_required={_checkpoints_required}, "
-                            "binding="
-                            f"{None if not isinstance(_binding, dict) else _binding.get('ok')!r}, "
-                            "binding_reason="
-                            f"{None if not isinstance(_binding, dict) else _binding.get('reason')!r}); "
-                            "keeping the existing fallback/refusal unchanged",
+                            "ZeGrid: resident GPU VRAM refusal — no external "
+                            "A1 GPU grid candidate was genuinely admitted "
+                            f"among {len(_grid_trials)} candidate(s) "
+                            f"(initial={_initial_meta.get('layout')}, "
+                            f"current={list(_current_layout)}, "
+                            f"auto_search={bool(_auto_layout_allowed)}); "
+                            "trials="
+                            + json.dumps(_grid_trials, sort_keys=True)[:2000]
+                            + "; keeping the existing fallback/refusal "
+                            "unchanged",
                             lvl="WARN", callback=progress_callback,
                         )
                         return False
+                    _candidate = _chosen
+                    _contract = getattr(
+                        _candidate, "external_contract", None
+                    )
+                    _gpu_rec = getattr(_candidate, "external_gpu", None)
                     if _temp_profile:
                         if not _activate_bounded_storage(
                             phase="resident_gpu_vram_external_a1",
@@ -24811,11 +25127,18 @@ def _run_single(
                             return False
                     _initial_bundle = _candidate
                     _committed = True
+                    _chosen_layout = tuple(
+                        int(v) for v in _candidate.envelope.layout
+                    )
                     _emit(
                         "ZeGrid: resident GPU VRAM refusal — external A1 GPU "
-                        "ADMITTED before gauge/stack at the SAME pinned "
-                        f"geometry ({int(_pinned_layout[0])}x"
-                        f"{int(_pinned_layout[1])}), tile="
+                        "ADMITTED before gauge/stack at grid "
+                        f"{_chosen_layout[0]}x{_chosen_layout[1]} "
+                        f"(source={_chosen_meta.get('source')}, "
+                        f"current={_current_layout[0]}x"
+                        f"{_current_layout[1]}, initial_auto="
+                        f"{_initial_meta.get('layout')}, same_as_current="
+                        f"{_chosen_layout == _current_layout}), tile="
                         f"{_contract['tile_size']} block="
                         f"{(_gpu_rec.get('batch') or {}).get('positions')} "
                         f"positions x N, host_peak="
@@ -24823,7 +25146,8 @@ def _run_single(
                         f"{'on' if _contract.get('checkpoint_root') is not None else 'off'}; "
                         f"resident reason="
                         f"{getattr(resident_exc, 'reason_code', '')}: "
-                        f"{getattr(resident_exc, 'detail', '')}",
+                        f"{getattr(resident_exc, 'detail', '')}; "
+                        f"grid_trials={len(_grid_trials)}",
                         callback=progress_callback,
                     )
                     return True

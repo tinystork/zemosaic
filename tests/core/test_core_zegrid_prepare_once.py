@@ -2496,7 +2496,7 @@ def test_wiring_real_bundle_handoff_and_per_cell_stays_legacy(
     canvas = zg.build_canvas(descs)
     raw = 375_000_000
 
-    def _bundle(gauge_mode):
+    def _bundle(gauge_mode, state=None):
         return zz._build_execution_bundle(
             canvas, descs, None,
             raw_available_bytes=int(raw),
@@ -2509,11 +2509,17 @@ def test_wiring_real_bundle_handoff_and_per_cell_stays_legacy(
             gpu_used=False,
             vram_budget_bytes=None,
             cell_gauge_mode=gauge_mode,
+            attempt_state=state,
         )
 
-    bundle = _bundle("global")
+    _bundle_state = {}
+    bundle = _bundle("global", state=_bundle_state)
     assert bundle.chosen_mode == "external"
     assert bundle.stack_working_set == zz.WORKING_SET_EXTERNAL
+    assert _bundle_state["initial_layout"]["layout"] == [2, 2]
+    assert _bundle_state["last_layout"]["layout"] == [2, 2]
+    assert _bundle_state["footprints"] is bundle.footprints
+    assert isinstance(_bundle_state["gauge_memory_model"], dict)
     contract = bundle.external_contract
     po = contract["prepare_once"]
     assert po["enabled"] is True, po
@@ -3298,7 +3304,8 @@ class _IngressCaptureStop(Exception):
 def _active_ingress_fixture(
     tmp_path, monkeypatch, *, n=150, h=24, w=24, c=3, halo=8,
     vram_free=80 * 1024 ** 2, storage_effective="dense",
-    fallback_count=0,
+    fallback_count=0, pinned_layout=(1, 1),
+    available_memory_bytes=4 * 1024 ** 3,
 ):
     import zemosaic.zemosaic_zegrid_mode as zz
     from zemosaic.core.zegrid import gpu_readiness as zgr
@@ -3336,7 +3343,8 @@ def _active_ingress_fixture(
     monkeypatch.setattr(zpar, "gauge_footprint_bytes", lambda px: 0)
     monkeypatch.setattr(zz.os, "cpu_count", lambda: 4)
     monkeypatch.setattr(
-        zz, "available_memory_bytes", lambda: 4 * 1024 ** 3
+        zz, "available_memory_bytes",
+        lambda: int(available_memory_bytes),
     )
     _eff_profile = (
         zsp.STORAGE_PROFILE_BOUNDED
@@ -3399,7 +3407,11 @@ def _active_ingress_fixture(
 
     def _import_gauge(*args, **kwargs):
         return (
-            types.SimpleNamespace(name="synthetic-imported-gauge"),
+            types.SimpleNamespace(
+                name="synthetic-imported-gauge",
+                reference_index=0,
+                exclusions=(),
+            ),
             [str(d.frame_id.logical_path) for d in descs],
             str(descs[0].frame_id.logical_path),
             {
@@ -3472,7 +3484,7 @@ def _active_ingress_fixture(
             progress_callback=_callback,
             science_config=science_config,
             zconfig=zconfig,
-            pinned_layout=(1, 1),
+            pinned_layout=pinned_layout,
             gpu_context=dict(gpu_context),
             halo_px=int(halo),
             scheduler_mode=zsched.MODE_ACTIVE,
@@ -3770,3 +3782,451 @@ def test_active_ingress_promotion_guard_keeps_old_resume_and_non_vram_constraint
         }
         args.update(kwargs)
         assert zz._r55_external_a1_gpu_promotion_allowed(**args) is False
+
+
+def test_external_grid_candidates_order_bounds_and_no_hardcoded_grid(
+    monkeypatch,
+):
+    import zemosaic.zemosaic_zegrid_mode as zz
+    from zemosaic.core.zegrid import auto_layout as zal_local
+
+    REAL_FLOORS = zal_local.ScientificFloors
+    monkeypatch.setattr(
+        zal_local, "ScientificFloors",
+        lambda **_kw: REAL_FLOORS(
+            min_patch_area_px=1, min_contributors=1,
+            max_halo_overhead=1e9,
+        ),
+    )
+    canvas = types.SimpleNamespace(width=1200, height=1600)
+    footprints = types.SimpleNamespace(median_w=100.0, median_h=100.0)
+    cands = zz._r55_external_grid_candidates(
+        canvas=canvas,
+        footprints=footprints,
+        initial_layout=(12, 16),
+        current_layout=(4, 5),
+        auto_layout_allowed=True,
+        halo_px=8,
+        halo_policy=None,
+        max_candidates=3,
+    )
+    assert [c["layout"] for c in cands[:2]] == [(12, 16), (4, 5)]
+    assert [c["source"] for c in cands[:2]] == [
+        "initial_auto", "current_bundle",
+    ]
+    assert len(cands) == 5
+    finer = cands[2:]
+    assert all(c["source"] == "finer_auto" for c in finer)
+    assert all(int(c["refinement_rank"]) > 192 for c in finer)
+    assert [int(c["refinement_rank"]) for c in finer] == sorted(
+        int(c["refinement_rank"]) for c in finer
+    )
+    assert len({c["layout"] for c in cands}) == len(cands)
+
+    # No hardcoded 12x16: another initial/current pair gives its own order and
+    # a different finer family from the same geometry arithmetic.
+    other = zz._r55_external_grid_candidates(
+        canvas=types.SimpleNamespace(width=360, height=560),
+        footprints=types.SimpleNamespace(median_w=100.0, median_h=80.0),
+        initial_layout=(3, 7),
+        current_layout=(2, 4),
+        auto_layout_allowed=True,
+        halo_px=8,
+        halo_policy=None,
+        max_candidates=2,
+    )
+    assert [c["layout"] for c in other[:2]] == [(3, 7), (2, 4)]
+    assert all(c["source"] == "finer_auto" for c in other[2:])
+    assert len(other) <= 4
+
+    # Explicit/pinned layout: only the CURRENT grid; never an initial substitute
+    # nor any finer Auto candidate.
+    explicit = zz._r55_external_grid_candidates(
+        canvas=canvas,
+        footprints=footprints,
+        initial_layout=(12, 16),
+        current_layout=(4, 5),
+        auto_layout_allowed=False,
+        halo_px=8,
+        halo_policy=None,
+        max_candidates=8,
+    )
+    assert explicit == [{
+        "layout": (4, 5),
+        "refinement_rank": 20,
+        "source": "current_bundle",
+        "factor": None,
+    }]
+
+
+def test_plan_bundle_auto_shared_state_preserves_first_auto_grid_and_index(
+    monkeypatch,
+):
+    import zemosaic.zemosaic_zegrid_mode as zz
+    from zemosaic.core.zegrid import storage_profile as zsp
+
+    monkeypatch.setattr(zz, "_STORAGE_REQUESTED", zsp.STORAGE_PROFILE_AUTO)
+    monkeypatch.setattr(zz, "_STORAGE_EFFECTIVE", zsp.STORAGE_PROFILE_DENSE)
+    monkeypatch.setattr(zz, "_STORAGE_FALLBACK_COUNT", 0)
+    monkeypatch.setattr(zz, "_STORAGE_TRANSITIONS", [])
+    monkeypatch.setattr(zz, "_STORAGE_DENSE_REFUSAL", None)
+    monkeypatch.setattr(
+        zz, "_STACK_STORAGE_PROFILE", zsp.STORAGE_PROFILE_DENSE
+    )
+    calls = []
+    state = {}
+
+    def _fake_build(canvas, descs, footprints, **kwargs):
+        attempt_state = kwargs.get("attempt_state")
+        calls.append({
+            "footprints": footprints,
+            "attempt_state": attempt_state,
+            "gauge_memory_model": kwargs.get("gauge_memory_model"),
+        })
+        if attempt_state is not None:
+            attempt_state.setdefault(
+                "initial_layout",
+                {"layout": [12, 16], "refinement_rank": 192},
+            )
+            attempt_state["footprints"] = {"synthetic": "footprints"}
+            attempt_state["gauge_memory_model"] = {"synthetic": "gauge"}
+        if len(calls) == 1:
+            raise zz.zpar.ModeInfeasible("dense memory miss")
+        assert footprints == {"synthetic": "footprints"}
+        assert kwargs.get("gauge_memory_model") == {"synthetic": "gauge"}
+        attempt_state["last_layout"] = {
+            "layout": [4, 5], "refinement_rank": 20,
+        }
+        return types.SimpleNamespace(
+            footprints={"synthetic": "footprints"},
+            gauge_memory_model={"synthetic": "gauge"},
+        )
+
+    monkeypatch.setattr(zz, "_build_execution_bundle", _fake_build)
+    logs = []
+    result = zz._plan_bundle_auto(
+        canvas=types.SimpleNamespace(),
+        descs=[],
+        footprints=None,
+        raw=1000,
+        budget=900,
+        active=True,
+        emit=lambda msg, lvl="INFO": logs.append((msg, lvl)),
+        attempt_state=state,
+    )
+    assert result.footprints == {"synthetic": "footprints"}
+    assert len(calls) == 2
+    assert calls[0]["attempt_state"] is state
+    assert calls[1]["attempt_state"] is state
+    assert calls[1]["footprints"] == {"synthetic": "footprints"}
+    assert calls[1]["gauge_memory_model"] == {"synthetic": "gauge"}
+    assert state["initial_layout"]["layout"] == [12, 16]
+    assert state["last_layout"]["layout"] == [4, 5]
+    assert state["footprints"] == {"synthetic": "footprints"}
+    assert zz._STORAGE_EFFECTIVE == zsp.STORAGE_PROFILE_BOUNDED
+    assert zz._STORAGE_FALLBACK_COUNT == 1
+
+
+def test_external_a1_gpu_candidate_status_budgets_binding_and_checkpoints():
+    import zemosaic.zemosaic_zegrid_mode as zz
+    import copy
+
+    def _stub():
+        contract = {
+            "class": zz.WORKING_SET_EXTERNAL,
+            "backend": "gpu",
+            "prepare_once": {
+                "enabled": True,
+                "reason": "fresh_external_a1_admitted",
+                "detail": "ok",
+                "gpu_admission_binding": {
+                    "ok": True,
+                    "reason": "gpu_admission_bound",
+                },
+            },
+            "prepare_once_options": {
+                "checkpoint_tile_size": 128,
+            },
+            "tile_size": 128,
+            "checkpoint_root": "/synthetic/checkpoints",
+        }
+        return types.SimpleNamespace(
+            chosen_mode="external",
+            gpu_used=True,
+            external_contract=contract,
+            external_gpu={
+                "admitted": True,
+                "selected_backend": "gpu",
+                "effective_backend": "gpu",
+            },
+            envelope=types.SimpleNamespace(
+                layout=(2, 2),
+                aggregate_bytes=100,
+                budget_bytes=200,
+            ),
+            cell_tasks=[
+                (None, None, None, None, "external", 100),
+                (None, None, None, None, "external", 150),
+            ],
+        )
+
+    status = zz._r55_external_a1_gpu_candidate_status(
+        _stub(), checkpoints_required=True, expected_layout=(2, 2)
+    )
+    assert status["ok"] is True
+    assert status["reason"] == "external_a1_gpu_genuine"
+
+    cases = [
+        (
+            lambda c: c.external_contract.update({"backend": "cpu"}),
+            "backend_not_gpu",
+        ),
+        (
+            lambda c: c.external_contract["prepare_once"].update(
+                {"enabled": False, "reason": "durable_tile_checkpoints_..."}
+            ),
+            "prepare_once_disabled",
+        ),
+        (
+            lambda c: c.external_contract["prepare_once"][
+                "gpu_admission_binding"
+            ].update({"ok": False, "reason": "cap"}),
+            "gpu_admission_binding_failed",
+        ),
+        (
+            lambda c: c.external_contract.update({"checkpoint_root": None}),
+            "checkpoint_root_missing",
+        ),
+        (
+            lambda c: c.external_contract["prepare_once_options"].update(
+                {"checkpoint_tile_size": 64}
+            ),
+            "checkpoint_tile_mismatch",
+        ),
+        (
+            lambda c: c.envelope.__setattr__("aggregate_bytes", 201),
+            "envelope_budget_exceeded",
+        ),
+        (
+            lambda c: c.cell_tasks.__setitem__(
+                1, (None, None, None, None, "external", 201)
+            ),
+            "cell_task_budget_exceeded",
+        ),
+        (
+            lambda c: setattr(c, "gpu_used", False),
+            "gpu_used_false",
+        ),
+    ]
+    for mutate, expected in cases:
+        candidate = _stub()
+        mutate(candidate)
+        status = zz._r55_external_a1_gpu_candidate_status(
+            candidate, checkpoints_required=True, expected_layout=(2, 2)
+        )
+        assert status["ok"] is False, expected
+        assert status["reason"] == expected
+
+    mismatch = _stub()
+    status = zz._r55_external_a1_gpu_candidate_status(
+        mismatch, checkpoints_required=True, expected_layout=(4, 5)
+    )
+    assert status["ok"] is False
+    assert status["reason"] == "layout_mismatch"
+
+    # checkpoints not required: no checkpoint root/tile demand.
+    no_cp = _stub()
+    no_cp.external_contract["checkpoint_root"] = None
+    no_cp.external_contract["prepare_once_options"]["checkpoint_tile_size"] = None
+    status = zz._r55_external_a1_gpu_candidate_status(
+        no_cp, checkpoints_required=False, expected_layout=(2, 2)
+    )
+    assert status["ok"] is True
+    assert copy.deepcopy(_stub().external_contract)[
+        "prepare_once"
+    ]["enabled"] is True
+
+
+def test_active_ingress_auto_grid_search_banded_checkpoints_to_finer_whole_cell(
+    tmp_path, monkeypatch
+):
+    # M45-like metadata fixture: Auto layout starts at a grid whose cell needs
+    # bands (checkpoint-required -> A1 external refused); the bounded finer
+    # grid is whole-cell A1 GPU admitted with valid binding/checkpoints.
+    fx = _active_ingress_fixture(
+        tmp_path, monkeypatch, n=150, h=512, w=512, c=3, halo=8,
+        vram_free=80 * 1024 ** 2, pinned_layout=None,
+        available_memory_bytes=282 * 1024 ** 2,
+    )
+    zz = fx.zz
+    assert zz._tile_checkpoints_requested() is True
+    captured = {}
+    original_admit_ext = zz._r55_active_admit_external
+
+    def _captured_admit_ext(*, initial_bundle, decision):
+        captured["initial_bundle"] = initial_bundle
+        captured["decision"] = decision
+        captured["admitted"] = original_admit_ext(
+            initial_bundle=initial_bundle, decision=decision
+        )
+        raise _IngressCaptureStop()
+
+    monkeypatch.setattr(
+        zz, "_r55_active_admit_external", _captured_admit_ext
+    )
+    with pytest.raises(_IngressCaptureStop):
+        fx.run()
+    assert any(
+        "external A1 GPU was not genuinely admitted" in line
+        and "a1_reason='durable_tile_checkpoints_require_whole_cell_prepare_once'"
+        in line
+        for line in fx.logs
+    ), fx.logs[-30:]
+    assert any(
+        "resident GPU VRAM refusal" in line
+        and "external A1 GPU ADMITTED" in line
+        and "grid 3x3" in line
+        and "source=finer_auto" in line
+        for line in fx.logs
+    ), fx.logs[-30:]
+
+    promoted = captured["initial_bundle"]
+    assert promoted.chosen_mode == "external"
+    assert promoted.stack_working_set == zz.WORKING_SET_EXTERNAL
+    assert promoted.gpu_used is True
+    assert tuple(promoted.envelope.layout) == (3, 3)
+    contract = promoted.external_contract
+    assert contract["backend"] == "gpu"
+    assert contract["prepare_once"]["enabled"] is True
+    assert contract["prepare_once"]["gpu_admission_binding"]["ok"] is True
+    assert contract["checkpoint_root"] is not None
+    assert contract["prepare_once_options"]["checkpoint_tile_size"] == int(
+        contract["tile_size"]
+    )
+    _host_peak = int(contract["host_peak_bytes"])
+    assert int(promoted.envelope.stack_total_bytes) == _host_peak
+    assert int(promoted.envelope.aggregate_bytes) == _host_peak
+    assert int(promoted.envelope.aggregate_bytes) <= int(
+        promoted.envelope.budget_bytes
+    )
+    admitted_bundle, _cand, mapping, _adm, _trail = captured["admitted"]
+    assert admitted_bundle.gpu_used is True
+    assert int(mapping["units_in_flight"]) == 1
+    assert tuple(admitted_bundle.envelope.layout) == (3, 3)
+    task = admitted_bundle.cell_tasks[0]
+    assert task[4] == "external"
+    assert task[7]["backend"] == "gpu"
+    assert task[7]["prepare_once"]["enabled"] is True
+    assert task[7]["prepare_once_options"]["checkpoint_tile_size"] == int(
+        task[7]["tile_size"]
+    )
+    assert int(task[5]) == _host_peak
+    assert zz._STORAGE_EFFECTIVE == fx.zsp.STORAGE_PROFILE_BOUNDED
+    assert any(
+        t.get("phase") == "resident_gpu_vram_external_a1"
+        for t in zz._STORAGE_TRANSITIONS
+    )
+
+
+def test_active_ingress_auto_grid_all_candidates_refused_no_mutation_no_gauge_stack(
+    tmp_path, monkeypatch
+):
+    fx = _active_ingress_fixture(
+        tmp_path, monkeypatch, n=150, h=256, w=256, c=3, halo=8,
+        vram_free=80 * 1024 ** 2, pinned_layout=None,
+        available_memory_bytes=232 * 1024 ** 2,
+    )
+    zz = fx.zz
+    build_calls = []
+    original_build = zz._build_execution_bundle
+
+    def _refuse_external(**kwargs):
+        build_calls.append(kwargs.get("pinned_layout"))
+        raise zz.zal.LayoutInfeasible(
+            "synthetic external selector refusal",
+            refusal={"kind": "disk", "source": "synthetic"},
+        )
+
+    # Only external forced candidate builds (grid probes) are refused; the
+    # initial dense Auto bundle still builds normally.
+    def _build_wrapper(*args, **kwargs):
+        if bool(kwargs.get("force_external")):
+            return _refuse_external(**kwargs)
+        return original_build(*args, **kwargs)
+
+    monkeypatch.setattr(zz, "_build_execution_bundle", _build_wrapper)
+    captured = {}
+    monkeypatch.setattr(
+        zz, "_r55_active_decide",
+        _capture_cpu_decision_after_fallback(zz, captured),
+    )
+    with pytest.raises(_IngressCaptureStop):
+        fx.run()
+    assert len(build_calls) > 1, build_calls
+    assert all(
+        "no external A1 GPU grid candidate was genuinely admitted" in line
+        or "external A1 GPU admission attempt unavailable" in line
+        for line in fx.logs
+        if "resident GPU VRAM refusal" in line
+    )
+    assert any(
+        "no external A1 GPU grid candidate was genuinely admitted" in line
+        and f"among {len(build_calls)} candidate(s)" in line
+        for line in fx.logs
+    ), fx.logs[-30:]
+    assert not any(
+        "external A1 GPU ADMITTED" in line for line in fx.logs
+    )
+    assert not any(
+        "computing global photometric gauge" in line for line in fx.logs
+    )
+    assert captured["bundle"].chosen_mode != "external"
+    assert captured["bundle"].stack_working_set != zz.WORKING_SET_EXTERNAL
+    assert (
+        getattr(captured["decision"], "working_set_class", "")
+        != zz.WORKING_SET_EXTERNAL
+    )
+    # No probe mutated the profile/bundle/identity; old fallback survived.
+    assert zz._STORAGE_EFFECTIVE == fx.zsp.STORAGE_PROFILE_DENSE
+    assert zz._STORAGE_FALLBACK_COUNT == 0
+    assert list(zz._STORAGE_TRANSITIONS) == []
+    assert list((tmp_path / "out").glob("**/*stack*")) == []
+
+
+def test_active_ingress_imported_gauge_incompatible_refused_before_grid_search(
+    tmp_path, monkeypatch
+):
+    fx = _active_ingress_fixture(
+        tmp_path, monkeypatch, n=150, h=256, w=256, c=3, halo=8,
+        vram_free=80 * 1024 ** 2, pinned_layout=None,
+        available_memory_bytes=232 * 1024 ** 2,
+    )
+    zz = fx.zz
+    build_calls = []
+    original_build = zz._build_execution_bundle
+
+    def _count_build(*args, **kwargs):
+        build_calls.append(kwargs.get("pinned_layout"))
+        return original_build(*args, **kwargs)
+
+    monkeypatch.setattr(zz, "_build_execution_bundle", _count_build)
+    monkeypatch.setattr(
+        zz.zart, "precheck_gauge_import",
+        lambda *a, **k: (_ for _ in ()).throw(
+            ValueError("synthetic incompatible imported gauge")
+        ),
+    )
+    with pytest.raises(ValueError, match="synthetic incompatible"):
+        fx.run()
+    assert any(
+        "gauge import REFUSED" in line
+        and "synthetic incompatible" in line
+        for line in fx.logs
+    ), fx.logs[-30:]
+    assert build_calls == []
+    assert not any(
+        "grid candidate" in line or "external A1 GPU" in line
+        for line in fx.logs
+    )
+    assert zz._STORAGE_EFFECTIVE == fx.zsp.STORAGE_PROFILE_DENSE
+    assert zz._STORAGE_FALLBACK_COUNT == 0
