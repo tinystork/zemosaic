@@ -24788,8 +24788,13 @@ def _run_single(
                             f"{None if not isinstance(_contract, dict) else _contract.get('backend')!r}, "
                             f"gpu_used={bool(getattr(_candidate, 'gpu_used', False))}, "
                             f"prepare_once={bool(_po.get('enabled'))}, "
+                            f"a1_reason={_po.get('reason')!r}, "
+                            f"a1_detail={str(_po.get('detail') or '')[:500]!r}, "
+                            f"checkpoints_required={_checkpoints_required}, "
                             "binding="
-                            f"{None if not isinstance(_binding, dict) else _binding.get('ok')!r}); "
+                            f"{None if not isinstance(_binding, dict) else _binding.get('ok')!r}, "
+                            "binding_reason="
+                            f"{None if not isinstance(_binding, dict) else _binding.get('reason')!r}); "
                             "keeping the existing fallback/refusal unchanged",
                             lvl="WARN", callback=progress_callback,
                         )
