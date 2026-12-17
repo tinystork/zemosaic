@@ -5692,3 +5692,101 @@ def test_a1_empty_checkpoint_restart_refuses_unsafe_state(tmp_path, monkeypatch,
     assert path.read_bytes() == before
     if payload is not None:
         assert payload.read_bytes() == b"never adopt or erase"
+
+
+@pytest.mark.parametrize("second", [
+    "stable", "relapse", "invalid", "disk", "shrink", "first_lower", "fresh_low",
+])
+def test_a1_pressure_recheck_after_wave(tmp_path, monkeypatch, second):
+    """A previous in-wave low is not proof that the next wave still lacks RAM."""
+    import json
+
+    root = tmp_path / "pressure"
+    fx = _e2e_multi_cell_fixture(root, monkeypatch, durable_store_dir=root / "store")
+    zz = fx.zz
+    _mock_numpy_gpu_backend(monkeypatch, fx)
+    low = 64 * 1024 ** 2
+    probes, cells, boundaries = [], [], []
+    consume = zz.zrt.PressureLatch.consume_validated
+    sample = zz._r55_run_checkpoint_sample
+    execute = zz._run_cell_external
+
+    def run_cell(*args, **kwargs):
+        cells.append(kwargs["cell_id"])
+        return execute(*args, **kwargs)
+
+    def with_low(self):
+        fact = consume(self)
+        boundaries.append(len(cells))
+        if len(boundaries) == 2:
+            return {"raw_available_bytes": low, "budget_bytes": zz.zrt.run_budget_bytes(low)}
+        return fact
+
+    def probe(path):
+        facts = sample(path)
+        if len(boundaries) == 1 and len(cells) == 1 and second in ("first_lower", "fresh_low"):
+            raw = low if second == "fresh_low" else 320 * 1024 ** 2
+            facts["host"].update(raw_available_bytes=raw,
+                                 budget_bytes=zz.zrt.run_budget_bytes(raw))
+        if len(boundaries) == 2 and len(cells) == boundaries[1]:
+            probes.append(len(cells))
+            if second == "invalid":
+                facts["host"]["budget_bytes"] += 1
+            elif second == "disk":
+                facts["disk"]["free_bytes"] = 0
+            elif second in ("relapse", "shrink"):
+                raw = low if second == "relapse" else 320 * 1024 ** 2
+                facts["host"].update(raw_available_bytes=raw,
+                                     budget_bytes=zz.zrt.run_budget_bytes(raw))
+        return facts
+
+    with monkeypatch.context() as m:
+        m.setattr(zz.zrt.PressureLatch, "consume_validated", with_low)
+        m.setattr(zz, "_r55_run_checkpoint_sample", probe)
+        m.setattr(zz, "_run_cell_external", run_cell)
+        if second in ("stable", "shrink", "first_lower"):
+            result = fx.run()
+            assert len(cells) == len(set(cells)) == 6
+            state = json.loads((root / "store" / "state.json").read_text())
+            assert len(state.get("column_batch_transitions", [])) == int(second != "stable")
+            assert any("A1 RAM recheck" in line for line in fx.logs)
+        else:
+            with pytest.raises(zz._R55RunRefused) as err:
+                fx.run()
+            assert len(cells) == 1
+            assert err.value.reason_code == {
+                "fresh_low": zz.renv.REASON_REFUSE_HOST_RAM,
+                "relapse": zz.renv.REASON_REFUSE_HOST_RAM,
+                "disk": zz.renv.REASON_REFUSE_DISK,
+                "invalid": zz.renv.REASON_INTERNAL_ERROR,
+            }[second]
+            assert not json.loads((root / "store" / "state.json").read_text())["finalized"]
+        assert probes == ([] if second == "fresh_low" else [1])
+    if second in ("stable", "shrink", "first_lower"):
+        _assert_mosaic_fits_bit_equal(result, _run_cpu_reference(tmp_path, monkeypatch))
+
+
+def test_a1_recheck_gate_only_after_a1_host_exhaustion():
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    bundle = types.SimpleNamespace(
+        stack_working_set=zz.WORKING_SET_EXTERNAL,
+        external_contract={"prepare_once": {"enabled": True}},
+    )
+    record = dict(wave_index=15, remaining_units=163, host_source="fresh+latched",
+                  a1_host_ladder_exhausted=True)
+
+    def eligible(**changes):
+        refusal = zz._R55RunRefused(
+            zz.renv.REASON_REFUSE_HOST_RAM, "test", record={**record, **changes},
+            storage_fallback_eligible=True,
+        )
+        return zz._r55_a1_recheck_allowed(refusal, bundle)
+
+    assert eligible()
+    assert not eligible(wave_index=0)
+    assert not eligible(remaining_units=0)
+    assert not eligible(host_source="fresh")
+    assert not eligible(a1_host_ladder_exhausted=False)
+    bundle.external_contract["prepare_once"]["enabled"] = False
+    assert not eligible()

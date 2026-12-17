@@ -22784,6 +22784,65 @@ def _r55_rebind_external_decision_after_batch_shrink(
     )
 
 
+def _r55_a1_recheck_allowed(refusal, bundle):
+    """Only an exhausted A1 host-only ladder governed by a prior wave low."""
+    r = refusal.record
+    return (
+        refusal.reason_code == renv.REASON_REFUSE_HOST_RAM
+        and refusal.storage_fallback_eligible
+        and r.get("wave_index", 0) > 0
+        and r.get("remaining_units", 0) > 0
+        and r.get("host_source") == "fresh+latched"
+        and r.get("a1_host_ladder_exhausted") is True
+        and bundle.stack_working_set == WORKING_SET_EXTERNAL
+        and _r55_bundle_external_a1_enabled(bundle)
+    )
+
+
+def _r55_a1_recheck(*, refusal, disk_root, facts, **wave):
+    """Confirm recovery once, never pick the best sample or grow the plan."""
+    first = zrt.validate_checkpoint_facts(facts)
+    audit = {
+        "previous_wave_low_bytes": refusal.record["host"]["raw_available_bytes"],
+        "boundary_bytes": first["host"]["raw_available_bytes"],
+        "boundary_disk_bytes": first["disk"]["free_bytes"],
+        "initial_batch_refusal": dict(refusal.record["batch_shrink_refusal"]),
+    }
+    time.sleep(0.25)
+    try:
+        confirm = zrt.validate_checkpoint_facts(_r55_run_checkpoint_sample(disk_root))
+    except Exception as exc:
+        detail = f"A1 RAM recheck failed: {exc}"
+        raise _R55RunRefused(
+            renv.REASON_INTERNAL_ERROR, detail,
+            record={**refusal.record, "reason_code": renv.REASON_INTERNAL_ERROR,
+                    "detail": detail, "a1_ram_recheck": audit},
+        ) from exc
+    audit.update(confirm_bytes=confirm["host"]["raw_available_bytes"],
+                 confirm_disk_bytes=confirm["disk"]["free_bytes"])
+    # Both post-wave samples must support the new decision. Use the complete
+    # lower host fact (including its exact 90% budget), independently of disk.
+    if audit["boundary_bytes"] < audit["confirm_bytes"]:
+        confirm["host"] = first["host"]
+    confirm["disk"]["free_bytes"] = min(
+        audit["boundary_disk_bytes"], audit["confirm_disk_bytes"]
+    )
+    try:
+        checkpoint = _r55_run_checkpoint(**wave, facts=confirm, latched=None)
+    except _R55RunRefused as exc:
+        exc.record["a1_ram_recheck"] = audit
+        raise
+    checkpoint["record"]["a1_ram_recheck"] = audit
+    # Disk observations belong to telemetry only, not to the plan hash.
+    checkpoint["deterministic_record"]["a1_ram_recheck"] = {
+        key: audit[key] for key in (
+            "previous_wave_low_bytes", "boundary_bytes", "confirm_bytes",
+            "initial_batch_refusal",
+        )
+    }
+    return checkpoint, confirm
+
+
 def _r55_run_checkpoint(
     *, decision, candidate, mapping, bundle, remaining_units, wave_index, facts,
     latched=None
@@ -23228,6 +23287,17 @@ def _r55_run_checkpoint(
                         _batch_attempt["phase_budget_bytes"]
                     ),
                 }
+                # A last trial alone can hide earlier disk, GPU or contract
+                # failures. Only a purely RAM-limited A1 ladder may be retried.
+                if _r55_bundle_external_a1_enabled(bundle):
+                    trials = _batch_attempt.get("trials") or []
+                    record["a1_host_ladder_exhausted"] = bool(trials) and all(
+                        trial.get("reason") in (
+                            "a1_plan_refused:ram_budget_insufficient",
+                            "a1_host_peak_exceeds_phase_budget",
+                        )
+                        for trial in trials
+                    )
                 record["classification"]["external_column_batch"] = (
                     "already_fits"
                     if _batch_attempt["already_fits"]
@@ -30102,16 +30172,35 @@ def _run_single(
                             result_registry.snapshot()
                         )
                     raise _malformed from exc
-                checkpoint = _r55_run_checkpoint(
-                    decision=run_decision,
-                    candidate=candidate,
-                    mapping=mapping,
-                    bundle=bundle,
-                    remaining_units=remaining_units,
-                    wave_index=wave_index,
-                    facts=facts,
-                    latched=latched_fact,
+                wave_args = dict(
+                    decision=run_decision, candidate=candidate, mapping=mapping,
+                    bundle=bundle, remaining_units=remaining_units, wave_index=wave_index,
                 )
+                try:
+                    checkpoint = _r55_run_checkpoint(
+                        **wave_args, facts=facts, latched=latched_fact
+                    )
+                except _R55RunRefused as initial:
+                    if not _r55_a1_recheck_allowed(initial, bundle):
+                        raise
+                    _emit(
+                        f"ZeGrid: A1 RAM recheck before wave {wave_index}: "
+                        f"previous low={initial.record['host']['raw_available_bytes']} B, "
+                        f"boundary={initial.record['fresh_host']['raw_available_bytes']} B; "
+                        "confirming recovery once after 250 ms.",
+                        lvl="WARN", callback=progress_callback,
+                    )
+                    checkpoint, facts = _r55_a1_recheck(
+                        **wave_args, refusal=initial, disk_root=disk_root, facts=facts
+                    )
+                    if result_registry is not None and result_registry.stop_requested:
+                        continue  # honour the normal durable stop before dispatch
+                    _emit(
+                        f"ZeGrid: A1 RAM recheck accepted wave {wave_index}: "
+                        f"raw={facts['host']['raw_available_bytes']} B, "
+                        f"budget={facts['host']['budget_bytes']} B.",
+                        callback=progress_callback,
+                    )
             except _R55RunRefused as exc:
                 # ZM-ZEGRID-ACTIVE-OOC-FALLBACK rework-2 (F4): a bounded retry of
                 # the SAME boundary carries the GOVERNING observation (min of the
