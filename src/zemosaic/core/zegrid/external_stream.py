@@ -83,6 +83,7 @@ from zemosaic.core.canonical_streaming import (
 )
 from zemosaic.core.zegrid.gpu import is_gpu_runtime_error, probe_gpu_backend
 from zemosaic.core.zegrid import gpu_external as zgx
+from zemosaic.core.zegrid import resource_recovery as zrec
 from zemosaic.core.zegrid import tile_checkpoints as ztcp
 
 __all__ = [
@@ -224,6 +225,36 @@ EXTERNAL_BATCH_FIXED_POSITION_BYTES = 512
 EXTERNAL_BATCH_BYTES_PER_POSITION_FRAME = (
     EXTERNAL_BATCH_SAMPLE_BYTES_PER_POSITION_FRAME
 )
+
+#: ZM-A1-MEMMAP-PRESSURE — conservative trigger for closing/reopening the two
+#: read-only extent memmaps between already-completed reduction-block groups.
+#: The mechanism is always armed, independent of DEBUG; it never consumes the
+#: admission probes (live_ram_probe / cpu_count_probe / gpu_probe) and uses an
+#: independent bounded host-capacity probe (resource_recovery.default_capacity_probe).
+#:
+#: A recycle is only considered when:
+#:   * at least MEMMAP_RECYCLE_MIN_GROUP_BLOCKS reducible blocks completed
+#:     since the last open (amortizes close/reopen cost and avoids thrashing);
+#:   * at least MEMMAP_RECYCLE_MIN_GROUP_BLOCKS blocks (including the current
+#:     one) remain in this extent (never reopen for the last block; restored
+#:     checkpoint blocks bypass the decision entirely);
+#:   * the payload mapping is at least MEMMAP_RECYCLE_MIN_MAPPING_BYTES;
+#:   * live available RAM is below BOTH the mapping payload size and
+#:     max(MEMMAP_RECYCLE_NEXT_BLOCK_FACTOR x one worst micro-batch workspace
+#:     + MEMMAP_RECYCLE_SAFETY_CUSHION_BYTES, mapping_payload_bytes //
+#:     MEMMAP_RECYCLE_MAPPING_FRACTION). The next-block term leaves margin to
+#:     finish the following reduction block; the cushion absorbs pressure that
+#:     is not attributable to the mapping itself; the mapping-fraction term
+#:     keeps the trigger sensitive when a very large mapping (e.g. the M45
+#:     17.16 GiB payload at 1.83 GiB available) dwarfs the next-block reserve
+#:     while remaining conservative (available < a quarter of the mapping).
+#: A missing/failed/invalid probe changes nothing: no RAM is invented and no
+#: protection or budget is altered.
+MEMMAP_RECYCLE_MIN_GROUP_BLOCKS = 2
+MEMMAP_RECYCLE_MIN_MAPPING_BYTES = 1 << 20
+MEMMAP_RECYCLE_NEXT_BLOCK_FACTOR = 2
+MEMMAP_RECYCLE_SAFETY_CUSHION_BYTES = 256 * 1024 * 1024
+MEMMAP_RECYCLE_MAPPING_FRACTION = 4
 
 #: Equalization peak per patch pixel after the safe release of the mask/lum
 #: arrays before the final product (see canonical_equalize.py). Mask stage:
@@ -3450,6 +3481,195 @@ def _release_memmap_pair(*arrays) -> None:
                 pass
 
 
+def _close_readonly_memmaps(*arrays) -> int:
+    """Unmap read-only memmap arrays without a flush and without touching data.
+
+    Callers must drop every ndarray/view reference to these mappings before
+    calling and must never access the closed arrays afterwards. Returns the
+    number of mappings whose ``close`` raised (cleanup is best effort, but the
+    caller records the failure and never reads the old objects again).
+    """
+    failures = 0
+    for arr in arrays:
+        if arr is None:
+            continue
+        mm = getattr(arr, "_mmap", None)
+        if mm is not None:
+            try:
+                mm.close()
+            except Exception:  # noqa: BLE001 - unmap attempt must not mask
+                failures += 1
+    return failures
+
+
+def _memmap_file_identity(path):
+    """Bounded stat identity for one spool file, or ``None`` if unverifiable.
+
+    The identity binds dev/inode + size + mtime_ns + ctime_ns. It deliberately
+    excludes atime (Windows may update atime on read). On platforms/filesystems
+    that do not expose a usable file index (``st_ino <= 0``) or metadata, the
+    identity is ``None`` and the caller must not recycle. This detects atomic
+    replacement and metadata/size changes without reading or hashing payload
+    bytes; a hypothetical in-place rewrite preserving inode, size and
+    timestamps remains a documented limit.
+    """
+    try:
+        st = os.stat(path)
+        identity = {
+            "dev": int(st.st_dev),
+            "ino": int(st.st_ino),
+            "size": int(st.st_size),
+            "mtime_ns": int(st.st_mtime_ns),
+            "ctime_ns": int(st.st_ctime_ns),
+        }
+    except Exception:  # noqa: BLE001 - absent identity never invents values
+        return None
+    if int(identity["ino"]) <= 0 or int(identity["size"]) <= 0:
+        return None
+    return identity
+
+
+def _extent_memmap_identities(handle):
+    return (
+        _memmap_file_identity(handle.images_path),
+        _memmap_file_identity(handle.weights_path),
+    )
+
+
+def _memmap_identities_match(expected, current) -> bool:
+    if not isinstance(expected, tuple) or not isinstance(current, tuple):
+        return False
+    if len(expected) != 2 or len(current) != 2:
+        return False
+    if any(item is None for item in expected):
+        return False
+    if any(item is None for item in current):
+        return False
+    return current == expected
+
+
+def _open_extent_memmap_pair(handle, expected=None):
+    """Open the two read-only extent payload memmaps, releasing on failure.
+
+    ``expected=None`` is the initial open: it returns the opened pair plus the
+    bounded stat identities captured around that open (``(None, None)`` when
+    the platform cannot verify them, which disables recycling). With an
+    ``expected`` mapping (shapes/dtypes/identities from the initial open), this
+    is a pressured reopen: the paths are stat-checked before and after opening
+    and must match the SAME initial files; shape/dtype/header/size anomalies
+    raise :class:`ExternalSpoolCorruptError`, every acquired mapping is closed
+    before re-raising, and no partly-open pair survives.
+    """
+    is_reopen = expected is not None
+    expected_shapes = None
+    expected_dtypes = None
+    expected_identities = None
+    if is_reopen:
+        if not isinstance(expected, dict):
+            raise ExternalSpoolCorruptError(
+                "reopened extent memmap expectation must be a mapping"
+            )
+        expected_shapes = expected.get("shapes")
+        expected_dtypes = expected.get("dtypes")
+        expected_identities = expected.get("identities")
+    pre_ids = _extent_memmap_identities(handle)
+    if is_reopen and not _memmap_identities_match(
+        expected_identities, pre_ids
+    ):
+        raise ExternalSpoolCorruptError(
+            "refusing to reopen extent memmaps: file identity changed or "
+            "is unverifiable before open"
+        )
+    new_images = None
+    new_weights = None
+    identities = (None, None)
+    try:
+        try:
+            new_images = np.load(handle.images_path, mmap_mode="r")
+            new_weights = np.load(handle.weights_path, mmap_mode="r")
+        except Exception as exc:  # noqa: BLE001 - typed refusal on reopen
+            if is_reopen:
+                raise ExternalSpoolCorruptError(
+                    "reopened extent memmap is unreadable or has an invalid "
+                    f"header/type/size: {type(exc).__name__}: {exc}"
+                ) from exc
+            raise
+        got_shapes = (
+            tuple(new_images.shape), tuple(new_weights.shape)
+        )
+        got_dtypes = (
+            np.dtype(new_images.dtype), np.dtype(new_weights.dtype)
+        )
+        if expected_shapes is not None and got_shapes != expected_shapes:
+            raise ExternalSpoolCorruptError(
+                "reopened extent memmap geometry changed: expected "
+                f"{expected_shapes!r}, got {got_shapes!r}"
+            )
+        if expected_dtypes is not None and got_dtypes != expected_dtypes:
+            raise ExternalSpoolCorruptError(
+                "reopened extent memmap dtype changed: expected "
+                f"{expected_dtypes!r}, got {got_dtypes!r}"
+            )
+        float32 = np.dtype("float32")
+        if got_dtypes != (float32, float32):
+            raise ExternalSpoolCorruptError(
+                "extent memmap dtype must be float32 for both payloads, got "
+                f"{got_dtypes!r}"
+            )
+        post_ids = _extent_memmap_identities(handle)
+        if is_reopen:
+            if not _memmap_identities_match(expected_identities, post_ids):
+                raise ExternalSpoolCorruptError(
+                    "refusing reopened extent memmaps: file identity differs "
+                    "from the initially verified extent files"
+                )
+            identities = expected_identities
+        else:
+            if (
+                pre_ids[0] is not None
+                and pre_ids[1] is not None
+                and pre_ids == post_ids
+            ):
+                identities = post_ids
+    except Exception:
+        _close_readonly_memmaps(new_images, new_weights)
+        new_images = new_weights = None
+        raise
+    return new_images, new_weights, identities
+
+
+def _observe_memmap_capacity(probe):
+    """Independent bounded host-capacity observation for memmap recycling.
+
+    Returns ``(available_bytes, status)``. ``status`` is ``None`` on a valid
+    observation, otherwise a bounded token (``probe_unavailable``,
+    ``probe_error:<Type>`` or ``probe_invalid``). A missing/failed/invalid
+    probe never fabricates RAM and never raises into the reduction path.
+    """
+    try:
+        if probe is None:
+            obs = zrec.default_capacity_probe()
+        else:
+            obs = probe()
+    except Exception as exc:  # noqa: BLE001 - fail open, never invent RAM
+        if probe is None and isinstance(exc, zrec.ObservationError):
+            return None, "probe_unavailable"
+        return None, f"probe_error:{type(exc).__name__}"
+    if isinstance(obs, dict):
+        val = obs.get("raw_available_bytes")
+        if val is None:
+            val = obs.get("available_bytes")
+    else:
+        val = obs
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, np.integer))
+        or int(val) < 0
+    ):
+        return None, "probe_invalid"
+    return int(val), None
+
+
 def run_cell_prepare_once_external(
     provider,
     request: CanonicalStackRequest,
@@ -3500,6 +3720,8 @@ def run_cell_prepare_once_external(
     tile_observe=None,
     gpu_probe=None,
     gpu_admission=None,
+    memmap_pressure_probe=None,
+    memmap_recycle_out: dict | None = None,
 ) -> CanonicalStackResult:
     """Prepare each frame ONCE per admitted preparation extent, then reduce
     full-N spatial blocks from that single spooled extent.
@@ -3558,6 +3780,10 @@ def run_cell_prepare_once_external(
         raise CanonicalStackValidationError("live_ram_probe must be callable")
     if cpu_count_probe is not None and not callable(cpu_count_probe):
         raise CanonicalStackValidationError("cpu_count_probe must be callable")
+    if memmap_pressure_probe is not None and not callable(memmap_pressure_probe):
+        raise CanonicalStackValidationError("memmap_pressure_probe must be callable")
+    if memmap_recycle_out is not None and not isinstance(memmap_recycle_out, dict):
+        raise CanonicalStackValidationError("memmap_recycle_out must be a dict")
     token = _resolve_backend(request.backend)
     if checkpoint_root is not None:
         if rejection_sink is None:
@@ -3982,6 +4208,48 @@ def run_cell_prepare_once_external(
     gpu_fallback_tiles = []
     _phase_acc = {"write": 0.0, "reduce": 0.0, "finalize": 0.0}
     _phase_started = set()
+    # ZM-A1-MEMMAP-PRESSURE: bounded, in-memory aggregates only (never written
+    # to durable logs outside DEBUG). The system probe is independent from the
+    # injected admission probes and their call sequence is untouched.
+    _memmap_recycle_trigger_bytes = int(
+        int(MEMMAP_RECYCLE_NEXT_BLOCK_FACTOR)
+        * external_batch_bytes(int(n), int(_po_positions))
+        + int(MEMMAP_RECYCLE_SAFETY_CUSHION_BYTES)
+    )
+    _memmap_recycle_stats = {
+        "schema": "zemosaic-prepare-once-memmap-recycle-v1",
+        "enabled": True,
+        "policy": "close_reopen_readonly_extent_memmaps",
+        "min_group_blocks": int(MEMMAP_RECYCLE_MIN_GROUP_BLOCKS),
+        "min_mapping_bytes": int(MEMMAP_RECYCLE_MIN_MAPPING_BYTES),
+        "trigger_bytes": int(_memmap_recycle_trigger_bytes),
+        "extents": 0,
+        "max_mapping_bytes": 0,
+        "probe_reads": 0,
+        "probe_unavailable": 0,
+        "probe_errors": 0,
+        "probe_invalid": 0,
+        "pressure_triggers": 0,
+        "recycle_events": 0,
+        "close_failures": 0,
+        "reopen_failures": 0,
+        "identity_checks": 0,
+        "skip_identity": 0,
+        "skip_group": 0,
+        "skip_remaining": 0,
+        "skip_small_mapping": 0,
+        "skip_no_pressure": 0,
+        "last_available_bytes": None,
+        "max_blocks_since_reopen": 0,
+        "recycle_seconds_total": 0.0,
+    }
+
+    def _memmap_recycle_publish() -> None:
+        if memmap_recycle_out is not None:
+            memmap_recycle_out.clear()
+            memmap_recycle_out.update(_memmap_recycle_stats)
+
+    _memmap_recycle_publish()
     preparations = 0
     expected_preparations = int(plan["expected_preparations"])
     extent_total = int(plan["extent_count"])
@@ -4474,8 +4742,36 @@ def run_cell_prepare_once_external(
             images = weights = None
             try:
                 validate_tile(handle)
-                images = np.load(handle.images_path, mmap_mode="r")
-                weights = np.load(handle.weights_path, mmap_mode="r")
+                images, weights, _map_identities = _open_extent_memmap_pair(
+                    handle, None
+                )
+                _map_shapes = (
+                    tuple(images.shape),
+                    tuple(weights.shape),
+                )
+                _map_dtypes = (
+                    np.dtype(images.dtype),
+                    np.dtype(weights.dtype),
+                )
+                _map_payload_bytes = int(images.nbytes) + int(weights.nbytes)
+                _memmap_recycle_stats["extents"] += 1
+                if _map_payload_bytes > int(
+                    _memmap_recycle_stats["max_mapping_bytes"]
+                ):
+                    _memmap_recycle_stats["max_mapping_bytes"] = int(
+                        _map_payload_bytes
+                    )
+                _map_recycle_trigger_bytes = max(
+                    int(_memmap_recycle_trigger_bytes),
+                    int(_map_payload_bytes) // int(
+                        MEMMAP_RECYCLE_MAPPING_FRACTION
+                    ),
+                )
+                _memmap_recycle_stats["trigger_bytes"] = int(
+                    _map_recycle_trigger_bytes
+                )
+                _recycle_blocks_since_open = 0
+                _memmap_recycle_publish()
                 _extent_h = int(y1 - y0)
                 _extent_w = int(x1 - x0)
                 _eff_bh = min(int(_rb_h), _extent_h)
@@ -4617,6 +4913,125 @@ def run_cell_prepare_once_external(
                             })
                             del _cp_tile
                             continue
+                    # ZM-A1-MEMMAP-PRESSURE: between completed reducible
+                    # blocks, unmap and lazily reopen BOTH read-only extent
+                    # memmaps under real host pressure. Restored checkpoint
+                    # blocks `continue`d above, so they neither trigger nor
+                    # count toward the amortization group. Safety: all
+                    # consumers of the previous block have returned and its
+                    # result planes are frozen; no mapping view is retained.
+                    _remaining_including_current = int(
+                        _block_total - _local_block + 1
+                    )
+                    _recycle_now = False
+                    if _recycle_blocks_since_open < int(
+                        MEMMAP_RECYCLE_MIN_GROUP_BLOCKS
+                    ):
+                        _memmap_recycle_stats["skip_group"] += 1
+                    elif _remaining_including_current < int(
+                        MEMMAP_RECYCLE_MIN_GROUP_BLOCKS
+                    ):
+                        _memmap_recycle_stats["skip_remaining"] += 1
+                    elif _map_payload_bytes < int(
+                        MEMMAP_RECYCLE_MIN_MAPPING_BYTES
+                    ):
+                        _memmap_recycle_stats["skip_small_mapping"] += 1
+                    else:
+                        _avail, _avail_status = _observe_memmap_capacity(
+                            memmap_pressure_probe
+                        )
+                        _memmap_recycle_stats["probe_reads"] += 1
+                        if _avail is None:
+                            if _avail_status == "probe_unavailable":
+                                _memmap_recycle_stats["probe_unavailable"] += 1
+                            elif _avail_status == "probe_invalid":
+                                _memmap_recycle_stats["probe_invalid"] += 1
+                            else:
+                                _memmap_recycle_stats["probe_errors"] += 1
+                            _memmap_recycle_publish()
+                        else:
+                            _memmap_recycle_stats["last_available_bytes"] = int(
+                                _avail
+                            )
+                            _memmap_recycle_publish()
+                            if (
+                                int(_avail) < int(_map_payload_bytes)
+                                and int(_avail) < int(
+                                    _map_recycle_trigger_bytes
+                                )
+                            ):
+                                _recycle_now = True
+                            else:
+                                _memmap_recycle_stats[
+                                    "skip_no_pressure"
+                                ] += 1
+                                _memmap_recycle_publish()
+                    if _recycle_now:
+                        _memmap_recycle_stats["pressure_triggers"] += 1
+                        _memmap_recycle_stats["identity_checks"] += 1
+                        _preclose_identities = _extent_memmap_identities(
+                            handle
+                        )
+                        if not _memmap_identities_match(
+                            _map_identities, _preclose_identities
+                        ):
+                            # Identity cannot be proven for BOTH files before
+                            # unmapping: do not recycle, keep the current
+                            # already-open (and internally consistent) maps.
+                            _memmap_recycle_stats["skip_identity"] += 1
+                            _memmap_recycle_publish()
+                            _recycle_now = False
+                    if _recycle_now:
+                        _recycle_t0 = time.perf_counter()
+                        # Drop our references before unmapping; no ndarray
+                        # view or in-flight consumer exists at this boundary.
+                        _old_images, _old_weights = images, weights
+                        images = weights = None
+                        _close_failures = _close_readonly_memmaps(
+                            _old_images, _old_weights
+                        )
+                        _old_images = _old_weights = None
+                        if _close_failures:
+                            _memmap_recycle_stats["close_failures"] += int(
+                                _close_failures
+                            )
+                        _new_images = _new_weights = None
+                        try:
+                            _new_images, _new_weights, _ = (
+                                _open_extent_memmap_pair(
+                                    handle,
+                                    {
+                                        "shapes": _map_shapes,
+                                        "dtypes": _map_dtypes,
+                                        "identities": _map_identities,
+                                    },
+                                )
+                            )
+                        except Exception:
+                            # _open_extent_memmap_pair already released any
+                            # partly-open new mapping; old mapping was closed.
+                            _new_images = _new_weights = None
+                            _memmap_recycle_stats["reopen_failures"] += 1
+                            _memmap_recycle_publish()
+                            raise
+                        images, weights = _new_images, _new_weights
+                        _new_images = _new_weights = None
+                        _memmap_recycle_stats["recycle_events"] += 1
+                        _memmap_recycle_stats["recycle_seconds_total"] += float(
+                            time.perf_counter() - _recycle_t0
+                        )
+                        _recycle_blocks_since_open = 0
+                        _memmap_recycle_publish()
+                        _recycle_logger = logging.getLogger(__name__)
+                        if _recycle_logger.isEnabledFor(logging.DEBUG):
+                            _recycle_logger.debug(
+                                "ZeGrid: A1 memmap recycle cell %s extent %s "
+                                "block %s available=%s payload=%s trigger=%s",
+                                cell_id, int(_extent_index),
+                                int(_local_block), int(_avail),
+                                int(_map_payload_bytes),
+                                int(_map_recycle_trigger_bytes),
+                            )
                     sink_cp = (
                         rejection_sink.checkpoint()
                         if rejection_sink is not None else None
@@ -4818,6 +5233,14 @@ def run_cell_prepare_once_external(
                         _phase_acc["reduce"] += time.perf_counter() - _tr
                     if rejection_sink is not None:
                         rejection_sink.flush_batch()
+                    _recycle_blocks_since_open += 1
+                    if _recycle_blocks_since_open > int(
+                        _memmap_recycle_stats["max_blocks_since_reopen"]
+                    ):
+                        _memmap_recycle_stats["max_blocks_since_reopen"] = int(
+                            _recycle_blocks_since_open
+                        )
+                    _memmap_recycle_publish()
                 if int(_local_block) != int(_block_total):
                     raise ExternalSpoolError(
                         "prepare-once lazy traversal yielded "

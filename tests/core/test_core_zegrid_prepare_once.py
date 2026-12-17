@@ -17,6 +17,8 @@ spatial domain (bounded CPU), never a heavy real cell.
 
 from __future__ import annotations
 
+import logging
+import os
 import time
 import types
 from pathlib import Path
@@ -5790,3 +5792,730 @@ def test_a1_recheck_gate_only_after_a1_host_exhaustion():
     assert not eligible(a1_host_ladder_exhausted=False)
     bundle.external_contract["prepare_once"]["enabled"] = False
     assert not eligible()
+
+
+# ---------------------------------------------------------------------------
+# ZM-A1-MEMMAP-PRESSURE: bounded extent-memmap close/reopen under pressure
+# ---------------------------------------------------------------------------
+
+_MEM_RECYCLE_KEYS = {
+    "schema", "enabled", "policy", "min_group_blocks", "min_mapping_bytes",
+    "trigger_bytes", "extents", "max_mapping_bytes", "probe_reads",
+    "probe_unavailable", "probe_errors", "probe_invalid",
+    "pressure_triggers", "recycle_events", "close_failures",
+    "reopen_failures", "identity_checks", "skip_identity", "skip_group",
+    "skip_remaining", "skip_small_mapping", "skip_no_pressure",
+    "last_available_bytes", "max_blocks_since_reopen",
+    "recycle_seconds_total",
+}
+
+
+def _recycle_params():
+    # 8 * 128 * 128 * (4 + 4) = 1 MiB payload, 4 reduction blocks of 64x64.
+    return 8, 128, 128, 1
+
+
+def _run_mem_recycle_once(
+    root, n, h, w, c, request, fixed, *, pressure_probe,
+    memmap_recycle_out=None, rejection_sink=None, attempt_id="mem",
+    providers=1, **extra,
+):
+    root.mkdir()
+    kwargs = dict(
+        spool_root=root,
+        column_batch=64,
+        reduction_block=(64, 64),
+        preparation_resources=_resources(h, w),
+        ram_budget_bytes=2 * 1024 ** 3,
+        free_disk_bytes=2 * 1024 ** 3,
+        fixed=fixed,
+        rejection_sink=rejection_sink,
+        cell_id="cell",
+        attempt_id=attempt_id,
+        memmap_pressure_probe=pressure_probe,
+        memmap_recycle_out=memmap_recycle_out,
+    )
+    kwargs.update(extra)
+    if providers == 1:
+        provider = _make_provider(n, h, w, c)
+    else:
+        state = _new_producer_state()
+        factory = _make_test_factory(n, h, w, c, state)
+        provider = _make_provider(n, h, w, c)
+        kwargs.update(
+            producers=2,
+            producer_factory=factory,
+            live_ram_probe=lambda: 8 * 1024 ** 3,
+            cpu_count_probe=lambda: 4,
+        )
+    return zext.run_cell_prepare_once_external(provider, request, **kwargs)
+
+
+def test_memmap_recycle_pressure_vs_no_pressure_parity_debug_off(
+    tmp_path, caplog
+):
+    n, h, w, c = _recycle_params()
+    fixed = _varying_fixed(n, c, seed=41)
+    request = _request(
+        n, rejection="winsorized_sigma_clip", combine="median",
+        taper="footprint", taper_px=1.5, taper_floor=0.05, max_iters=2,
+    )
+    old_root = tmp_path / "old"
+    old_root.mkdir()
+    reference = zext.run_cell_streaming_external(
+        _make_provider(n, h, w, c), request,
+        tile_size=64, column_batch=64, spool_root=old_root,
+        fixed=fixed, rejection_sink=None,
+        cell_id="cell", attempt_id="old",
+    )
+    small_available = 512 * 1024
+    huge = 8 * 1024 ** 3
+    caplog.set_level(
+        logging.INFO, logger="zemosaic.core.zegrid.external_stream"
+    )
+
+    no_diag = {}
+    no_pressure = _run_mem_recycle_once(
+        tmp_path / "no-pressure", n, h, w, c, request, fixed,
+        pressure_probe=lambda: {"raw_available_bytes": huge},
+        memmap_recycle_out=no_diag,
+    )
+    _assert_seven_planes_equal(reference, no_pressure)
+    assert np.array_equal(reference.rejection_mask, no_pressure.rejection_mask)
+    assert no_diag["recycle_events"] == 0
+    assert no_diag["pressure_triggers"] == 0
+    assert no_diag["probe_reads"] == 1
+    assert no_diag["skip_no_pressure"] == 1
+    assert no_diag["last_available_bytes"] == huge
+    assert no_diag["max_mapping_bytes"] == 1 << 20
+
+    pressure_diag = {}
+    pressure = _run_mem_recycle_once(
+        tmp_path / "pressure", n, h, w, c, request, fixed,
+        pressure_probe=lambda: small_available,
+        memmap_recycle_out=pressure_diag,
+    )
+    _assert_seven_planes_equal(reference, pressure)
+    assert np.array_equal(reference.rejection_mask, pressure.rejection_mask)
+    assert pressure.initial_sample_count == reference.initial_sample_count
+    assert pressure.rejected_sample_count == reference.rejected_sample_count
+    assert pressure.iterations_used == reference.iterations_used
+    assert pressure_diag["recycle_events"] == 1
+    assert pressure_diag["pressure_triggers"] == 1
+    assert pressure_diag["probe_reads"] == 1
+    assert pressure_diag["probe_unavailable"] == 0
+    assert pressure_diag["probe_errors"] == 0
+    assert pressure_diag["probe_invalid"] == 0
+    assert pressure_diag["close_failures"] == 0
+    assert pressure_diag["reopen_failures"] == 0
+    assert pressure_diag["extents"] == 1
+    assert pressure_diag["last_available_bytes"] == small_available
+    assert pressure_diag["max_blocks_since_reopen"] == 2
+    assert set(pressure_diag) == _MEM_RECYCLE_KEYS
+    # DEBUG OFF: the mechanism still ran, and no INFO+ recycle log appeared.
+    assert "A1 memmap recycle" not in caplog.text
+
+
+def test_memmap_recycle_probe_errors_invalid_absent_and_small_caps(
+    tmp_path, monkeypatch
+):
+    n, h, w, c = _recycle_params()
+    fixed = _varying_fixed(n, c, seed=43)
+    request = _request(
+        n, rejection="kappa_sigma", combine="mean",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    huge = 8 * 1024 ** 3
+    baseline = _run_mem_recycle_once(
+        tmp_path / "base", n, h, w, c, request, fixed,
+        pressure_probe=lambda: huge,
+    )
+
+    def _raise_probe():
+        raise RuntimeError("injected probe failure")
+
+    error_diag = {}
+    error_result = _run_mem_recycle_once(
+        tmp_path / "probe-error", n, h, w, c, request, fixed,
+        pressure_probe=_raise_probe,
+        memmap_recycle_out=error_diag,
+    )
+    _assert_seven_planes_equal(baseline, error_result)
+    assert error_diag["probe_errors"] == 1
+    assert error_diag["probe_reads"] == 1
+    assert error_diag["recycle_events"] == 0
+
+    invalid_diag = {}
+    invalid_result = _run_mem_recycle_once(
+        tmp_path / "probe-invalid", n, h, w, c, request, fixed,
+        pressure_probe=lambda: {"raw_available_bytes": True},
+        memmap_recycle_out=invalid_diag,
+    )
+    _assert_seven_planes_equal(baseline, invalid_result)
+    assert invalid_diag["probe_invalid"] == 1
+    assert invalid_diag["probe_reads"] == 1
+    assert invalid_diag["recycle_events"] == 0
+    assert zext._observe_memmap_capacity(lambda: -1) == (
+        None, "probe_invalid"
+    )
+
+    absent_diag = {}
+    with monkeypatch.context() as m:
+        def _no_probe():
+            raise zext.zrec.ObservationError("no probe on host")
+
+        m.setattr(zext.zrec, "default_capacity_probe", _no_probe)
+        absent_result = _run_mem_recycle_once(
+            tmp_path / "probe-absent", n, h, w, c, request, fixed,
+            pressure_probe=None,
+            memmap_recycle_out=absent_diag,
+        )
+    _assert_seven_planes_equal(baseline, absent_result)
+    assert absent_diag["probe_unavailable"] == 1
+    assert absent_diag["probe_reads"] == 1
+    assert absent_diag["recycle_events"] == 0
+    assert zext._observe_memmap_capacity(_raise_probe) == (
+        None, "probe_error:RuntimeError"
+    )
+
+    # Small mapping is never recycled, even under injected zero pressure.
+    sn, sh, sw, sc = 2, 8, 8, 1
+    sfixed = _varying_fixed(sn, sc, seed=47)
+    srequest = _request(
+        sn, rejection="none", combine="mean",
+        taper="footprint", taper_px=1.0, max_iters=1,
+    )
+    small_root = tmp_path / "small"
+    small_root.mkdir()
+    small_diag = {}
+    zext.run_cell_prepare_once_external(
+        _make_provider(sn, sh, sw, sc), srequest,
+        spool_root=small_root,
+        column_batch=8,
+        reduction_block=(4, 4),
+        preparation_resources=_resources(sh, sw),
+        ram_budget_bytes=2 * 1024 ** 3,
+        free_disk_bytes=2 * 1024 ** 3,
+        fixed=sfixed,
+        rejection_sink=None,
+        cell_id="cell",
+        attempt_id="small",
+        memmap_pressure_probe=lambda: 0,
+        memmap_recycle_out=small_diag,
+    )
+    assert small_diag["max_mapping_bytes"] < zext.MEMMAP_RECYCLE_MIN_MAPPING_BYTES
+    assert small_diag["skip_small_mapping"] >= 1
+    assert small_diag["probe_reads"] == 0
+    assert small_diag["recycle_events"] == 0
+
+
+def test_memmap_recycle_reopen_failure_releases_resources(tmp_path, monkeypatch):
+    n, h, w, c = _recycle_params()
+    fixed = _varying_fixed(n, c, seed=53)
+    request = _request(
+        n, rejection="none", combine="mean",
+        taper="footprint", taper_px=1.0, max_iters=1,
+    )
+    root = tmp_path / "reopen-fail"
+    root.mkdir()
+    orig_load = np.load
+    loads = {"images": 0, "weights": 0, "retained": []}
+
+    def _load(path, *args, **kwargs):
+        text = str(path)
+        if text.endswith("images.npy"):
+            loads["images"] += 1
+            arr = orig_load(path, *args, **kwargs)
+            # 1 = validate_tile, 2 = initial open, 3 = recycle reopen
+            if loads["images"] >= 2:
+                loads["retained"].append(arr)
+            return arr
+        if text.endswith("weights.npy"):
+            loads["weights"] += 1
+            if loads["weights"] >= 3:
+                raise OSError("injected weights reopen failure")
+            arr = orig_load(path, *args, **kwargs)
+            if loads["weights"] == 2:
+                loads["retained"].append(arr)
+            return arr
+        return orig_load(path, *args, **kwargs)
+
+    diag = {}
+    with monkeypatch.context() as m:
+        m.setattr(zext.np, "load", _load)
+        with pytest.raises(
+            zext.ExternalSpoolCorruptError,
+            match="injected weights reopen failure",
+        ):
+            zext.run_cell_prepare_once_external(
+                _make_provider(n, h, w, c), request,
+                spool_root=root,
+                column_batch=64,
+                reduction_block=(64, 64),
+                preparation_resources=_resources(h, w),
+                ram_budget_bytes=2 * 1024 ** 3,
+                free_disk_bytes=2 * 1024 ** 3,
+                fixed=fixed,
+                rejection_sink=None,
+                cell_id="cell",
+                attempt_id="reopen-fail",
+                memmap_pressure_probe=lambda: 512 * 1024,
+                memmap_recycle_out=diag,
+            )
+    assert diag["reopen_failures"] == 1
+    assert diag["recycle_events"] == 0
+    assert diag["pressure_triggers"] == 1
+    # Initial pair and the newly reopened images map were all unmapped.
+    assert len(loads["retained"]) == 3
+    assert all(arr._mmap.closed for arr in loads["retained"])
+
+
+def test_memmap_recycle_two_producers_keeps_admission_probe_sequence(tmp_path):
+    n, h, w, c = _recycle_params()
+    fixed = _varying_fixed(n, c, seed=59)
+    request = _request(
+        n, rejection="winsorized_sigma_clip", combine="mean",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    serial_diag = {}
+    serial = _run_mem_recycle_once(
+        tmp_path / "serial-press", n, h, w, c, request, fixed,
+        pressure_probe=lambda: 512 * 1024,
+        memmap_recycle_out=serial_diag,
+        providers=1,
+    )
+    assert serial_diag["recycle_events"] == 1
+
+    live_calls = []
+
+    def _live_probe():
+        live_calls.append(1)
+        return 8 * 1024 ** 3
+
+    state = _new_producer_state()
+    factory = _make_test_factory(n, h, w, c, state)
+    root = tmp_path / "parallel-press"
+    root.mkdir()
+    par_diag, par_rt = {}, {}
+    parallel = zext.run_cell_prepare_once_external(
+        _make_provider(n, h, w, c), request,
+        spool_root=root,
+        column_batch=64,
+        reduction_block=(64, 64),
+        preparation_resources=_resources(h, w),
+        producers=2,
+        producer_factory=factory,
+        live_ram_probe=_live_probe,
+        cpu_count_probe=lambda: 4,
+        ram_budget_bytes=2 * 1024 ** 3,
+        free_disk_bytes=2 * 1024 ** 3,
+        fixed=fixed,
+        rejection_sink=None,
+        cell_id="cell",
+        attempt_id="parallel-press",
+        prepare_once_out=par_rt,
+        memmap_pressure_probe=lambda: 512 * 1024,
+        memmap_recycle_out=par_diag,
+    )
+    _assert_seven_planes_equal(serial, parallel)
+    assert par_rt["producer_admission"]["effective_producers"] == 2
+    assert state["opens"] == 2
+    assert par_diag["recycle_events"] == 1
+    # start admission + extent-boundary revalidation: recycling did not
+    # consume or insert any call into the injected admission probe sequence.
+    assert len(live_calls) == 2
+
+
+def test_memmap_recycle_simulated_gpu_and_fallback(tmp_path, monkeypatch):
+    from dataclasses import replace
+    n, h, w, c = _recycle_params()
+    fixed = _varying_fixed(n, c, seed=61)
+    request_cpu = _request(
+        n, rejection="kappa_sigma", combine="mean",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    request_gpu = replace(request_cpu, backend="gpu")
+    resources = _resources(h, w)
+    huge = 8 * 1024 ** 3
+    plan = zext.plan_prepare_once_extents(
+        n_frames=n, height=h, width=w, channels=c,
+        halo_px=2, reduction_block=(64, 64), column_batch=64,
+        ram_budget_bytes=huge, free_disk_bytes=huge,
+        preparation_resources=resources,
+    )
+    max_bh, max_bw = plan["ram"]["block_hw"]
+    resolved = zext.resolve_column_batch(
+        64, interior_hw=(max_bh, max_bw), channels=c
+    )
+    positions = int(resolved["batch_positions"])
+    probe_big = {
+        "available": True, "device": "fake0", "cupy_version": "fake",
+        "vram_total_bytes": 8 * 1024 ** 3,
+        "vram_free_bytes": 6 * 1024 ** 3,
+    }
+    admitted = zgx.plan_external_gpu(
+        requested=True,
+        probe=probe_big,
+        host_phase_budget_bytes=huge,
+        host_batch=positions,
+        n_frames=n,
+        interior_hw=(max_bh, max_bw),
+        channels=c,
+        tile_size=1,
+        cells_in_flight=1,
+        active_scheduler=True,
+    )
+    assert admitted["admitted"] is True
+
+    cpu_root = tmp_path / "cpu"
+    cpu_root.mkdir()
+    cpu_ref = zext.run_cell_prepare_once_external(
+        _make_provider(n, h, w, c), request_cpu,
+        spool_root=cpu_root,
+        column_batch=64,
+        reduction_block=(64, 64),
+        preparation_resources=resources,
+        ram_budget_bytes=huge,
+        free_disk_bytes=huge,
+        fixed=fixed,
+        rejection_sink=None,
+        cell_id="cell",
+        attempt_id="cpu",
+        memmap_pressure_probe=lambda: 512 * 1024,
+    )
+
+    orig_resolve = zext._resolve_backend
+    monkeypatch.setattr(
+        zext, "_resolve_backend",
+        lambda backend: (
+            "gpu" if str(backend).strip().lower() == "gpu"
+            else orig_resolve(backend)
+        ),
+    )
+    monkeypatch.setattr(zext, "_get_xp", lambda backend: np)
+
+    gpu_root = tmp_path / "gpu-ok"
+    gpu_root.mkdir()
+    gpu_diag, gpu_rt, gpu_fb = {}, {}, {}
+    gpu_res = zext.run_cell_prepare_once_external(
+        _make_provider(n, h, w, c), request_gpu,
+        spool_root=gpu_root,
+        column_batch=64,
+        reduction_block=(64, 64),
+        preparation_resources=resources,
+        ram_budget_bytes=huge,
+        free_disk_bytes=huge,
+        fixed=fixed,
+        rejection_sink=None,
+        cell_id="cell",
+        attempt_id="gpu-ok",
+        gpu_probe=probe_big,
+        gpu_admission=admitted,
+        gpu_fallback_out=gpu_fb,
+        prepare_once_out=gpu_rt,
+        memmap_pressure_probe=lambda: 512 * 1024,
+        memmap_recycle_out=gpu_diag,
+    )
+    _assert_seven_planes_equal(cpu_ref, gpu_res)
+    assert gpu_rt["effective_backend"] == "gpu"
+    assert gpu_rt["gpu_blocks"] == 4
+    assert gpu_diag["recycle_events"] == 1
+    assert gpu_fb["device_fallback"] is False
+
+    class _FakeGpuError(RuntimeError):
+        pass
+
+    calls = []
+    orig_reduce = zext.reduce_spooled_extent_block
+
+    def _fake_reduce(*args, **kwargs):
+        if kwargs.get("backend") == "gpu":
+            calls.append("gpu")
+            raise _FakeGpuError("simulated GPU runtime failure")
+        calls.append("cpu")
+        return orig_reduce(*args, **kwargs)
+
+    monkeypatch.setattr(zext, "reduce_spooled_extent_block", _fake_reduce)
+    monkeypatch.setattr(
+        zext, "is_gpu_runtime_error",
+        lambda exc: isinstance(exc, _FakeGpuError),
+    )
+    fb_root = tmp_path / "gpu-fb"
+    fb_root.mkdir()
+    fb_diag, fb_rt, fb_out = {}, {}, {}
+    fb_res = zext.run_cell_prepare_once_external(
+        _make_provider(n, h, w, c), request_gpu,
+        spool_root=fb_root,
+        column_batch=64,
+        reduction_block=(64, 64),
+        preparation_resources=resources,
+        ram_budget_bytes=huge,
+        free_disk_bytes=huge,
+        fixed=fixed,
+        rejection_sink=None,
+        cell_id="cell",
+        attempt_id="gpu-fb",
+        gpu_probe=probe_big,
+        gpu_admission=admitted,
+        gpu_fallback_out=fb_out,
+        prepare_once_out=fb_rt,
+        memmap_pressure_probe=lambda: 512 * 1024,
+        memmap_recycle_out=fb_diag,
+    )
+    _assert_seven_planes_equal(cpu_ref, fb_res)
+    assert calls.count("gpu") == 1
+    assert calls.count("cpu") == 4
+    assert fb_rt["effective_backend"] == "cpu"
+    assert fb_out["fallback_count"] == 1
+    assert fb_out["sticky_cpu"] is True
+    assert fb_diag["recycle_events"] == 1
+
+
+def test_memmap_recycle_partial_checkpoints_restore_then_recycle(
+    tmp_path, monkeypatch
+):
+    n, h, w, c = 8, 128, 192, 1
+    fixed = _varying_fixed(n, c, seed=67)
+    request = _request(
+        n, rejection="kappa_sigma", combine="mean",
+        taper="footprint", taper_px=1.0, max_iters=2,
+    )
+    resources = _resources(h, w)
+    huge = 2 * 1024 ** 3
+    cp_root = tmp_path / "checkpoints"
+    common = dict(
+        column_batch=64,
+        reduction_block=(64, 64),
+        preparation_resources=resources,
+        ram_budget_bytes=huge,
+        free_disk_bytes=huge,
+        fixed=fixed,
+        checkpoint_root=str(cp_root),
+        checkpoint_run_id="run-1",
+        checkpoint_source_digest="c" * 64,
+        checkpoint_tile_size=64,
+        checkpoint_column_batch=64,
+        checkpoint_policy="recompute_corrupt",
+    )
+    # First attempt: save blocks 1-2, then fail before block 3.
+    root1 = tmp_path / "spool1"
+    root1.mkdir()
+    sink1 = BoundedCountingRejectionSink((n, h, w, c))
+    orig_reduce = zext.reduce_spooled_extent_block
+    calls = {"n": 0}
+
+    def _fail_third(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise RuntimeError("injected checkpoint interruption")
+        return orig_reduce(*args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(zext, "reduce_spooled_extent_block", _fail_third)
+        with pytest.raises(RuntimeError, match="injected checkpoint interruption"):
+            zext.run_cell_prepare_once_external(
+                _make_provider(n, h, w, c), request,
+                spool_root=root1,
+                rejection_sink=sink1,
+                cell_id="cell",
+                attempt_id="cp-partial",
+                **common,
+            )
+
+    # Second attempt: blocks 1-2 restored (no trigger/count); blocks 3-6
+    # reduce and recycle under pressure before block 5.
+    root2 = tmp_path / "spool2"
+    root2.mkdir()
+    sink2 = BoundedCountingRejectionSink((n, h, w, c))
+    cp_diag, cp_out = {}, {}
+    result = zext.run_cell_prepare_once_external(
+        _make_provider(n, h, w, c), request,
+        spool_root=root2,
+        rejection_sink=sink2,
+        cell_id="cell",
+        attempt_id="cp-resume",
+        checkpoint_out=cp_out,
+        memmap_pressure_probe=lambda: 512 * 1024,
+        memmap_recycle_out=cp_diag,
+        **common,
+    )
+    assert cp_out["reused_tiles"] == 2
+    assert cp_out["recomputed_tiles"] == 4
+    assert cp_diag["recycle_events"] == 1
+    assert cp_diag["probe_reads"] == 1
+
+    # Full reference run over the same canonical input.
+    ref_root = tmp_path / "ref"
+    ref_root.mkdir()
+    ref_sink = BoundedCountingRejectionSink((n, h, w, c))
+    ref = zext.run_cell_prepare_once_external(
+        _make_provider(n, h, w, c), request,
+        spool_root=ref_root,
+        column_batch=64,
+        reduction_block=(64, 64),
+        preparation_resources=resources,
+        ram_budget_bytes=huge,
+        free_disk_bytes=huge,
+        fixed=fixed,
+        rejection_sink=ref_sink,
+        cell_id="cell",
+        attempt_id="ref",
+    )
+    _assert_seven_planes_equal(ref, result)
+    assert sink2.true_count == ref_sink.true_count
+
+    # Fully restored run: no reduction and therefore zero recycle probe reads.
+    root3 = tmp_path / "spool3"
+    root3.mkdir()
+    sink3 = BoundedCountingRejectionSink((n, h, w, c))
+    all_cp_diag, all_cp_out = {}, {}
+    all_result = zext.run_cell_prepare_once_external(
+        _make_provider(n, h, w, c), request,
+        spool_root=root3,
+        rejection_sink=sink3,
+        cell_id="cell",
+        attempt_id="cp-all",
+        checkpoint_out=all_cp_out,
+        memmap_pressure_probe=lambda: 0,
+        memmap_recycle_out=all_cp_diag,
+        **common,
+    )
+    assert all_cp_out["reused_tiles"] == 6
+    assert all_cp_out["recomputed_tiles"] == 0
+    assert all_cp_diag["probe_reads"] == 0
+    assert all_cp_diag["recycle_events"] == 0
+    _assert_seven_planes_equal(ref, all_result)
+    assert sink3.true_count == ref_sink.true_count
+
+
+@pytest.mark.parametrize("target", ["images", "weights"])
+@pytest.mark.parametrize(
+    "replacement",
+    ["float32_same", "int32_same", "bad_header", "truncated"],
+)
+def test_memmap_recycle_rejects_replaced_extent_file(
+    tmp_path, monkeypatch, target, replacement
+):
+    n, h, w, c = _recycle_params()
+    fixed = _varying_fixed(n, c, seed=41)
+    request = _request(
+        n, rejection="winsorized_sigma_clip", combine="median",
+        taper="footprint", taper_px=1.5, taper_floor=0.05, max_iters=2,
+    )
+    root = tmp_path / "replace"
+    root.mkdir()
+    cp_root = tmp_path / "cp"
+    sink = BoundedCountingRejectionSink((n, h, w, c))
+    diag = {}
+
+    orig_load = zext.np.load
+    loads = {"images": 0, "weights": 0}
+    remembered = {"images": None, "weights": None}
+
+    def _replacement_array(shape):
+        if replacement == "float32_same":
+            return np.full(shape, 42.0, dtype=np.float32)
+        if replacement == "int32_same":
+            return np.full(shape, 42, dtype=np.int32)
+        return None
+
+    def _load(path, *args, **kwargs):
+        text = str(path)
+        name = None
+        if text.endswith("images.npy"):
+            name = "images"
+        elif text.endswith("weights.npy"):
+            name = "weights"
+        if name is None:
+            return orig_load(path, *args, **kwargs)
+        loads[name] += 1
+        if loads[name] == 3 and name == target:
+            tmp = Path(str(path) + ".replacement.npy")
+            shape = tuple(remembered[name])
+            if replacement in ("float32_same", "int32_same"):
+                np.save(tmp, _replacement_array(shape))
+            elif replacement == "bad_header":
+                tmp.write_bytes(b"not-a-valid-npy-header-\x00" * 8)
+            elif replacement == "truncated":
+                raw = Path(path).read_bytes()
+                tmp.write_bytes(raw[: max(1, len(raw) // 2)])
+            os.replace(tmp, path)
+        arr = orig_load(path, *args, **kwargs)
+        if remembered[name] is None:
+            remembered[name] = tuple(arr.shape)
+        return arr
+
+    reduce_calls = []
+    orig_reduce = zext.reduce_spooled_extent_block
+
+    def _counting_reduce(*args, **kwargs):
+        reduce_calls.append(1)
+        return orig_reduce(*args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(zext.np, "load", _load)
+        m.setattr(zext, "reduce_spooled_extent_block", _counting_reduce)
+        with pytest.raises(zext.ExternalSpoolCorruptError):
+            zext.run_cell_prepare_once_external(
+                _make_provider(n, h, w, c), request,
+                spool_root=root,
+                column_batch=64,
+                reduction_block=(64, 64),
+                preparation_resources=_resources(h, w),
+                ram_budget_bytes=2 * 1024 ** 3,
+                free_disk_bytes=2 * 1024 ** 3,
+                fixed=fixed,
+                rejection_sink=sink,
+                cell_id="cell",
+                attempt_id="replace",
+                checkpoint_root=str(cp_root),
+                checkpoint_run_id="run-1",
+                checkpoint_source_digest="d" * 64,
+                checkpoint_tile_size=64,
+                checkpoint_column_batch=64,
+                checkpoint_policy="recompute_corrupt",
+                memmap_pressure_probe=lambda: 0,
+                memmap_recycle_out=diag,
+            )
+    # Reopen failed before block 3: contact with the replaced mapping never
+    # reduced a block and no checkpoint for it was committed.
+    assert len(reduce_calls) == 2
+    commits = sorted(Path(cp_root).rglob("commit.json"))
+    assert len(commits) == 2
+    assert all(
+        ("t000001" in str(path) or "t000002" in str(path))
+        for path in commits
+    )
+    assert diag["reopen_failures"] == 1
+    assert diag["recycle_events"] == 0
+    assert diag["pressure_triggers"] == 1
+
+
+def test_memmap_recycle_skips_when_identity_unverifiable(tmp_path, monkeypatch):
+    n, h, w, c = _recycle_params()
+    fixed = _varying_fixed(n, c, seed=41)
+    request = _request(
+        n, rejection="winsorized_sigma_clip", combine="median",
+        taper="footprint", taper_px=1.5, taper_floor=0.05, max_iters=2,
+    )
+    baseline = _run_mem_recycle_once(
+        tmp_path / "base", n, h, w, c, request, fixed,
+        pressure_probe=lambda: 8 * 1024 ** 3,
+    )
+    diag = {}
+    with monkeypatch.context() as m:
+        m.setattr(
+            zext, "_memmap_file_identity",
+            lambda path: None,
+        )
+        pressure = _run_mem_recycle_once(
+            tmp_path / "unverifiable", n, h, w, c, request, fixed,
+            pressure_probe=lambda: 0,
+            memmap_recycle_out=diag,
+        )
+    _assert_seven_planes_equal(baseline, pressure)
+    assert np.array_equal(baseline.rejection_mask, pressure.rejection_mask)
+    assert diag["identity_checks"] >= 1
+    assert diag["skip_identity"] >= 1
+    assert diag["pressure_triggers"] == 1
+    assert diag["recycle_events"] == 0
