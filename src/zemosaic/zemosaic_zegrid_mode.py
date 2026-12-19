@@ -5834,6 +5834,15 @@ def _run_cell_external(
                             f"{_po_forbidden} is refused"
                         )
                 _po_opt = dict(prepare_once_options)
+                _proof_args = {}
+                if _po_opt.get("verify_spool_payload", False) is not False:
+                    if (_po_opt["verify_spool_payload"] is not True
+                            or int(_po_opt.get("planned_proof_bytes") or 0) <= 0):
+                        raise ValueError("verified A1 requires an explicit proof reservation")
+                    _proof_args = {
+                        "verify_spool_payload": True,
+                        "write_window_bytes": _po_opt["write_window_bytes"],
+                    }
                 _po_checkpoint_tile_size = None
                 _po_checkpoint_column_batch = None
                 if checkpoint_root is not None:
@@ -6039,6 +6048,7 @@ def _run_cell_external(
                             if _mem_tracker is not None else None
                         ),
                         tile_observe=_make_tile_observe(cell_id),
+                        **_proof_args,
                     )
                 except zext.PrepareOnceCheckpointUnsupported as _po_exc:
                     _prepare_once_info = {
@@ -12039,8 +12049,11 @@ def _wire_prepare_once_external_selection(
     combine,
     cpu_count,
     require_prepare_once=False,
+    verified_write_window_bytes=None,
 ):
-    """Conservative fresh-run A1 policy on the selected external class."""
+    """A1 policy. Verified writes are internal opt-in only, never inferred
+    from a previous run, environment or the availability of spare RAM.
+    """
     info = {
         "schema": "zemosaic-prepare-once-external-policy-v1",
         "enabled": False,
@@ -12155,16 +12168,22 @@ def _wire_prepare_once_external_selection(
     cpu_n = int(cpu_count or os.cpu_count() or 1)
 
     def _peak_for(plan_obj):
-        serial = int(plan_obj["ram"]["peak_bytes"])
-        two = int(plan_obj["two_producer_ram"]["peak_bytes"])
+        proof = 0
+        if verified_write_window_bytes is not None:
+            proof = zext.prepare_once_proof_bytes(
+                plan_obj["extents"], int(max_n_frames), int(channels),
+                verified_write_window_bytes,
+            )
+        serial = int(plan_obj["ram"]["peak_bytes"]) + proof
+        two = int(plan_obj["two_producer_ram"]["peak_bytes"]) + proof
         producers_n = 2 if (two <= phase_budget and cpu_n >= 2) else 1
         peak = max(serial, two) if producers_n == 2 else serial
-        return serial, two, producers_n, peak
+        return serial, two, producers_n, peak, proof
 
     plan = _plan(False)
     cache_active = False
     if not plan.get("refused"):
-        _serial0, _two0, _prod0, _peak0 = _peak_for(plan)
+        _serial0, _two0, _prod0, _peak0, _ = _peak_for(plan)
         _cache_budget0 = int(phase_budget) - int(_peak0)
         if (
             frame_bytes > 0
@@ -12173,7 +12192,7 @@ def _wire_prepare_once_external_selection(
         ):
             _plan_cache = _plan(True)
             if not _plan_cache.get("refused"):
-                _s1, _t1, _p1, _peak1 = _peak_for(_plan_cache)
+                _s1, _t1, _p1, _peak1, _ = _peak_for(_plan_cache)
                 if (
                     int(phase_budget) - int(_peak1) >= cache_all_bytes
                 ):
@@ -12203,7 +12222,7 @@ def _wire_prepare_once_external_selection(
         return _reject(
             "durable_tile_checkpoints_require_whole_cell_prepare_once"
         )
-    serial_peak, two_peak, plan_producers, effective_peak = _peak_for(plan)
+    serial_peak, two_peak, plan_producers, effective_peak, proof = _peak_for(plan)
     if effective_peak > phase_budget:
         return _reject("a1_host_peak_exceeds_external_phase_budget")
     resources = _a1_resources(cache_active)
@@ -12213,6 +12232,8 @@ def _wire_prepare_once_external_selection(
         else dict(plan["ram"])
     )
     host_comp = dict(host_src)
+    if proof:
+        host_comp["payload_proof_bytes"] = proof
     host_comp["peak_bytes"] = int(effective_peak)
     host_comp["disk_bytes_in_host_peak"] = 0
     host_comp["equalize_rgb"] = bool(equalize_rgb)
@@ -12279,6 +12300,12 @@ def _wire_prepare_once_external_selection(
         "preparation_resources": dict(resources),
         "planned_cache_active": bool(cache_active),
     }
+    if proof:
+        options.update(
+            verify_spool_payload=True,
+            write_window_bytes=int(verified_write_window_bytes),
+            planned_proof_bytes=proof,
+        )
     if frozen_a1_enabled:
         _frozen_ck_expected = (
             None
@@ -22404,8 +22431,14 @@ def _r55_external_a1_batch_successor(*, contract, phase_budget_bytes: int) -> di
                 "reason": last_reason,
             })
             continue
-        serial_peak = int(plan["ram"]["peak_bytes"])
-        two_peak = int(plan["two_producer_ram"]["peak_bytes"])
+        # Reprice this candidate rather than trusting a previous extent grid.
+        proof = 0
+        if opts.get("verify_spool_payload") is True:
+            proof = zext.prepare_once_proof_bytes(
+                plan["extents"], n, c, opts.get("write_window_bytes")
+            )
+        serial_peak = int(plan["ram"]["peak_bytes"]) + proof
+        two_peak = int(plan["two_producer_ram"]["peak_bytes"]) + proof
         effective_producers = 1
         if int(requested_producers) == 2 and two_peak <= int(budget):
             effective_producers = 2
@@ -22473,6 +22506,8 @@ def _r55_external_a1_batch_successor(*, contract, phase_budget_bytes: int) -> di
                 })
                 continue
         new_opts = dict(opts)
+        if proof:
+            new_opts["planned_proof_bytes"] = proof
         new_opts.update({
             "ram_budget_bytes": int(effective_peak),
             "reduction_block": int(reduction_block),
@@ -22502,6 +22537,8 @@ def _r55_external_a1_batch_successor(*, contract, phase_budget_bytes: int) -> di
             new_po["gpu_admission_binding"] = dict(binding)
         successor = dict(contract)
         host_comp = dict(contract.get("host_components") or {})
+        if proof:
+            host_comp["payload_proof_bytes"] = proof
         host_comp["peak_bytes"] = int(effective_peak)
         host_comp["disk_bytes_in_host_peak"] = 0
         host_comp["equalize_rgb"] = bool(equalize_rgb)

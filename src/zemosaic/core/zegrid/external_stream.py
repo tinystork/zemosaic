@@ -5598,6 +5598,28 @@ def _proof_geometry(extent, n, c):
     )
 
 
+def prepare_once_proof_bytes(extents, n_frames, channels, window_bytes):
+    """One driver-owned receipt table at a time, shared pricing at plan/run."""
+    from ._spool_integrity import required_bytes
+
+    if (isinstance(window_bytes, bool)
+            or not isinstance(window_bytes, (int, np.integer))
+            or window_bytes < 1):
+        raise ValueError("verified A1 requires positive integer write_window_bytes")
+    peak = 0
+    for extent in extents:
+        h, w = extent["extended_hw"]
+        frame = int(h) * int(w) * (int(channels) + 1) * 4
+        if int(window_bytes) < frame:
+            raise ExternalBudgetError(
+                f"write_window_bytes must cover one contribution ({frame} B)"
+            )
+        peak = max(peak, required_bytes(**_proof_geometry(extent, n_frames, channels)))
+    if not peak:
+        raise ExternalBudgetError("cannot price A1 proofs without extents")
+    return peak
+
+
 def run_cell_prepare_once_external(
     provider,
     request: CanonicalStackRequest,
@@ -5905,18 +5927,8 @@ def run_cell_prepare_once_external(
     _proof_peak = 0
     _proof_stats = None
     if verify_spool_payload:
-        from ._spool_integrity import required_bytes
-
-        max_frame = max(
-            int(e["extended_hw"][0]) * int(e["extended_hw"][1]) * (c + 1) * 4
-            for e in _plan_extents
-        )
-        if int(write_window_bytes) < max_frame:
-            raise ExternalBudgetError(
-                f"write_window_bytes must cover one contribution ({max_frame} B)"
-            )
-        _proof_peak = max(
-            required_bytes(**_proof_geometry(e, n, c)) for e in _plan_extents
+        _proof_peak = prepare_once_proof_bytes(
+            _plan_extents, n, c, write_window_bytes
         )
         _proof_stats = {"peak_bytes": _proof_peak, "verified_blocks": 0}
     _serial_peak = int(plan["ram"]["peak_bytes"]) + _proof_peak
