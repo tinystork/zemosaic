@@ -204,6 +204,22 @@ class ReceiptTable:
         finally:
             arr = None
 
+    def _update_rows(self, digest, block, what):
+        """Feed one plane in order; never materialize or retain its payload."""
+        try:
+            # A plain view preserves strides and read-only status, avoiding
+            # memmap finalization for every row. Standard ndarray rows have
+            # identical shape/strides, even when spaced or in reverse order.
+            if type(block) is np.memmap:
+                block = block.view(np.ndarray)
+            if not block[0].flags.c_contiguous:
+                raise ReceiptError(f"{what} row is not a C-contiguous buffer")
+            update = digest.update
+            for row in block:
+                update(memoryview(row))
+        finally:
+            row = block = None
+
     def _hash_frame_region(self, index, y0, y1, x0, x1, image, weights, r0, c0):
         """Hash one block region of a full expanded frame (record path)."""
         try:
@@ -230,10 +246,16 @@ class ReceiptTable:
                     int(nb_weights),
                 )
             )
-            for rr in range(bh):
-                h.update(self._row_mv(image[r0 + rr, c0 : c0 + bw, :], "image"))
-            for rr in range(bh):
-                h.update(self._row_mv(weights[r0 + rr, c0 : c0 + bw], "weights"))
+            if (type(image) in (np.ndarray, np.memmap)
+                    and type(weights) in (np.ndarray, np.memmap)):
+                self._update_rows(h, image[r0:r0 + bh, c0:c0 + bw, :], "image")
+                self._update_rows(h, weights[r0:r0 + bh, c0:c0 + bw], "weights")
+            else:
+                # Preserve indexed access for custom array subclasses.
+                for rr in range(bh):
+                    h.update(self._row_mv(image[r0 + rr, c0 : c0 + bw, :], "image"))
+                for rr in range(bh):
+                    h.update(self._row_mv(weights[r0 + rr, c0 : c0 + bw], "weights"))
             return h.digest()
         finally:
             image = None
@@ -265,10 +287,16 @@ class ReceiptTable:
                     int(nb_weights),
                 )
             )
-            for rr in range(bh):
-                h.update(self._row_mv(images[index, rr, :, :], "image"))
-            for rr in range(bh):
-                h.update(self._row_mv(weights[index, rr, :], "weights"))
+            if (type(images) in (np.ndarray, np.memmap)
+                    and type(weights) in (np.ndarray, np.memmap)):
+                self._update_rows(h, images[index], "image")
+                self._update_rows(h, weights[index], "weights")
+            else:
+                # Preserve indexed access for custom array subclasses.
+                for rr in range(bh):
+                    h.update(self._row_mv(images[index, rr, :, :], "image"))
+                for rr in range(bh):
+                    h.update(self._row_mv(weights[index, rr, :], "weights"))
             return h.digest()
         finally:
             images = None
