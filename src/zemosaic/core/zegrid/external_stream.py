@@ -263,6 +263,11 @@ MEMMAP_RECYCLE_NEXT_BLOCK_FACTOR = 2
 MEMMAP_RECYCLE_SAFETY_CUSHION_BYTES = 256 * 1024 * 1024
 MEMMAP_RECYCLE_MAPPING_FRACTION = 4
 
+# RAM-02: target for logical bytes in horizontal bands touched per open
+# mapping pair. Not an RSS cap: page alignment, read-ahead and the indivisible
+# working set of a single band can exceed it. Never changes tile/batch shape.
+READ_WINDOW_TARGET_BYTES = 4 * 1024**3
+
 #: Equalization peak per patch pixel after the safe release of the mask/lum
 #: arrays before the final product (see canonical_equalize.py). Mask stage:
 #: out-of-place copy 12 (3 ch x 4) + finite/positive/and bools 9 + valid_rgb 1
@@ -6247,6 +6252,16 @@ def run_cell_prepare_once_external(
         "recycle_seconds_total": 0.0,
     }
 
+    _read_window = {
+        "target_bytes": READ_WINDOW_TARGET_BYTES,
+        "row_triggers": 0,
+        "max_band_group_bytes": 0,
+    }
+
+    def _read_window_snapshot():
+        # Keep the legacy memmap_recycle_out schema and probe counters intact.
+        return {**_memmap_recycle_stats, **_read_window}
+
     def _memmap_recycle_publish() -> None:
         if memmap_recycle_out is not None:
             memmap_recycle_out.clear()
@@ -6810,6 +6825,8 @@ def run_cell_prepare_once_external(
                     _map_recycle_trigger_bytes
                 )
                 _recycle_blocks_since_open = 0
+                _band_group_bytes = 0
+                _last_band_start = None
                 _memmap_recycle_publish()
                 _extent_h = int(y1 - y0)
                 _extent_w = int(x1 - x0)
@@ -6961,8 +6978,25 @@ def run_cell_prepare_once_external(
                     _remaining_including_current = int(
                         _block_total - _local_block + 1
                     )
-                    _recycle_now = False
-                    if _recycle_blocks_since_open < int(
+                    # Contiguous row-major files: adjacent x tiles can touch
+                    # the same pages in every frame. Charge their whole band
+                    # once, only for actual reductions (not restored tiles).
+                    # Pressure may independently force a mid-band rotation.
+                    _band_bytes = (
+                        int(n) * (by1 - by0) * int(images.shape[2])
+                        * (int(c) + 1) * 4
+                    )
+                    _rotate_band = (
+                        _proof is not None
+                        and _last_band_start is not None
+                        and by0 != _last_band_start
+                        and _band_group_bytes + _band_bytes > READ_WINDOW_TARGET_BYTES
+                    )
+                    _avail = None
+                    _recycle_now = _rotate_band
+                    if _rotate_band:
+                        _read_window["row_triggers"] += 1
+                    elif _recycle_blocks_since_open < int(
                         MEMMAP_RECYCLE_MIN_GROUP_BLOCKS
                     ):
                         _memmap_recycle_stats["skip_group"] += 1
@@ -7005,7 +7039,8 @@ def run_cell_prepare_once_external(
                                 ] += 1
                                 _memmap_recycle_publish()
                     if _recycle_now:
-                        _memmap_recycle_stats["pressure_triggers"] += 1
+                        if not _rotate_band:
+                            _memmap_recycle_stats["pressure_triggers"] += 1
                         _memmap_recycle_stats["identity_checks"] += 1
                         _preclose_identities = _extent_memmap_identities(
                             handle
@@ -7037,6 +7072,11 @@ def run_cell_prepare_once_external(
                             _memmap_recycle_stats["close_failures"] += int(
                                 _close_failures
                             )
+                            if _proof is not None:
+                                _memmap_recycle_publish()
+                                raise ExternalSpoolError(
+                                    "cannot close verified A1 read window"
+                                )
                         _new_images = _new_weights = None
                         try:
                             _new_images, _new_weights, _ = (
@@ -7065,6 +7105,8 @@ def run_cell_prepare_once_external(
                             time.perf_counter() - _recycle_t0
                         )
                         _recycle_blocks_since_open = 0
+                        _band_group_bytes = 0
+                        _last_band_start = None
                         _memmap_recycle_publish()
                         _recycle_logger = logging.getLogger(__name__)
                         if _recycle_logger.isEnabledFor(logging.DEBUG):
@@ -7072,10 +7114,17 @@ def run_cell_prepare_once_external(
                                 "ZeGrid: A1 memmap recycle cell %s extent %s "
                                 "block %s available=%s payload=%s trigger=%s",
                                 cell_id, int(_extent_index),
-                                int(_local_block), int(_avail),
+                                int(_local_block), _avail,
                                 int(_map_payload_bytes),
-                                int(_map_recycle_trigger_bytes),
+                                READ_WINDOW_TARGET_BYTES if _rotate_band
+                                else int(_map_recycle_trigger_bytes),
                             )
+                    if _proof is not None and _last_band_start != by0:
+                        _last_band_start = by0
+                        _band_group_bytes += _band_bytes
+                        _read_window["max_band_group_bytes"] = max(
+                            _read_window["max_band_group_bytes"], _band_group_bytes
+                        )
                     sink_cp = (
                         rejection_sink.checkpoint()
                         if rejection_sink is not None else None
@@ -7498,6 +7547,7 @@ def run_cell_prepare_once_external(
         }
         if _proof_stats is not None:
             runtime["payload_proofs"] = dict(_proof_stats)
+            runtime["read_window"] = _read_window_snapshot()
         if prepare_once_out is not None:
             prepare_once_out.update(runtime)
         if spool_out is not None:
@@ -7569,6 +7619,8 @@ def run_cell_prepare_once_external(
                 prepare_once_out.update({
                     "schema": PREPARE_ONCE_RUNTIME_SCHEMA,
                     "failed": True,
+                    **({"read_window": _read_window_snapshot()}
+                       if verify_spool_payload else {}),
                     **({
                         "quarantine_marker_persisted": _marker_persisted,
                         "retained_attempt_dir": str(spool.attempt_dir),

@@ -29057,6 +29057,19 @@ def _run_single(
                     f"write_rss_mib={rss('write')} reduce_rss_mib={rss('reduce')} "
                     f"finalize_rss_mib={rss('finalize')}"
                 )
+                window = storage["prepare_once"].get("read_window")
+                if window:
+                    _lifecycle_log(
+                        f"ZeGrid: RAM-02 CELL {cell_id} "
+                        f"target_bytes={window['target_bytes']} "
+                        f"max_band_group_bytes={window['max_band_group_bytes']} "
+                        f"row_triggers={window['row_triggers']} "
+                        f"pressure_triggers={window['pressure_triggers']} "
+                        f"reopens={window['recycle_events']} "
+                        f"close_failures={window['close_failures']} "
+                        f"reopen_failures={window['reopen_failures']} "
+                        f"recycle_s={window['recycle_seconds_total']:.6f}"
+                    )
             for label in ("write", "reduce", "finalize"):
                 ph = phases.get(label)
                 if isinstance(ph, dict) and ph.get("elapsed_s") is not None:

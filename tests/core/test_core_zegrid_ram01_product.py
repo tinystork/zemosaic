@@ -58,6 +58,22 @@ def test_product_auto_verified_durable_gpu_and_phase_metrics(tmp_path, monkeypat
     assert any("RAM-01 PLAN" in line for line in lines)
     summaries = [line for line in lines if "RAM-01 CELL" in line]
     for cell in cells:
+        window = cell["storage"]["prepare_once"]["read_window"]
+        assert window["target_bytes"] == 4 * 1024**3
+        assert window["max_band_group_bytes"] > 0
+        assert window["recycle_events"] == window["pressure_triggers"] + window["row_triggers"]
+        assert window["close_failures"] == window["reopen_failures"] == 0
+        marker = f"RAM-02 CELL {cell['cell_id']} "
+        expected = (
+            f"target_bytes={window['target_bytes']} "
+            f"max_band_group_bytes={window['max_band_group_bytes']} "
+            f"row_triggers={window['row_triggers']} "
+            f"pressure_triggers={window['pressure_triggers']} "
+            f"reopens={window['recycle_events']} "
+            f"close_failures=0 reopen_failures=0 "
+            f"recycle_s={window['recycle_seconds_total']:.6f}"
+        )
+        assert any(marker + expected in line for line in lines)
         assert any(cell["cell_id"] in line and "write_rss_mib=" in line
                    and "reduce_rss_mib=" in line and "verify_s=" in line
                    and "reused=" in line for line in summaries)
