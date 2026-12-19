@@ -941,7 +941,11 @@ class TileCheckpointStore:
         payload_digest = hashlib.sha256()
         offset = 0
         try:
-            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(
+                str(tmp_path),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | zrs.binary_flag(),
+                0o600,
+            )
         except OSError as exc:
             raise TileCheckpointError(
                 f"cannot create checkpoint temp payload {tmp_path}: {exc}"

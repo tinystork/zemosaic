@@ -5580,6 +5580,7 @@ def _run_cell_external(
     checkpoint_source_binding=None, checkpoint_source_digest=None,
     backend=None, gpu_admission=None, device_probe=None,
     prepare_once_options=None, gauge_mode=None, checkpoint_a1_resume=False,
+    require_gpu_backend=None,
 ):
     """Run ONE cell through the exact external working set (M2 primitive).
 
@@ -6028,6 +6029,7 @@ def _run_cell_external(
                         gpu_fallback_out=gpu_fallback,
                         gpu_probe=device_probe,
                         gpu_admission=gpu_admission,
+                        require_gpu_backend=require_gpu_backend,
                         progress_probe=(
                             _live_probe
                             if _STACK_LIVE_TELEMETRY is not None else None
@@ -6070,6 +6072,7 @@ def _run_cell_external(
                     # the first ACTUAL GPU reduction of this Cell (never for a
                     # checkpoint-only reuse). Tests inject an explicit probe.
                     gpu_probe=device_probe,
+                    require_gpu_backend=require_gpu_backend,
                     # ZM-CELL-LIVE-OBS: the probe is armed ONLY when the wave driver
                     # wired telemetry, so an OFF run keeps the historical call shape
                     # (and allocates nothing per tile/block).
@@ -9268,6 +9271,7 @@ def _consume_stack_cell(prepared, *, tile_size=None):
                 checkpoint_source_binding=_ext.get("checkpoint_source_binding"),
                 backend=_ext.get("backend"),
                 gpu_admission=_ext.get("gpu"),
+                require_gpu_backend=_ext.get("require_gpu_backend"),
                 prepare_once_options=_ext.get("prepare_once_options"),
                 gauge_mode=cell_gauge_mode,
                 device_probe=(
@@ -21688,12 +21692,18 @@ def _bind_tile_checkpoint_run(bundles, run_id, *, resumed=False):
     reused by a store-less attempt (or vice versa).
     """
     def bind(info):
-        if not isinstance(info, dict) or not info.get("checkpoint_root"):
+        if not isinstance(info, dict):
             return False
-        info["checkpoint_run_id"] = str(run_id)
-        if resumed and info.get("backend") == "gpu" and info.get("prepare_once_options"):
-            info["checkpoint_a1_resume"] = True
-        return True
+        changed = False
+        if info.get("backend") == "gpu":
+            info["require_gpu_backend"] = True
+            changed = True
+        if info.get("checkpoint_root"):
+            info["checkpoint_run_id"] = str(run_id)
+            if resumed and info.get("backend") == "gpu" and info.get("prepare_once_options"):
+                info["checkpoint_a1_resume"] = True
+            changed = True
+        return changed
 
     bound = 0
     for bundle in bundles:
@@ -30643,6 +30653,14 @@ def _run_single(
                     )
                 finally:
                     if _wave_external_gpu:
+                        _cp_wave = sys.modules.get("cupy")
+                        if _cp_wave is not None:
+                            try:
+                                zgm.gpu_cell_boundary_cleanup(
+                                    _cp_wave, reason="ext_gpu_wave_boundary"
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
                         publish_runtime_concurrency(
                             None,
                             source="active_gpu_single_owner",

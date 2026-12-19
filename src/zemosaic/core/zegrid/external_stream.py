@@ -42,6 +42,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,6 +84,7 @@ from zemosaic.core.canonical_streaming import (
 )
 from zemosaic.core.zegrid.gpu import is_gpu_runtime_error, probe_gpu_backend
 from zemosaic.core.zegrid import gpu_external as zgx
+from zemosaic.core.zegrid import gpu_memory as zgm
 from zemosaic.core.zegrid import resource_recovery as zrec
 from zemosaic.core.zegrid import tile_checkpoints as ztcp
 
@@ -117,6 +119,7 @@ __all__ = [
     "ExternalSpoolCorruptError",
     "ExternalSpoolWriteError",
     "ExternalDiskShortfall",
+    "ExternalGpuDurableContractError",
     "ExternalSpoolLiveOwnerError",
     "ExternalSpoolCommittedError",
     "SPOOL_STATE_WRITING",
@@ -372,6 +375,252 @@ class ExternalBudgetError(ExternalSpoolError, ValueError):
 
 class PrepareOnceCheckpointUnsupported(ExternalSpoolError):
     """A1 cannot preserve the legacy durable tile-checkpoint contract here."""
+
+
+class ExternalGpuDurableContractError(ExternalSpoolError):
+    """A durable GPU-frozen Cell cannot satisfy its frozen-GPU contract.
+
+    Raised when a run is bound to a durable store whose frozen execution
+    backend is ``"gpu"`` and GPU execution is refused or exhausted. In that
+    mode ``run_store`` unconditionally rejects any ``backend_used="cpu"``
+    commit, so degrading to sticky CPU would waste hours of CPU work and leave
+    ``effective="cpu"`` checkpoints behind. Store-less calls keep their
+    historical sticky-CPU fallback unchanged.
+    """
+
+    resumable = True
+    committed_cells_intact = True
+
+    def __init__(self, message: str, **fields) -> None:
+        super().__init__(message)
+        self.fields = dict(fields or {})
+
+
+def _purge_external_gpu_pool(reason: str) -> dict | None:
+    """Synchronize and purge unused CuPy pool blocks when CuPy is active.
+
+    Never imports CuPy and never initializes CUDA when ``cupy`` is absent from
+    ``sys.modules``. Also declines when ``_get_xp("gpu")`` is mocked to NumPy
+    in unit tests. Never raises.
+    """
+    cp_mod = sys.modules.get("cupy")
+    if cp_mod is None:
+        return None
+    try:
+        xp_gpu = _get_xp("gpu")
+    except Exception:  # noqa: BLE001
+        return None
+    if getattr(xp_gpu, "__name__", "") == "numpy":
+        return None
+    try:
+        return zgm.gpu_cell_boundary_cleanup(cp_mod, reason=str(reason))
+    except Exception:  # noqa: BLE001 - defensive; helper itself never raises
+        return None
+
+
+def _exc_chain_has_oom(exc: BaseException) -> bool:
+    """True when ``exc`` or its cause/context chain is a CuPy OOM error."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        mod = (type(cur).__module__ or "").lower()
+        if "cupy" in mod and type(cur).__name__ == "OutOfMemoryError":
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
+
+
+def _validate_restored_tile_backend(
+    cp_tile: dict,
+    *,
+    token: str,
+    durable_gpu_required: bool,
+    checkpoint_policy: str,
+    cell_id: str,
+    tile_index: int,
+) -> tuple[str, bool]:
+    """Validate a restored checkpoint tile's backend provenance.
+
+    Returns ``(stored_effective, discard_for_gpu_recompute)``. Raises
+    :class:`TileCheckpointIncompatible` when ``requested`` mismatches ``token``
+    or when a durable GPU-frozen run sees a non-GPU effective tile under
+    ``checkpoint_policy == "refuse_corrupt"``.
+    """
+    cp_backend = cp_tile.get("backend")
+    if isinstance(cp_backend, dict):
+        stored_req = str(cp_backend.get("requested") or "cpu")
+        stored_eff = str(cp_backend.get("effective") or "cpu")
+        if stored_req != str(token):
+            raise ztcp.TileCheckpointIncompatible(
+                "a stored tile was produced by requested backend "
+                f"{stored_req!r} but this attempt requests {str(token)!r}; "
+                "refusing to reuse a mixed-backend proof",
+                reasons=[{
+                    "section": "backend",
+                    "stored": stored_req,
+                    "current": str(token),
+                }],
+            )
+    else:
+        stored_eff = "cpu"
+    if durable_gpu_required and stored_eff != "gpu":
+        if str(checkpoint_policy) == "refuse_corrupt":
+            raise ztcp.TileCheckpointIncompatible(
+                "a stored tile checkpoint carries effective backend "
+                f"{stored_eff!r} under a durable GPU-frozen run; refusing "
+                "reuse that would violate the frozen GPU commit contract",
+                reasons=[{
+                    "section": "backend_effective",
+                    "stored": stored_eff,
+                    "current": "gpu",
+                }],
+            )
+        logging.getLogger(__name__).warning(
+            "ZeGrid: stored tile checkpoint for cell %s tile %s has effective "
+            "backend %r under a durable GPU-frozen run; discarding and "
+            "recomputing ONLY this tile on GPU",
+            cell_id, tile_index, stored_eff,
+        )
+        return stored_eff, True
+    return stored_eff, False
+
+
+def _resolve_durable_gpu_point_of_use(
+    po_record: dict,
+    *,
+    cell_id: str,
+    n_frames: int,
+    interior_hw: tuple[int, int],
+    channels: int,
+    cur_column_batch: int,
+    po_positions: int,
+    orig_cap: int | None = None,
+) -> int:
+    """Clamp GPU ``column_batch`` (POSITIONS) on VRAM shortfall or fail closed.
+
+    Used only when ``_durable_gpu_required`` is True and ``po_record["ok"]`` is
+    False. Never enlarges ``cur_column_batch`` or ``orig_cap``, and never falls
+    back to sticky CPU.
+    """
+    reason = str(po_record.get("reason") or "")
+    budget_bytes = po_record.get("budget_bytes")
+    residual = int(
+        po_record.get("residual_bytes")
+        or zgx.GPU_EXTERNAL_FIXED_RESIDUAL_BYTES
+    )
+    required_block = int(po_record.get("required_block_bytes") or 0)
+    if (
+        reason in ("vram_block_floor", "point_of_use_cap_not_admitted")
+        and not isinstance(budget_bytes, bool)
+        and isinstance(budget_bytes, int)
+        and int(budget_bytes) > 0
+    ):
+        sub_cap = int(budget_bytes)
+        if orig_cap is not None:
+            sub_cap = min(int(orig_cap), sub_cap)
+        sub_block_budget = max(0, sub_cap - residual)
+        sub_pos = int(
+            zgx.largest_device_block_positions(
+                block_budget_bytes=sub_block_budget,
+                n_frames=int(n_frames),
+                interior_hw=(int(interior_hw[0]), int(interior_hw[1])),
+                channels=int(channels),
+            )
+        )
+        sub_pos = min(int(cur_column_batch), sub_pos)
+        if sub_pos >= int(channels):
+            po_record["durable_gpu_subbatch"] = {
+                "from_positions": int(po_positions),
+                "to_positions": int(sub_pos),
+                "block_budget_bytes": int(sub_block_budget),
+            }
+            return int(sub_pos)
+    raise ExternalGpuDurableContractError(
+        f"durable GPU-frozen cell {cell_id!r} cannot execute on GPU at "
+        f"point-of-use ({reason}: {po_record.get('detail')}); refusing "
+        "uncommittable sticky-CPU fallback",
+        cell_id=str(cell_id),
+        reason=reason,
+        detail=str(po_record.get("detail")),
+        budget_bytes=(
+            int(budget_bytes)
+            if not isinstance(budget_bytes, bool)
+            and isinstance(budget_bytes, int)
+            else None
+        ),
+        required_block_bytes=required_block,
+        residual_bytes=residual,
+    )
+
+
+def _retry_durable_gpu_oom(
+    exc: BaseException,
+    *,
+    reduce_with_batch,
+    cur_column_batch: int,
+    channels: int,
+    rejection_sink,
+    sink_cp,
+    cell_id: str,
+) -> tuple[dict, int]:
+    """Handle a classified GPU error under a durable GPU-frozen contract.
+
+    Purges the CuPy pool and rolls back ``rejection_sink``. For CuPy OOM errors
+    when ``cur_column_batch`` holds > 1 pixel, halves whole pixels up to 3
+    times on ``backend="gpu"`` (never CPU). Raises
+    :class:`ExternalGpuDurableContractError` if GPU execution still fails.
+    """
+    _purge_external_gpu_pool("external_gpu_error")
+    if rejection_sink is not None:
+        rejection_sink.rollback(sink_cp)
+    if not _exc_chain_has_oom(exc):
+        raise ExternalGpuDurableContractError(
+            f"durable GPU-frozen cell {cell_id!r} hit a non-OOM GPU runtime "
+            f"error ({type(exc).__name__}: {exc}); refusing sticky-CPU fallback",
+            cell_id=str(cell_id),
+            reason=str(type(exc).__name__),
+            detail=str(exc),
+        ) from exc
+    cur_px = max(1, int(cur_column_batch) // int(channels))
+    next_batch = int(cur_column_batch)
+    last_exc: BaseException = exc
+    for _ in range(3):
+        if cur_px <= 1:
+            break
+        cur_px = max(1, cur_px // 2)
+        next_batch = int(cur_px * int(channels))
+        _purge_external_gpu_pool("external_gpu_oom_retry")
+        if rejection_sink is not None:
+            rejection_sink.rollback(sink_cp)
+        try:
+            tile = reduce_with_batch(next_batch)
+            return tile, next_batch
+        except Exception as exc_retry:
+            if not is_gpu_runtime_error(exc_retry):
+                raise
+            _purge_external_gpu_pool("external_gpu_error")
+            if rejection_sink is not None:
+                rejection_sink.rollback(sink_cp)
+            last_exc = exc_retry
+            if not _exc_chain_has_oom(exc_retry):
+                raise ExternalGpuDurableContractError(
+                    f"durable GPU-frozen cell {cell_id!r} hit a non-OOM GPU "
+                    f"error during micro-batch retry "
+                    f"({type(exc_retry).__name__}: {exc_retry})",
+                    cell_id=str(cell_id),
+                    reason=str(type(exc_retry).__name__),
+                    detail=str(exc_retry),
+                ) from exc_retry
+    raise ExternalGpuDurableContractError(
+        f"durable GPU-frozen cell {cell_id!r} exhausted GPU micro-batch OOM "
+        f"retries (last_batch={next_batch}, {type(last_exc).__name__}: "
+        f"{last_exc}); refusing sticky-CPU fallback",
+        cell_id=str(cell_id),
+        reason=str(type(last_exc).__name__),
+        detail=str(last_exc),
+        last_column_batch=int(next_batch),
+    ) from last_exc
 
 
 # ---------------------------------------------------------------------------
@@ -2214,6 +2463,7 @@ def _reduce_spooled_payload(
 
             survivor_b = initial_b.copy()
             degenerate_b = np.zeros(npos, dtype=bool)
+            orig2 = None
             if reject_token == "none":
                 batch_iters = 0
             else:
@@ -2224,6 +2474,9 @@ def _reduce_spooled_payload(
                 orig2 = xp.asarray(orig_b)
                 survivor2 = xp.asarray(survivor_b)
                 degenerate_seen = xp.zeros(npos, dtype=bool)
+                new2 = None
+                degenerate = None
+                count = None
                 for _ in range(iters):
                     count = survivor2.sum(axis=0)
                     if reject_token == "kappa_sigma":
@@ -2243,21 +2496,27 @@ def _reduce_spooled_payload(
                     survivor2 = new2
                 survivor_b = _as_host_numpy(survivor2, xp)
                 degenerate_b = _as_host_numpy(degenerate_seen, xp)
+                survivor2 = degenerate_seen = new2 = degenerate = count = None
             tile_iters = max(tile_iters, batch_iters)
 
             rejection_b = initial_b & ~survivor_b
             eligible_b = survivor_b & (wmap_b > 0.0) & finite_b
 
+            images64_xp = orig2 if orig2 is not None else xp.asarray(orig_b)
+            orig2 = None
             if combine_token == "mean":
-                images64_xp = xp.asarray(orig_b)
                 wmap_xp = xp.asarray(wmap_b)
                 eligible_xp = xp.asarray(eligible_b)
                 masked = xp.where(eligible_xp, images64_xp, 0.0)
+                images64_xp = None
                 w_contrib = xp.where(eligible_xp, wmap_xp, 0.0)
+                wmap_xp = eligible_xp = None
                 # _axis_sum_f64 reduces on the host for the GPU backend (matching
                 # np.sum), so the combined science is bit-identical CPU vs GPU.
                 numerator = _axis_sum_f64(masked * w_contrib, xp)
+                masked = None
                 denominator = _axis_sum_f64(w_contrib, xp)
+                w_contrib = None
                 den_valid = denominator > 0.0
                 estimate64 = _safe_divide(numerator, denominator, np)
                 science32 = _astype_float32(estimate64, np)
@@ -2266,10 +2525,11 @@ def _reduce_spooled_payload(
                 science_b = np.where(valid_out, science32, np.nan)
                 weight_sum_b = np.where(valid_out, denominator, 0.0)
             else:  # median
-                images64_xp = xp.asarray(orig_b)
                 eligible_xp = xp.asarray(eligible_b)
                 masked = xp.where(eligible_xp, images64_xp, xp.nan)
+                images64_xp = eligible_xp = None
                 median64 = _as_host_numpy(_nan_axis_median(masked, xp), xp)
+                masked = None
                 science32 = _astype_float32(median64, np)
                 count_cells = eligible_b.sum(axis=0).astype(np.float64)
                 den_valid = count_cells > 0.0
@@ -3722,6 +3982,7 @@ def run_cell_prepare_once_external(
     gpu_admission=None,
     memmap_pressure_probe=None,
     memmap_recycle_out: dict | None = None,
+    require_gpu_backend: bool | None = None,
 ) -> CanonicalStackResult:
     """Prepare each frame ONCE per admitted preparation extent, then reduce
     full-N spatial blocks from that single spooled extent.
@@ -3819,6 +4080,12 @@ def run_cell_prepare_once_external(
             )
     effective_token = str(token)
     gpu_active = str(token) == "gpu"
+    _durable_gpu_required = (
+        bool(checkpoint_run_id is not None and str(token) == "gpu")
+        if require_gpu_backend is None
+        else bool(require_gpu_backend and str(token) == "gpu")
+    )
+    _gpu_exec_column_batch = int(column_batch)
     for attr in ("n_frames", "height", "width", "channels", "original_mono"):
         if not hasattr(provider, attr):
             raise CanonicalStackValidationError(
@@ -4116,6 +4383,17 @@ def run_cell_prepare_once_external(
             a1_ram_budget_bytes=int(ram_budget_bytes),
         )
         if not bool(_gpu_admission_binding.get("ok")):
+            if _durable_gpu_required:
+                raise ExternalGpuDurableContractError(
+                    f"durable GPU-frozen cell {cell_id!r} failed A1 GPU "
+                    "admission binding before preparation "
+                    f"({_gpu_admission_binding.get('reason')}: "
+                    f"{_gpu_admission_binding.get('detail')})",
+                    cell_id=str(cell_id),
+                    reason=str(_gpu_admission_binding.get("reason")),
+                    detail=str(_gpu_admission_binding.get("detail")),
+                    record=dict(_gpu_admission_binding),
+                )
             gpu_active = False
             effective_token = "cpu"
             _device_point["done"] = True
@@ -4842,27 +5120,25 @@ def run_cell_prepare_once_external(
                             ) + 1
                             _cp_tile = None
                         if _cp_tile is not None:
-                            _cp_backend = _cp_tile.get("backend")
-                            if isinstance(_cp_backend, dict):
-                                _stored_req = str(
-                                    _cp_backend.get("requested") or "cpu"
+                            _stored_eff, _discard_cp_for_gpu = (
+                                _validate_restored_tile_backend(
+                                    _cp_tile,
+                                    token=str(token),
+                                    durable_gpu_required=_durable_gpu_required,
+                                    checkpoint_policy=str(checkpoint_policy),
+                                    cell_id=str(cell_id),
+                                    tile_index=int(_cp_idx),
                                 )
-                                _stored_eff = str(
-                                    _cp_backend.get("effective") or "cpu"
-                                )
-                                if _stored_req != str(token):
-                                    raise ztcp.TileCheckpointIncompatible(
-                                        "a stored tile was produced by "
-                                        "requested backend "
-                                        f"{_stored_req!r} but this attempt "
-                                        f"requests {str(token)!r}; refusing "
-                                        "to reuse a mixed-backend proof",
-                                        reasons=[{
-                                            "section": "backend",
-                                            "stored": _stored_req,
-                                            "current": str(token),
-                                        }],
+                            )
+                            if _discard_cp_for_gpu:
+                                _checkpoint_store.corrupt_recomputed += 1
+                                _checkpoint_info["corrupt_recomputed"] = int(
+                                    _checkpoint_info.get(
+                                        "corrupt_recomputed", 0
                                     )
+                                ) + 1
+                                _cp_tile = None
+                            elif isinstance(_cp_tile.get("backend"), dict):
                                 if _stored_eff == "cpu" and gpu_active:
                                     gpu_active = False
                                     effective_token = "cpu"
@@ -4875,6 +5151,7 @@ def run_cell_prepare_once_external(
                                 )
                             else:
                                 _checkpoint_backend_counts["cpu"] += 1
+                        if _cp_tile is not None:
                             _cp_arrays = _cp_tile["arrays"]
                             science_c[by0:by1, bx0:bx1] = _cp_arrays["science"]
                             weight_sum_c[by0:by1, bx0:bx1] = _cp_arrays["weight_sum"]
@@ -5040,6 +5317,22 @@ def run_cell_prepare_once_external(
                     try:
                         if gpu_active and not _device_point["done"]:
                             _device_point["done"] = True
+                            _orig_cap = (
+                                None
+                                if _gpu_admission_binding is None
+                                else int(
+                                    _gpu_admission_binding[
+                                        "original_device_budget_bytes"
+                                    ]
+                                )
+                            )
+                            _pre_purge = _purge_external_gpu_pool(
+                                "external_pre_point_of_use"
+                            )
+                            if _pre_purge is not None:
+                                _device_point["pre_point_of_use_cleanup"] = (
+                                    dict(_pre_purge)
+                                )
                             _po_record = zgx.validate_external_gpu_point_of_use(
                                 probe=_current_probe(),
                                 n_frames=int(n),
@@ -5048,11 +5341,6 @@ def run_cell_prepare_once_external(
                                 channels=int(c),
                             )
                             if bool(_po_record.get("ok")) and _gpu_admission_binding is not None:
-                                _orig_cap = int(
-                                    _gpu_admission_binding[
-                                        "original_device_budget_bytes"
-                                    ]
-                                )
                                 _point_budget = int(
                                     _po_record.get("budget_bytes") or 0
                                 )
@@ -5080,15 +5368,38 @@ def run_cell_prepare_once_external(
                                     )
                             _device_point["point_of_use"] = dict(_po_record)
                             if not bool(_po_record.get("ok")):
-                                gpu_active = False
-                                effective_token = "cpu"
-                                _device_point["fallback"] = {
-                                    "tile": int(reduction_block_current),
-                                    "reason": str(_po_record.get("reason")),
-                                    "detail": str(_po_record.get("detail")),
-                                    "record": dict(_po_record),
-                                }
-                                _publish_backend_progress()
+                                if _durable_gpu_required:
+                                    _gpu_exec_column_batch = (
+                                        _resolve_durable_gpu_point_of_use(
+                                            _po_record,
+                                            cell_id=str(cell_id),
+                                            n_frames=int(n),
+                                            interior_hw=(
+                                                int(_max_block_h),
+                                                int(_max_block_w),
+                                            ),
+                                            channels=int(c),
+                                            cur_column_batch=int(
+                                                _gpu_exec_column_batch
+                                            ),
+                                            po_positions=int(_po_positions),
+                                            orig_cap=_orig_cap,
+                                        )
+                                    )
+                                    _device_point["point_of_use"] = dict(
+                                        _po_record
+                                    )
+                                    _publish_backend_progress()
+                                else:
+                                    gpu_active = False
+                                    effective_token = "cpu"
+                                    _device_point["fallback"] = {
+                                        "tile": int(reduction_block_current),
+                                        "reason": str(_po_record.get("reason")),
+                                        "detail": str(_po_record.get("detail")),
+                                        "record": dict(_po_record),
+                                    }
+                                    _publish_backend_progress()
                         _extra = _reduce_extra(
                             _extent_index, reduction_block_current,
                             reduction_blocks_total,
@@ -5098,7 +5409,7 @@ def run_cell_prepare_once_external(
                                 tile = reduce_spooled_extent_block(
                                     handle, p1, request,
                                     y0=by0, y1=by1, x0=bx0, x1=bx1,
-                                    column_batch=int(column_batch),
+                                    column_batch=int(_gpu_exec_column_batch),
                                     rejection_sink=rejection_sink,
                                     rejection_mask=rejection_mask,
                                     backend="gpu",
@@ -5108,22 +5419,55 @@ def run_cell_prepare_once_external(
                             except Exception as exc:
                                 if not is_gpu_runtime_error(exc):
                                     raise
-                                if rejection_sink is not None:
-                                    rejection_sink.rollback(sink_cp)
-                                gpu_active = False
-                                effective_token = "cpu"
-                                tile = reduce_spooled_extent_block(
-                                    handle, p1, request,
-                                    y0=by0, y1=by1, x0=bx0, x1=bx1,
-                                    column_batch=int(column_batch),
-                                    rejection_sink=rejection_sink,
-                                    rejection_mask=rejection_mask,
-                                    backend="cpu",
-                                    images=images, weights=weights,
-                                    **_extra,
-                                )
-                                gpu_fallback_tiles.append((int(by0), int(bx0)))
-                                _publish_backend_progress()
+                                if _durable_gpu_required:
+                                    tile, _gpu_exec_column_batch = (
+                                        _retry_durable_gpu_oom(
+                                            exc,
+                                            reduce_with_batch=lambda _cb: (
+                                                reduce_spooled_extent_block(
+                                                    handle, p1, request,
+                                                    y0=by0, y1=by1,
+                                                    x0=bx0, x1=bx1,
+                                                    column_batch=int(_cb),
+                                                    rejection_sink=rejection_sink,
+                                                    rejection_mask=rejection_mask,
+                                                    backend="gpu",
+                                                    images=images,
+                                                    weights=weights,
+                                                    **_extra,
+                                                )
+                                            ),
+                                            cur_column_batch=int(
+                                                _gpu_exec_column_batch
+                                            ),
+                                            channels=int(c),
+                                            rejection_sink=rejection_sink,
+                                            sink_cp=sink_cp,
+                                            cell_id=str(cell_id),
+                                        )
+                                    )
+                                else:
+                                    _purge_external_gpu_pool(
+                                        "external_gpu_error"
+                                    )
+                                    if rejection_sink is not None:
+                                        rejection_sink.rollback(sink_cp)
+                                    gpu_active = False
+                                    effective_token = "cpu"
+                                    tile = reduce_spooled_extent_block(
+                                        handle, p1, request,
+                                        y0=by0, y1=by1, x0=bx0, x1=bx1,
+                                        column_batch=int(column_batch),
+                                        rejection_sink=rejection_sink,
+                                        rejection_mask=rejection_mask,
+                                        backend="cpu",
+                                        images=images, weights=weights,
+                                        **_extra,
+                                    )
+                                    gpu_fallback_tiles.append(
+                                        (int(by0), int(bx0))
+                                    )
+                                    _publish_backend_progress()
                         else:
                             tile = reduce_spooled_extent_block(
                                 handle, p1, request,
@@ -5458,6 +5802,17 @@ def run_cell_prepare_once_external(
                 _checkpoint_store.close()
             except Exception:  # noqa: BLE001 - never mask primary failure
                 pass
+        if str(token) == "gpu":
+            _cell_end_purge = _purge_external_gpu_pool("external_cell_end")
+            if _cell_end_purge is not None:
+                if gpu_fallback_out is not None:
+                    gpu_fallback_out["gpu_boundary_cleanup"] = dict(
+                        _cell_end_purge
+                    )
+                if prepare_once_out is not None:
+                    prepare_once_out["gpu_boundary_cleanup"] = dict(
+                        _cell_end_purge
+                    )
 
     if cleanup_on_success and not keep_spool:
         spool.cleanup()
@@ -5535,6 +5890,7 @@ def run_cell_streaming_external(
     checkpoint_out: dict | None = None,
     gpu_probe=None,
     tile_observe=None,
+    require_gpu_backend: bool | None = None,
 ) -> CanonicalStackResult:
     """External-working-set execution of ONE canonical request.
 
@@ -5582,6 +5938,12 @@ def run_cell_streaming_external(
     # GPU->CPU transition) and the published provenance names the real backend.
     effective_token = str(token)
     gpu_active = str(token) == "gpu"
+    _durable_gpu_required = (
+        bool(checkpoint_run_id is not None and str(token) == "gpu")
+        if require_gpu_backend is None
+        else bool(require_gpu_backend and str(token) == "gpu")
+    )
+    _gpu_exec_column_batch = int(column_batch)
     for attr in ("n_frames", "height", "width", "channels", "original_mono"):
         if not hasattr(provider, attr):
             raise CanonicalStackValidationError(f"provider is missing attribute {attr!r}")
@@ -6120,26 +6482,23 @@ def run_cell_streaming_external(
                     # it as a false GPU result. Verified historical GPU tiles
                     # may still be restored after a CPU-recomputed hole; their
                     # provenance is retained without enabling new GPU work.
-                    _cp_backend = _cp_tile.get("backend")
-                    if isinstance(_cp_backend, dict):
-                        _stored_req = str(
-                            _cp_backend.get("requested") or "cpu"
+                    _stored_eff, _discard_cp_for_gpu = (
+                        _validate_restored_tile_backend(
+                            _cp_tile,
+                            token=str(token),
+                            durable_gpu_required=_durable_gpu_required,
+                            checkpoint_policy=str(checkpoint_policy),
+                            cell_id=str(cell_id),
+                            tile_index=int(_tile_index),
                         )
-                        _stored_eff = str(
-                            _cp_backend.get("effective") or "cpu"
-                        )
-                        if _stored_req != str(token):
-                            raise ztcp.TileCheckpointIncompatible(
-                                "a stored tile was produced by requested "
-                                f"backend {_stored_req!r} but this attempt "
-                                f"requests {str(token)!r}; refusing to reuse "
-                                "a mixed-backend proof",
-                                reasons=[{
-                                    "section": "backend",
-                                    "stored": _stored_req,
-                                    "current": str(token),
-                                }],
-                            )
+                    )
+                    if _discard_cp_for_gpu:
+                        _checkpoint_store.corrupt_recomputed += 1
+                        _checkpoint_info["corrupt_recomputed"] = int(
+                            _checkpoint_info.get("corrupt_recomputed", 0)
+                        ) + 1
+                        _cp_tile = None
+                    elif isinstance(_cp_tile.get("backend"), dict):
                         if _stored_eff == "cpu" and gpu_active:
                             gpu_active = False
                             effective_token = "cpu"
@@ -6161,6 +6520,7 @@ def run_cell_streaming_external(
                         # Legacy CPU checkpoints have no per-tile backend field;
                         # the identity requested backend already proves CPU.
                         _checkpoint_backend_counts["cpu"] += 1
+                if _cp_tile is not None:
                     _cp_arrays = _cp_tile["arrays"]
                     science_c[y0:y1, x0:x1] = _cp_arrays["science"]
                     weight_sum_c[y0:y1, x0:x1] = _cp_arrays["weight_sum"]
@@ -6303,6 +6663,13 @@ def run_cell_streaming_external(
                 # execution fallback for the remaining uncomputed tiles.
                 if gpu_active and not _device_point["done"]:
                     _device_point["done"] = True
+                    _pre_purge = _purge_external_gpu_pool(
+                        "external_pre_point_of_use"
+                    )
+                    if _pre_purge is not None:
+                        _device_point["pre_point_of_use_cleanup"] = dict(
+                            _pre_purge
+                        )
                     _po_record = zgx.validate_external_gpu_point_of_use(
                         probe=_current_probe(),
                         n_frames=int(n),
@@ -6310,32 +6677,51 @@ def run_cell_streaming_external(
                         interior_hw=(int(_po_ih), int(_po_iw)),
                         channels=int(c),
                     )
+                    _device_point["point_of_use"] = dict(_po_record)
                     if not bool(_po_record.get("ok")):
-                        gpu_active = False
-                        effective_token = "cpu"
-                        _device_point["fallback"] = {
-                            "tile": int(_tile_index),
-                            "reason": str(_po_record.get("reason")),
-                            "detail": str(_po_record.get("detail")),
-                            "record": dict(_po_record),
-                        }
-                        logging.getLogger(__name__).warning(
-                            "ZeGrid: external GPU point-of-use revalidation "
-                            "declined for cell %s tile %s (%s: %s); the "
-                            "already written staging tile is reduced on CPU "
-                            "and remaining uncomputed tiles execute on CPU "
-                            "with the FROZEN batch identity",
-                            cell_id, _tile_index,
-                            _po_record.get("reason"),
-                            _po_record.get("detail"),
-                        )
-                        _publish_backend_progress()
-                        _publish_checkpoint_progress()
+                        if _durable_gpu_required:
+                            _gpu_exec_column_batch = (
+                                _resolve_durable_gpu_point_of_use(
+                                    _po_record,
+                                    cell_id=str(cell_id),
+                                    n_frames=int(n),
+                                    interior_hw=(int(_po_ih), int(_po_iw)),
+                                    channels=int(c),
+                                    cur_column_batch=int(
+                                        _gpu_exec_column_batch
+                                    ),
+                                    po_positions=int(_po_positions),
+                                    orig_cap=None,
+                                )
+                            )
+                            _device_point["point_of_use"] = dict(_po_record)
+                            _publish_backend_progress()
+                        else:
+                            gpu_active = False
+                            effective_token = "cpu"
+                            _device_point["fallback"] = {
+                                "tile": int(_tile_index),
+                                "reason": str(_po_record.get("reason")),
+                                "detail": str(_po_record.get("detail")),
+                                "record": dict(_po_record),
+                            }
+                            logging.getLogger(__name__).warning(
+                                "ZeGrid: external GPU point-of-use revalidation "
+                                "declined for cell %s tile %s (%s: %s); the "
+                                "already written staging tile is reduced on CPU "
+                                "and remaining uncomputed tiles execute on CPU "
+                                "with the FROZEN batch identity",
+                                cell_id, _tile_index,
+                                _po_record.get("reason"),
+                                _po_record.get("detail"),
+                            )
+                            _publish_backend_progress()
+                            _publish_checkpoint_progress()
                 if gpu_active:
                     try:
                         tile = reduce_spooled_tile(
                             handle, p1, request,
-                            column_batch=int(column_batch),
+                            column_batch=int(_gpu_exec_column_batch),
                             rejection_sink=rejection_sink,
                             rejection_mask=rejection_mask,
                             backend="gpu",
@@ -6350,23 +6736,49 @@ def run_cell_streaming_external(
                         # programming error is NEVER reclassified: it propagates.
                         if not is_gpu_runtime_error(exc):
                             raise
-                        if rejection_sink is not None:
-                            rejection_sink.rollback(sink_cp)
-                        # F8: sticky fallback — ONE GPU->CPU transition per Cell.
-                        # Every following tile goes straight to CPU (no repeated
-                        # GPU attempts), and the effective backend becomes CPU.
-                        gpu_active = False
-                        effective_token = "cpu"
-                        tile = reduce_spooled_tile(
-                            handle, p1, request,
-                            column_batch=int(column_batch),
-                            rejection_sink=rejection_sink,
-                            rejection_mask=rejection_mask,
-                            backend="cpu",
-                            **_reduce_extra(_tile_index),
-                        )
-                        gpu_fallback_tiles.append((int(y0), int(x0)))
-                        _publish_backend_progress()
+                        if _durable_gpu_required:
+                            tile, _gpu_exec_column_batch = (
+                                _retry_durable_gpu_oom(
+                                    exc,
+                                    reduce_with_batch=lambda _cb: (
+                                        reduce_spooled_tile(
+                                            handle, p1, request,
+                                            column_batch=int(_cb),
+                                            rejection_sink=rejection_sink,
+                                            rejection_mask=rejection_mask,
+                                            backend="gpu",
+                                            **_reduce_extra(_tile_index),
+                                        )
+                                    ),
+                                    cur_column_batch=int(
+                                        _gpu_exec_column_batch
+                                    ),
+                                    channels=int(c),
+                                    rejection_sink=rejection_sink,
+                                    sink_cp=sink_cp,
+                                    cell_id=str(cell_id),
+                                )
+                            )
+                        else:
+                            _purge_external_gpu_pool("external_gpu_error")
+                            if rejection_sink is not None:
+                                rejection_sink.rollback(sink_cp)
+                            # F8: sticky fallback — ONE GPU->CPU transition per
+                            # Cell. Every following tile goes straight to CPU
+                            # (no repeated GPU attempts), and the effective
+                            # backend becomes CPU.
+                            gpu_active = False
+                            effective_token = "cpu"
+                            tile = reduce_spooled_tile(
+                                handle, p1, request,
+                                column_batch=int(column_batch),
+                                rejection_sink=rejection_sink,
+                                rejection_mask=rejection_mask,
+                                backend="cpu",
+                                **_reduce_extra(_tile_index),
+                            )
+                            gpu_fallback_tiles.append((int(y0), int(x0)))
+                            _publish_backend_progress()
                 else:
                     tile = reduce_spooled_tile(
                         handle, p1, request,
@@ -6623,6 +7035,12 @@ def run_cell_streaming_external(
                 _checkpoint_store.close()
             except Exception:  # noqa: BLE001 - never mask the primary failure
                 pass
+        if str(token) == "gpu":
+            _cell_end_purge = _purge_external_gpu_pool("external_cell_end")
+            if _cell_end_purge is not None and gpu_fallback_out is not None:
+                gpu_fallback_out["gpu_boundary_cleanup"] = dict(
+                    _cell_end_purge
+                )
 
     if cleanup_on_success and not keep_spool:
         spool.cleanup()
