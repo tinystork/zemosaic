@@ -48,6 +48,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from numpy.lib import format as np_format
 
 from zemosaic.core.canonical_engine import (
     CanonicalStackRequest,
@@ -117,6 +118,7 @@ __all__ = [
     "ExternalSpoolPathError",
     "ExternalSpoolStaleError",
     "ExternalSpoolCorruptError",
+    "ExternalPayloadIntegrityError",
     "ExternalSpoolWriteError",
     "ExternalDiskShortfall",
     "ExternalGpuDurableContractError",
@@ -342,6 +344,16 @@ class ExternalSpoolStaleError(ExternalSpoolError):
 
 class ExternalSpoolCorruptError(ExternalSpoolError):
     """A spool file/manifest is truncated, corrupted or inconsistent."""
+
+
+class ExternalPayloadIntegrityError(ExternalSpoolCorruptError):
+    """A spooled payload diverged from the trusted per-extent record (R2).
+
+    Distinct, non-GPU-retryable corruption: it is routed into a dedicated
+    quarantine by ``run_cell_prepare_once_external`` before any cleanup, so
+    the whole attempt and its files are preserved for inspection. Ordinary
+    ``ExternalSpoolCorruptError`` is not reclassified into this type.
+    """
 
 
 class ExternalSpoolWriteError(ExternalSpoolError):
@@ -700,6 +712,80 @@ def _atomic_json(path: Path, payload: dict) -> None:
     os.replace(tmp, path)
 
 
+def _try_write_payload_quarantine_marker(spool, retained_tile_dir=None) -> bool:
+    """Best-effort EXCLUSIVE write of the R2 payload-integrity quarantine marker.
+
+    Uses ``open(path, "xb")`` (O_CREAT|O_EXCL) so it never follows or replaces
+    an existing entry — including a third-party file or a broken symlink — and
+    never clobbers a foreign file. Returns True ONLY when OUR marker was
+    durably written; False on any failure (an occupied path — FileExistsError —
+    an ENOSPC/IO error, a clock/serialization/fabrication error, or a logging
+    failure), WITHOUT ever masking the primary error: the in-process
+    quarantine holds regardless and the path-level :func:`_marker_present`
+    guard still protects the attempt. The whole construction (path, payload,
+    date, serialization, write) and every diagnostic ``logging`` call are
+    protected inside the handler so no secondary exception can escape and
+    replace the primary one.
+    """
+    path = None
+
+    def _warn(message, path_str):
+        try:
+            logging.getLogger(__name__).warning(message, path_str)
+        except Exception:  # noqa: BLE001 - a logging failure is never primary
+            pass
+
+    try:
+        path = Path(spool.attempt_dir) / QUARANTINE_MARKER_NAME
+        payload = {
+            "schema": "zemosaic-a1-quarantine-v1",
+            "cell_id": str(spool.cell_id),
+            "attempt_id": str(spool.attempt_id),
+            "retained_tile_dir": retained_tile_dir,
+            "reason": "payload_integrity_mismatch",
+            "created_unix_ns": int(time.time_ns()),
+        }
+        data = _canonical_json(payload)
+        with open(path, "xb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        return True
+    except FileExistsError:
+        # An existing entry (a third party, or even a broken symlink) is never
+        # followed or overwritten. This is NOT a successful write of our
+        # marker: report non-persisted; the attempt is still protected by the
+        # path-level marker-presence guard.
+        _warn(
+            "payload-integrity quarantine marker path already occupied, "
+            "not overwritten: %s",
+            str(path) if path is not None else "<unknown>",
+        )
+        return False
+    except Exception:  # noqa: BLE001 - best effort, never mask the primary error
+        _warn(
+            "cannot persist payload-integrity quarantine marker %s",
+            str(path) if path is not None else "<unknown>",
+        )
+        return False
+
+
+def _marker_present(path) -> bool:
+    """True when a quarantine marker entry exists at ``path`` (regular file or
+    symlink, even a broken/dangling one); False ONLY on proven absence
+    (``FileNotFoundError``). Any other inspection error returns True: never
+    treat an uninspectable marker as absent, always protect.
+    """
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True  # inspection uncertainty -> protect
+
+
+
 # ---------------------------------------------------------------------------
 # Spec / handles
 # ---------------------------------------------------------------------------
@@ -920,7 +1006,7 @@ def discard_stale_for_cell(
         return report
     for attempt in sorted(p for p in cell_dir.iterdir() if p.is_dir()):
         report["attempts_seen"] += 1
-        if (attempt / QUARANTINE_MARKER_NAME).exists():
+        if _marker_present(attempt / QUARANTINE_MARKER_NAME):
             # NEVER delete or recycle an attempt whose producer set was
             # quarantined while a provider thread may still hold references.
             report["quarantine_preserved"] += 1
@@ -1084,7 +1170,8 @@ class TileWriteSession:
     """
 
     def __init__(self, *, spool: "ExternalSpool", y0: int, y1: int, x0: int,
-                 x1: int, halo_px: int, n_frames=None, channels=None) -> None:
+                 x1: int, halo_px: int, n_frames=None, channels=None,
+                 write_window_bytes=None) -> None:
         self.spool = spool
         self.y0 = int(y0)
         self.y1 = int(y1)
@@ -1101,7 +1188,8 @@ class TileWriteSession:
             raise ExternalSpoolStaleError(
                 f"tile spool directory already exists: {self.tile_dir}"
             )
-        self.tile_dir.mkdir(parents=True, exist_ok=False)
+        if write_window_bytes is None:
+            self.tile_dir.mkdir(parents=True, exist_ok=False)
         self.images_path = self.tile_dir / IMAGES_NAME
         self.weights_path = self.tile_dir / WEIGHTS_NAME
         self.images = None
@@ -1110,23 +1198,746 @@ class TileWriteSession:
         self._closed = False
         self._n_frames = int(n_frames if n_frames is not None else spool.n_frames)
         self._channels = int(channels if channels is not None else spool.channels)
+        # Windowed-write state (bounded A1 NPY write). When write_window_bytes
+        # is set, both payload files are pre-created at full size with a NumPy
+        # written header and NO integral mapping; frames are then stored window
+        # by window through write_frame(). Both file handles are closed before
+        # any window change or publication, so no mapping ever overlaps another,
+        # even transiently.
+        self._windowed = False
+        self._max_frames_per_window = None
+        self._im_fh = None
+        self._w_fh = None
+        self._cur_window = None
+        self._data_start_images = 0
+        self._data_start_weights = 0
+        self._frame_bytes_images = 0
+        self._frame_bytes_weights = 0
+        self._written_indices = None
+        self._frames_in_window = 0
+        self._im_identity = None
+        self._w_identity = None
+        self._quarantined = False
+        # Trusted identity (dev/ino) of the tile directory this session
+        # created, captured before any payload exists (windowed path). Used by
+        # the creation-failure handler to remove only the proven owned, empty
+        # directory.
+        self._tile_dir_identity = None
+        if write_window_bytes is not None:
+            self._open_windowed_payload(write_window_bytes)
+        else:
+            try:
+                n = self._n_frames
+                self.images = np.lib.format.open_memmap(
+                    self.images_path, mode="w+", dtype=np.float32,
+                    shape=(n, self.th, self.tw, self._channels),
+                )
+                self.weights = np.lib.format.open_memmap(
+                    self.weights_path, mode="w+", dtype=np.float32,
+                    shape=(n, self.th, self.tw),
+                )
+            except BaseException:
+                # A partially opened payload must not leave a mapping behind.
+                self._release_mapping(self.images)
+                self._release_mapping(self.weights)
+                self.images = self.weights = None
+                shutil.rmtree(self.tile_dir, ignore_errors=True)
+                raise
+
+    def _open_windowed_payload(self, write_window_bytes) -> None:
+        """Pre-create both NPY payloads at full size, with no mapping.
+
+        Refuses explicitly (ExternalBudgetError) before creating any file or
+        mapping when the budget cannot hold even one contribution. The maximum
+        number of contributions per window is computed on the cumulative useful
+        envelope images+weights float32 over the real extended geometry and
+        channels.
+        """
+        if (
+            isinstance(write_window_bytes, bool)
+            or not isinstance(write_window_bytes, (int, np.integer))
+            or write_window_bytes < 1
+        ):
+            raise ValueError(
+                f"write_window_bytes must be an int >= 1, got {write_window_bytes!r}"
+            )
+        wb = int(write_window_bytes)
+        bytes_per_frame = int(self.th) * int(self.tw) * (
+            4 * int(self._channels) + 4
+        )
+        max_frames = wb // bytes_per_frame
+        if max_frames < 1:
+            raise ExternalBudgetError(
+                "write_window_bytes budget cannot hold one frame contribution "
+                f"({bytes_per_frame} B needed, {wb} B budget)"
+            )
+        # A refused budget must leave no tile or change in cleanup policy.
+        self.tile_dir.mkdir(parents=True, exist_ok=False)
+        # Capture the trusted identity of the tile directory this constructor
+        # created, before any payload exists. On a later creation failure with
+        # both payloads confirmed absent, only this same empty directory may be
+        # removed; any replacement (incl. renamed-aside + recreated), foreign
+        # entry, inspection/removal error or uncertainty is preserved +
+        # quarantined.
+        self._tile_dir_identity = _lstat_dir_identity(self.tile_dir)
+        self.spool._used_w1 = True
+        self._max_frames_per_window = int(max_frames)
+        n = self._n_frames
         try:
-            n = self._n_frames
-            self.images = np.lib.format.open_memmap(
-                self.images_path, mode="w+", dtype=np.float32,
-                shape=(n, self.th, self.tw, self._channels),
+            _result_images = _npy_create_full_file(
+                self.images_path,
+                (n, self.th, self.tw, self._channels),
+                np.float32,
             )
-            self.weights = np.lib.format.open_memmap(
-                self.weights_path, mode="w+", dtype=np.float32,
-                shape=(n, self.th, self.tw),
+            # _npy_create_full_file returns (data_start, identity). Refuse if
+            # identity cannot be proven: no fallback to None.
+            if not isinstance(_result_images, tuple) or len(_result_images) != 2:
+                raise ExternalSpoolCorruptError(
+                    "windowed images payload creation did not return identity"
+                )
+            self._data_start_images, self._im_identity = _result_images
+            if self._im_identity is None:
+                raise ExternalSpoolCorruptError(
+                    "windowed images payload identity unverifiable at creation"
+                )
+            # R4: register the first payload before the second is created, so
+            # a second-NPY failure leaves an owned, unchanged partial tile
+            # backed by a registry proof: it may be cleaned (registry dropped)
+            # without quarantining the attempt.
+            self.spool.register_windowed_payload(
+                self.images_path, self._im_identity
             )
+            _result_weights = _npy_create_full_file(
+                self.weights_path,
+                (n, self.th, self.tw),
+                np.float32,
+            )
+            if not isinstance(_result_weights, tuple) or len(_result_weights) != 2:
+                raise ExternalSpoolCorruptError(
+                    "windowed weights payload creation did not return identity"
+                )
+            self._data_start_weights, self._w_identity = _result_weights
+            if self._w_identity is None:
+                raise ExternalSpoolCorruptError(
+                    "windowed weights payload identity unverifiable at creation"
+                )
+            self.spool.register_windowed_payload(
+                self.weights_path, self._w_identity
+            )
+            self._frame_bytes_images = (
+                int(self.th) * int(self.tw) * int(self._channels) * 4
+            )
+            self._frame_bytes_weights = int(self.th) * int(self.tw) * 4
+            # Track which frame indices have been written (completeness at publish).
+            self._written_indices = bytearray(self._n_frames)
+            self._frames_in_window = 0
+            # Open both verified handles: lstat + open + fstat identity check
+            # on the actually-opened descriptor. Patches to builtins.open are
+            # intercepted because we use the builtin open() primitive.
+            self._im_fh = _open_verified(self.images_path, self._im_identity)
+            self._w_fh = _open_verified(self.weights_path, self._w_identity)
+            self._windowed = True
         except BaseException:
-            # A partially opened payload must not leave a mapping behind.
-            self._release_mapping(self.images)
-            self._release_mapping(self.weights)
-            self.images = self.weights = None
-            shutil.rmtree(self.tile_dir, ignore_errors=True)
+            # Close any handles opened so far; no mapping or handle survives a
+            # failed creation.
+            self._window_close_files()
+            if not self._quarantined:
+                images_path = Path(self.images_path)
+                weights_path = Path(self.weights_path)
+                # Distinguish confirmed absence from inspection failure via
+                # lstat: FileNotFoundError = absent; any other OSError is an
+                # inspection error -> uncertainty -> preserve + quarantine.
+                im_presence = _path_presence(images_path)
+                w_presence = _path_presence(weights_path)
+                if im_presence == "error" or w_presence == "error":
+                    # Cannot confirm presence/absence: preserve + quarantine,
+                    # never delete; the original exception is re-raised below.
+                    self._mark_quarantined()
+                elif im_presence == "present" and w_presence == "absent":
+                    # R4: failure creating the second NPY (weights). Clean only
+                    # the first (images) payload, and only when it is proven
+                    # owned and unchanged, the second payload is absent, and the
+                    # tile dir holds no unexpected entry. Unregister (no stale
+                    # registry) and do NOT quarantine: subsequent spool cleanup
+                    # remains permitted. The original exception is re-raised
+                    # below.
+                    reg = self.spool._windowed_payloads.get(str(images_path))
+                    if reg is None:
+                        # Unowned partial payload: preserve, quarantine.
+                        self._mark_quarantined()
+                    elif not self.spool._scan_owned_tile_dir(self.tile_dir):
+                        # Unexpected entry in the tile dir: preserve, quarantine.
+                        self._mark_quarantined()
+                    else:
+                        try:
+                            self.spool._guard_windowed(images_path, reg[0])
+                        except ExternalSpoolCorruptError:
+                            # Replaced/altered/unreadable first payload:
+                            # preserve, quarantine.
+                            self._mark_quarantined()
+                        else:
+                            try:
+                                images_path.unlink()
+                            except FileNotFoundError:
+                                pass  # proven absence
+                            except OSError:
+                                # IO failure during removal: preserve,
+                                # quarantine.
+                                self._mark_quarantined()
+                            else:
+                                removed = False
+                                try:
+                                    self.tile_dir.rmdir()
+                                    removed = True
+                                except OSError:
+                                    # Leave the (now empty) tile dir for
+                                    # cleanup to remove; keep it registered
+                                    # so cleanup does not treat it as an
+                                    # intruder.
+                                    pass
+                                if removed:
+                                    self.spool._unregister_tile(self.tile_dir)
+                elif im_presence == "present" or w_presence == "present":
+                    # Any other partial state is ambiguous: preserve everything,
+                    # quarantine on suspect content, never blindly delete.
+                    try:
+                        if not self.spool._scan_owned_tile_dir(self.tile_dir):
+                            self._mark_quarantined()
+                    except OSError:
+                        self._mark_quarantined()
+                else:
+                    # Both payloads confirmed absent (e.g. the first NPY
+                    # creation failed before creating either file). Only a
+                    # proven owned, empty tile directory (the one this
+                    # constructor created, verified via non-following lstat)
+                    # may be removed. Any replacement (including renamed-aside
+                    # plus recreated empty directory), foreign entry,
+                    # inspection/removal error or uncertainty is preserved +
+                    # quarantined. The exact original exception is re-raised
+                    # below regardless.
+                    if self._tile_dir_identity is None:
+                        self._mark_quarantined()
+                    else:
+                        try:
+                            lst = os.lstat(self.tile_dir)
+                        except Exception:
+                            self._mark_quarantined()
+                        else:
+                            import stat as _stat
+                            cur = (int(lst.st_dev), int(lst.st_ino))
+                            empty = None
+                            try:
+                                empty = len(os.listdir(self.tile_dir)) == 0
+                            except OSError:
+                                empty = None
+                            if (
+                                not _stat.S_ISDIR(lst.st_mode)
+                                or cur != self._tile_dir_identity
+                                or empty is None
+                                or not empty
+                            ):
+                                self._mark_quarantined()
+                            else:
+                                try:
+                                    self.tile_dir.rmdir()
+                                except OSError:
+                                    self._mark_quarantined()
             raise
+
+    # -- windowed writes --------------------------------------------------
+    def _window_close_files(self) -> None:
+        """Close both open windowed file handles (never leave them open).
+
+        Both closes are attempted even if one fails; the primary (first)
+        error is propagated and never masked at cleanup.
+        """
+        close_errors = []
+        if self._im_fh is not None:
+            try:
+                self._im_fh.flush()
+            except Exception as exc:  # noqa: BLE001 - captured, not masked
+                close_errors.append(("images_flush", exc))
+            try:
+                self._im_fh.close()
+            except Exception as exc:  # noqa: BLE001 - captured, not masked
+                close_errors.append(("images_close", exc))
+            self._im_fh = None
+        if self._w_fh is not None:
+            try:
+                self._w_fh.flush()
+            except Exception as exc:  # noqa: BLE001 - captured, not masked
+                close_errors.append(("weights_flush", exc))
+            try:
+                self._w_fh.close()
+            except Exception as exc:  # noqa: BLE001 - captured, not masked
+                close_errors.append(("weights_close", exc))
+            self._w_fh = None
+        self._cur_window = None
+        if close_errors:
+            # Propagate the primary (first) error; do not mask it.
+            raise close_errors[0][1]
+
+    def _rotate_window(self) -> None:
+        """Flush and close both file handles, then reopen for the next window.
+
+        Both handles are closed before reopening: no mapping overlap,
+        even transiently. Flush errors are accumulated and the primary
+        error is propagated. Before reopening, the file identity is
+        verified: a replaced or truncated payload raises
+        :class:`ExternalSpoolCorruptError`.
+        """
+        assert self._im_fh is not None and self._w_fh is not None
+        close_errors = []
+        try:
+            self._im_fh.flush()
+        except Exception as exc:  # noqa: BLE001 - captured, not masked
+            close_errors.append(("images_flush", exc))
+        try:
+            self._w_fh.flush()
+        except Exception as exc:  # noqa: BLE001 - captured, not masked
+            close_errors.append(("weights_flush", exc))
+        try:
+            self._im_fh.close()
+        except Exception as exc:  # noqa: BLE001 - captured, not masked
+            close_errors.append(("images_close", exc))
+        try:
+            self._w_fh.close()
+        except Exception as exc:  # noqa: BLE001 - captured, not masked
+            close_errors.append(("weights_close", exc))
+        self._im_fh = None
+        self._w_fh = None
+        if close_errors:
+            # Propagate the primary (first) error; do not mask it.
+            raise close_errors[0][1]
+        # Verify identity before reopening: refuse if payload was replaced.
+        cur_im = _stable_file_identity(self.images_path)
+        cur_w = _stable_file_identity(self.weights_path)
+        if cur_im is None or cur_w is None:
+            self._mark_quarantined()
+            raise ExternalSpoolCorruptError(
+                "windowed payload file identity became unverifiable before "
+                f"rotation: {self.images_path} / {self.weights_path}"
+            )
+        if cur_im != self._im_identity:
+            self._mark_quarantined()
+            raise ExternalSpoolCorruptError(
+                "windowed images payload was replaced or modified before "
+                f"rotation: {self.images_path}"
+            )
+        if cur_w != self._w_identity:
+            self._mark_quarantined()
+            raise ExternalSpoolCorruptError(
+                "windowed weights payload was replaced or modified before "
+                f"rotation: {self.weights_path}"
+            )
+        # Reopen both verified payloads for the next window.
+        try:
+            self._im_fh = _open_verified(self.images_path, self._im_identity)
+            self._w_fh = _open_verified(self.weights_path, self._w_identity)
+        except ExternalSpoolCorruptError:
+            self._mark_quarantined()
+            raise
+        self._frames_in_window = 0
+
+    def _mark_quarantined(self) -> None:
+        """Mark the spool attempt as quarantined in memory and durably.
+
+        Sets the in-memory quarantine flag on the spool BEFORE any durable
+        marker attempt, then tries to write QUARANTINE_MARKER_NAME. Never
+        deletes anything; best-effort marker write must not mask the primary
+        error. If the marker cannot be written (e.g. ENOSPC), the in-memory
+        flag still prevents cleanup.
+        """
+        self._quarantined = True
+        self.spool._quarantined = True
+        try:
+            _atomic_json(
+                self.spool.attempt_dir / QUARANTINE_MARKER_NAME,
+                {
+                    "schema": "zemosaic-a1-quarantine-v1",
+                    "cell_id": str(self.spool.cell_id),
+                    "attempt_id": str(self.spool.attempt_id),
+                    "reason": "identity_mismatch",
+                    "created_unix_ns": int(time.time_ns()),
+                },
+            )
+        except Exception:  # noqa: BLE001 - marking must not mask primary error
+            pass
+
+    def _verify_identity_before_write(self) -> None:
+        """Verify both payload files still match their creation identity.
+
+        Called before every write_frame and before rotation/reopen. If a file
+        has been replaced or truncated externally, refuse immediately rather
+        than writing into a third-party file. Checks both the path (lstat) and
+        the live file descriptor (fstat) so that patches to builtins.open
+        that redirect the opened descriptor are detected.
+        """
+        if self._im_identity is None or self._w_identity is None:
+            return
+        # Path-level check (lstat, no symlink following).
+        cur_im = _stable_file_identity(self.images_path)
+        cur_w = _stable_file_identity(self.weights_path)
+        if cur_im is None or cur_w is None:
+            self._mark_quarantined()
+            raise ExternalSpoolCorruptError(
+                "windowed payload file identity became unverifiable before "
+                f"write: {self.images_path} / {self.weights_path}"
+            )
+        if cur_im != self._im_identity:
+            self._mark_quarantined()
+            raise ExternalSpoolCorruptError(
+                "windowed images payload was replaced or modified before "
+                f"write: {self.images_path}"
+            )
+        if cur_w != self._w_identity:
+            self._mark_quarantined()
+            raise ExternalSpoolCorruptError(
+                "windowed weights payload was replaced or modified before "
+                f"write: {self.weights_path}"
+            )
+        # Live file-descriptor check (fstat on the actually-opened handle).
+        # Detects patches to builtins.open that return a different fd.
+        if self._im_fh is not None:
+            fd_im = _fstat_identity(self._im_fh.fileno())
+            if fd_im is None or fd_im != self._im_identity:
+                self._mark_quarantined()
+                raise ExternalSpoolCorruptError(
+                    f"windowed images fd identity diverged from creation: "
+                    f"{self.images_path}"
+                )
+        if self._w_fh is not None:
+            fd_w = _fstat_identity(self._w_fh.fileno())
+            if fd_w is None or fd_w != self._w_identity:
+                self._mark_quarantined()
+                raise ExternalSpoolCorruptError(
+                    f"windowed weights fd identity diverged from creation: "
+                    f"{self.weights_path}"
+                )
+
+    def write_frame(self, index: int, frame, weights) -> None:
+        """Store ONE prepared frame at its original index using bounded windows.
+
+        Only usable when ``write_window_bytes`` was supplied (windowed mode).
+        Frames are written at their original index via raw offset writes into
+        the pre-created NPY payloads. Before every write, the stable file
+        identity is verified against creation: a replaced or truncated payload
+        raises :class:`ExternalSpoolCorruptError` and nothing is written.
+
+        After ``_max_frames_per_window`` frames have been written since the
+        last open, both file handles are flushed and closed and the payloads
+        are reopened for the next window, so no mapping ever overlaps another,
+        even transiently. No per-frame ``tobytes()`` copy and no per-frame
+        ``fsync()``: data is written directly from the array buffer and
+        flushed after each frame and before closing the handles. Inactive frames
+        (``frame is None``) store NaN images and zero weights.
+
+        Shape is validated exactly (images ``(th, tw, channels)``,
+        weights ``(th, tw)``) before writing. The write counters must match
+        the expected byte count for both images and weights before the index
+        is counted as written; otherwise the error propagates and the tile is
+        not published.
+        """
+        if not self._windowed:
+            raise ExternalSpoolError(
+                "write_frame requires windowed mode (write_window_bytes set)"
+            )
+        if self._closed or self._published:
+            raise ExternalSpoolError("tile write session already closed")
+        # Reject bool or non-int indices silently truncating.
+        if isinstance(index, bool) or not isinstance(index, (int, np.integer)):
+            raise TypeError(
+                f"frame index must be an int, got {type(index).__name__}={index!r}"
+            )
+        i = int(index)
+        n = self._n_frames
+        if i < 0 or i >= n:
+            raise IndexError(
+                f"frame index {i} outside [0, {n}) for windowed write"
+            )
+        if self._written_indices[i]:
+            raise ExternalSpoolError(
+                f"frame index {i} already written (duplicate contribution)"
+            )
+        # Verify identity before writing: refuse if payload was replaced.
+        self._verify_identity_before_write()
+
+        if frame is None:
+            frame_img = np.full(
+                (self.th, self.tw, self._channels), np.nan, dtype=np.float32
+            )
+            frame_w = np.zeros(
+                (self.th, self.tw), dtype=np.float32
+            )
+        else:
+            frame_img = np.ascontiguousarray(frame, dtype=np.float32)
+            frame_w = np.ascontiguousarray(weights, dtype=np.float32)
+            # Exact shape validation before writing.
+            if frame_img.shape != (self.th, self.tw, self._channels):
+                raise ExternalSpoolCorruptError(
+                    f"images shape {frame_img.shape} != expected "
+                    f"({self.th}, {self.tw}, {self._channels}) for frame {i}"
+                )
+            if frame_w.shape != (self.th, self.tw):
+                raise ExternalSpoolCorruptError(
+                    f"weights shape {frame_w.shape} != expected "
+                    f"({self.th}, {self.tw}) for frame {i}"
+                )
+
+        im_offset = self._data_start_images + i * self._frame_bytes_images
+        w_offset = self._data_start_weights + i * self._frame_bytes_weights
+        assert self._im_fh is not None and self._w_fh is not None
+        self._im_fh.seek(im_offset)
+        n_written_im = self._im_fh.write(frame_img.data)
+        self._w_fh.seek(w_offset)
+        n_written_w = self._w_fh.write(frame_w.data)
+        # Verify both write counters match expected byte counts before
+        # counting the index. A short write must not be published.
+        if n_written_im != self._frame_bytes_images:
+            raise ExternalSpoolError(
+                f"short write on images for frame {i}: wrote "
+                f"{n_written_im} B, expected {self._frame_bytes_images} B"
+            )
+        if n_written_w != self._frame_bytes_weights:
+            raise ExternalSpoolError(
+                f"short write on weights for frame {i}: wrote "
+                f"{n_written_w} B, expected {self._frame_bytes_weights} B"
+            )
+        self._im_fh.flush()
+        self._w_fh.flush()
+        self._written_indices[i] = 1
+        self._frames_in_window += 1
+        # Window rotation: close both before opening the next window.
+        if self._frames_in_window >= self._max_frames_per_window:
+            self._rotate_window()
+
+    def _read_npy_header_only(self, path: Path, expected_identity: dict | None = None) -> tuple:
+        """Read only the NPY header (magic + array header 1.0) without mmap.
+
+        Returns ``(shape, dtype, data_offset)``. Never loads the payload stack.
+        Refuses Fortran-order arrays and versions other than 1.0.
+        Opens the file through a verified descriptor (lstat + open + fstat
+        identity check) so a substituted third-party file cannot be read.
+        """
+        fh = _open_verified(path, expected_identity)
+        try:
+            version = np_format.read_magic(fh)
+            if version != (1, 0):
+                raise ExternalSpoolCorruptError(
+                    f"unsupported NPY version {version} for {path}"
+                )
+            shape, fortran_order, dtype = np_format.read_array_header_1_0(fh)
+            if bool(fortran_order):
+                raise ExternalSpoolCorruptError(
+                    f"Fortran-order NPY refused for {path}"
+                )
+            data_offset = int(fh.tell())
+        finally:
+            fh.close()
+        return tuple(int(s) for s in shape), np.dtype(dtype), data_offset
+
+    def _windowed_publish_files(self) -> TileSpool:
+        """Publish a windowed tile: integrity checks, close both, return handle.
+
+        Before publication:
+        * every one of the N frame indices must have been written exactly once
+          (None/inactive frames included as NaN/zero contributions);
+        * both payload files still match their creation identity (no
+          replacement/truncation between creation and publication);
+        * both NPY files exist at their full expected size;
+        * both NPY headers (read header-only, no mmap, no full-stack load)
+          match the expected shape/dtype/offset.
+        Both file handles are flushed and closed before the handle is returned;
+        no mapping overlaps publication. On any failure, both closes are
+        attempted, nothing is added to ``_tiles``, and the primary error
+        propagates.
+        """
+        n = self._n_frames
+        expected_images_bytes = (
+            self._data_start_images + n * self._frame_bytes_images
+        )
+        expected_weights_bytes = (
+            self._data_start_weights + n * self._frame_bytes_weights
+        )
+
+        # Completeness: every index must have been written exactly once.
+        if int(sum(self._written_indices)) != n:
+            missing = [i for i in range(n) if not self._written_indices[i]]
+            raise ExternalSpoolError(
+                f"windowed tile publish: {len(missing)} unwritten frame "
+                f"index(es) {missing[:8]}{'...' if len(missing) > 8 else ''}"
+            )
+
+        # Verify identity before publishing: refuse if payload was replaced.
+        cur_im = _stable_file_identity(self.images_path)
+        cur_w = _stable_file_identity(self.weights_path)
+        if cur_im is None or cur_w is None:
+            self._mark_quarantined()
+            raise ExternalSpoolCorruptError(
+                "windowed payload file identity became unverifiable before "
+                f"publish: {self.images_path} / {self.weights_path}"
+            )
+        if cur_im != self._im_identity:
+            self._mark_quarantined()
+            raise ExternalSpoolCorruptError(
+                "windowed images payload was replaced or modified before "
+                f"publish: {self.images_path}"
+            )
+        if cur_w != self._w_identity:
+            self._mark_quarantined()
+            raise ExternalSpoolCorruptError(
+                "windowed weights payload was replaced or modified before "
+                f"publish: {self.weights_path}"
+            )
+
+        # Live file-descriptor check before publishing: detects patches to
+        # builtins.open that redirected the opened descriptor.
+        if self._im_fh is not None:
+            fd_im = _fstat_identity(self._im_fh.fileno())
+            if fd_im is None or fd_im != self._im_identity:
+                self._mark_quarantined()
+                raise ExternalSpoolCorruptError(
+                    f"windowed images fd identity diverged before publish: "
+                    f"{self.images_path}"
+                )
+        if self._w_fh is not None:
+            fd_w = _fstat_identity(self._w_fh.fileno())
+            if fd_w is None or fd_w != self._w_identity:
+                self._mark_quarantined()
+                raise ExternalSpoolCorruptError(
+                    f"windowed weights fd identity diverged before publish: "
+                    f"{self.weights_path}"
+                )
+
+        # Verify both payload files exist at full size before closing.
+        images_path = self.images_path
+        weights_path = self.weights_path
+        for path, expected in (
+            (images_path, expected_images_bytes),
+            (weights_path, expected_weights_bytes),
+        ):
+            if not path.exists():
+                raise ExternalSpoolError(
+                    f"windowed tile publish: missing payload file {path}"
+                )
+            actual = int(path.stat().st_size)
+            if actual != expected:
+                raise ExternalSpoolError(
+                    f"windowed tile publish: {path.name} size {actual} B "
+                    f"!= expected {expected} B"
+                )
+
+        # Flush both files; capture errors but still attempt both closes.
+        close_errors = []
+        assert self._im_fh is not None and self._w_fh is not None
+        try:
+            self._im_fh.flush()
+        except Exception as exc:  # noqa: BLE001 - captured, not masked
+            close_errors.append(("images_flush", exc))
+        try:
+            self._w_fh.flush()
+        except Exception as exc:  # noqa: BLE001 - captured, not masked
+            close_errors.append(("weights_flush", exc))
+        try:
+            self._im_fh.close()
+        except Exception as exc:  # noqa: BLE001 - captured, not masked
+            close_errors.append(("images_close", exc))
+        try:
+            self._w_fh.close()
+        except Exception as exc:  # noqa: BLE001 - captured, not masked
+            close_errors.append(("weights_close", exc))
+        self._im_fh = None
+        self._w_fh = None
+        if close_errors:
+            # Propagate the primary (first) error; never mask it at cleanup.
+            raise close_errors[0][1]
+
+        # Validate NPY headers are readable and consistent (header-only read,
+        # no mmap, no full-stack payload load). Open through verified
+        # descriptors so a substituted third-party file cannot be read, and
+        # re-verify path identity after reading both headers before publish.
+        try:
+            im_shape, im_dtype, im_offset = self._read_npy_header_only(
+                images_path, self._im_identity
+            )
+            w_shape, w_dtype, w_offset = self._read_npy_header_only(
+                weights_path, self._w_identity
+            )
+        except Exception as exc:  # noqa: BLE001 - typed below
+            self._mark_quarantined()
+            raise ExternalSpoolCorruptError(
+                f"windowed tile publish: cannot read NPY header: {exc}"
+            ) from exc
+        # Re-verify path identity after reading both headers: a file substituted
+        # between the two reads must not be published.
+        cur_im = _stable_file_identity(images_path)
+        cur_w = _stable_file_identity(weights_path)
+        if cur_im is None or cur_w is None:
+            self._mark_quarantined()
+            raise ExternalSpoolCorruptError(
+                "windowed payload file identity became unverifiable before "
+                f"publish: {images_path} / {weights_path}"
+            )
+        if cur_im != self._im_identity:
+            self._mark_quarantined()
+            raise ExternalSpoolCorruptError(
+                "windowed images payload was replaced before publish: "
+                f"{images_path}"
+            )
+        if cur_w != self._w_identity:
+            self._mark_quarantined()
+            raise ExternalSpoolCorruptError(
+                "windowed weights payload was replaced before publish: "
+                f"{weights_path}"
+            )
+        if tuple(im_shape) != (n, self.th, self.tw, self._channels):
+            raise ExternalSpoolCorruptError(
+                f"windowed tile publish: images shape "
+                f"{tuple(im_shape)} != expected "
+                f"({n}, {self.th}, {self.tw}, {self._channels})"
+            )
+        if im_dtype != np.dtype(np.float32):
+            raise ExternalSpoolCorruptError(
+                f"windowed tile publish: images dtype {im_dtype} "
+                f"!= float32"
+            )
+        if im_offset != self._data_start_images:
+            raise ExternalSpoolCorruptError(
+                f"windowed tile publish: images data offset {im_offset} "
+                f"!= expected {self._data_start_images}"
+            )
+        if tuple(w_shape) != (n, self.th, self.tw):
+            raise ExternalSpoolCorruptError(
+                f"windowed tile publish: weights shape "
+                f"{tuple(w_shape)} != expected "
+                f"({n}, {self.th}, {self.tw})"
+            )
+        if w_dtype != np.dtype(np.float32):
+            raise ExternalSpoolCorruptError(
+                f"windowed tile publish: weights dtype {w_dtype} "
+                f"!= float32"
+            )
+        if w_offset != self._data_start_weights:
+            raise ExternalSpoolCorruptError(
+                f"windowed tile publish: weights data offset {w_offset} "
+                f"!= expected {self._data_start_weights}"
+            )
+
+        handle = TileSpool(
+            y0=self.y0, y1=self.y1, x0=self.x0, x1=self.x1,
+            ey0=self.ey0, ey1=self.ey1, ex0=self.ex0, ex1=self.ex1,
+            th=self.th, tw=self.tw,
+            images_path=str(images_path),
+            weights_path=str(weights_path),
+            images_shape=(n, self.th, self.tw, self.channels),
+            weights_shape=(n, self.th, self.tw),
+            images_bytes=int(images_path.stat().st_size),
+            weights_bytes=int(weights_path.stat().st_size),
+        )
+        self._closed = True
+        self._published = True
+        self.spool._tiles.append(handle)
+        return handle
 
     @property
     def n_frames(self) -> int:
@@ -1160,6 +1971,8 @@ class TileWriteSession:
     def publish(self) -> TileSpool:
         if self._published or self._closed:
             raise ExternalSpoolError("tile write session already closed")
+        if self._windowed:
+            return self._windowed_publish_files()
         images, weights = self.images, self.weights
         try:
             images.flush()
@@ -1195,12 +2008,39 @@ class TileWriteSession:
         Idempotent and STILL effective after a FAILED publish(): the session is
         only marked closed on real success, and the mappings are closed before
         ``rmtree`` so a Windows proxy sees no open handle.
+        When the attempt is quarantined (identity mismatch detected), the tile
+        directory is NOT removed: the suspect files must be preserved.
+        Before any deletion, the W1 ownership guard verifies each payload is
+        still the verified regular file created at initialization.
         """
         if self._published:
             raise ExternalSpoolError("cannot abort a published tile")
         if getattr(self, "_aborted", False):
             return
         self._aborted = True
+        if self._windowed:
+            self._window_close_files()
+            # W1 guard before deleting: scan the tile dir for unexpected
+            # files or identity mismatches; never remove a suspect payload.
+            if not self._quarantined:
+                if not self.spool._scan_owned_tile_dir(self.tile_dir):
+                    # Suspect content: quarantine and preserve the tile dir.
+                    self._mark_quarantined()
+                    self._closed = True
+                    return
+                shutil.rmtree(self.tile_dir, ignore_errors=True)
+                # Only unregister if the directory was actually removed
+                # (proven absence via lstat). If it still exists (e.g. files
+                # could not be unlinked), keep registered so cleanup can handle
+                # it rather than treating it as an intruder.
+                try:
+                    os.lstat(self.tile_dir)
+                except FileNotFoundError:
+                    self.spool._unregister_tile(self.tile_dir)
+                except OSError:
+                    pass
+            self._closed = True
+            return
         images, weights = self.images, self.weights
         self.images = self.weights = None
         self._release_mapping(images)
@@ -1216,7 +2056,11 @@ class TileWriteSession:
         and the provider set is quarantined, so deleting anything it may still
         touch would be a use-after-free.
         """
-        if self._closed and self.images is None and self.weights is None:
+        if self._closed:
+            return
+        if self._windowed:
+            self._window_close_files()
+            self._closed = True
             return
         images, weights = self.images, self.weights
         self.images = self.weights = None
@@ -1271,6 +2115,24 @@ class ExternalSpool:
         self._finalized = False
         self._cleaned = False
         self.state = SPOOL_STATE_WRITING
+        # W1 ownership invariant: registry of successfully created windowed
+        # payloads with their fstat identities (dev/ino/size), plus an
+        # in-memory quarantine flag set BEFORE any durable marker attempt.
+        self._windowed_payloads: dict[str, tuple[dict, Path]] = {}
+        # Tile directories created by this spool (owned tile dirs). Tracked
+        # so that cleanup/abort/discard can verify content before deletion.
+        self._owned_tile_dirs: set[str] = set()
+        self._quarantined = False
+        # True once this attempt has used W1 (windowed writes). Legacy pure
+        # spools never set this and keep the historical cleanup behavior.
+        self._used_w1 = False
+        # W1 metadata ownership proofs: small scoped proofs (dev/ino/size +
+        # content sha256) captured from the trusted creation/write of each
+        # attempt metadata file (ATTEMPT, phases.log, manifest.json). Cleanup
+        # verifies these proofs instead of trusting the path, so
+        # replaced/unowned/altered metadata is refused even for same-size edits
+        # or byte-identical replacements.
+        self._metadata_proofs: dict[str, dict] = {}
 
         cell_dir = _confined_child(self.root, self.cell_id)
         self.cell_dir = cell_dir
@@ -1278,7 +2140,7 @@ class ExternalSpool:
             for _sibling in cell_dir.iterdir():
                 if (
                     _sibling.is_dir()
-                    and (_sibling / QUARANTINE_MARKER_NAME).exists()
+                    and _marker_present(_sibling / QUARANTINE_MARKER_NAME)
                 ):
                     raise ExternalSpoolLiveOwnerError(
                         "refusing to create/retry a cell spool attempt while "
@@ -1317,6 +2179,7 @@ class ExternalSpool:
             "owner_record": self.owner_record,
         }
         _atomic_json(attempt_dir / SPOOL_OWNER_NAME, marker)
+        self._record_metadata_proof(self.attempt_dir / SPOOL_OWNER_NAME)
 
     # -- transactional state -------------------------------------------------
     def mark_state(self, state: str) -> dict:
@@ -1325,6 +2188,16 @@ class ExternalSpool:
         if self._cleaned:
             raise ExternalSpoolStaleError("spool already cleaned")
         marker_path = self.attempt_dir / SPOOL_OWNER_NAME
+        # Verify the trusted previous proof BEFORE mutating the marker: an
+        # unowned or replaced ATTEMPT (even a byte-identical copy on a new
+        # inode) must be refused and quarantined, never silently overwritten.
+        if not self._verify_metadata_proof(marker_path):
+            self._quarantine_and_raise(
+                ExternalSpoolLiveOwnerError(
+                    f"refusing to update attempt marker: ownership proof failed "
+                    f"(replaced or unowned): {marker_path}"
+                )
+            )
         try:
             marker = json.loads(marker_path.read_text(encoding="utf-8"))
         except Exception as exc:  # noqa: BLE001
@@ -1334,6 +2207,10 @@ class ExternalSpool:
         marker["state"] = str(state)
         marker["updated_unix_ns"] = int(time.time_ns())
         _atomic_json(marker_path, marker)
+        # Legitimate rewrite of the attempt marker: refresh the ownership proof
+        # so a later cleanup sees the current, producer-authored file instead of
+        # refusing a real legitimate update.
+        self._record_metadata_proof(marker_path)
         self.state = str(state)
         return marker
 
@@ -1357,6 +2234,25 @@ class ExternalSpool:
     ) -> dict:
         if self._cleaned:
             raise ExternalSpoolStaleError("spool already cleaned")
+        manifest_path = self.manifest_path
+        # Verify the trusted previous proof BEFORE mutating: never clobber an
+        # unowned, replaced, symlinked or uninspectable manifest. Only
+        # confirmed absence (lstat FileNotFoundError) permits first creation;
+        # a present path (regular file, or a symlink — even dangling) must
+        # already be owned by this trusted producer, and inspection
+        # uncertainty fails closed. Path.exists() is deliberately not used: it
+        # follows symlinks and reports a dangling link as absent.
+        mp = _path_presence(manifest_path)
+        if mp != "absent" and (
+            mp == "error" or not self._verify_metadata_proof(manifest_path)
+        ):
+            self._quarantine_and_raise(
+                ExternalSpoolLiveOwnerError(
+                    f"refusing to write manifest: ownership proof failed "
+                    f"(replaced, unowned, symlinked or uninspectable): "
+                    f"{manifest_path}"
+                )
+            )
         tiles = [t.to_dict() for t in self._tiles]
         manifest = {
             "schema": SPOOL_SCHEMA,
@@ -1387,7 +2283,8 @@ class ExternalSpool:
             ),
         }
         manifest["manifest_sha256"] = _manifest_hash(manifest)
-        _atomic_json(self.manifest_path, manifest)
+        _atomic_json(manifest_path, manifest)
+        self._record_metadata_proof(manifest_path)
         self._finalized = True
         return manifest
 
@@ -1419,20 +2316,332 @@ class ExternalSpool:
             )
         return manifest
 
+    def _guard_windowed(self, path: Path, expected_identity: dict | None = None) -> None:
+        """Common W1 ownership guard: refuse if path is not a verified regular file.
+
+        Checks lstat (no symlink), stat.S_ISREG, and dev/ino/size against the
+        creation identity when supplied. On any mismatch sets the in-memory
+        quarantine flag and raises ExternalSpoolCorruptError.
+        """
+        try:
+            lst = os.lstat(path)
+        except Exception:
+            self._quarantined = True
+            raise ExternalSpoolCorruptError(
+                f"windowed payload path unverifiable (lstat): {path}"
+            )
+        import stat as _stat
+        if not _stat.S_ISREG(lst.st_mode):
+            self._quarantined = True
+            raise ExternalSpoolCorruptError(
+                f"windowed payload is not a regular file (symlink or special): {path}"
+            )
+        identity = {
+            "dev": int(lst.st_dev),
+            "ino": int(lst.st_ino),
+            "size": int(lst.st_size),
+        }
+        if expected_identity is not None and identity != expected_identity:
+            self._quarantined = True
+            raise ExternalSpoolCorruptError(
+                f"windowed payload identity diverged from creation: {path}"
+            )
+
+    def register_windowed_payload(self, path: Path, identity: dict) -> None:
+        """Register a successfully created windowed payload with its identity.
+
+        The spool owns this registry so that any later deletion (abort,
+        discard_tile, cleanup, constructor failure) is guarded against
+        third-party substitution. Also records the owning tile directory.
+        """
+        self._windowed_payloads[str(path)] = (dict(identity), path)
+        try:
+            self._owned_tile_dirs.add(str(Path(path).parent))
+        except Exception:
+            pass
+
+    def _record_metadata_proof(self, path: Path) -> None:
+        """Best-effort ownership proof for one attempt metadata file.
+
+        Binds dev/ino/size plus content sha256 captured from a trusted
+        producer write (attempt marker, phases.log, manifest.json). The proof
+        is intentionally small and scoped to this spool attempt; cleanup
+        compares against it instead of trusting the path, which detects atomic
+        replacement (different inode), truncation (different size) and same-size
+        in-place edits (different content hash).
+        """
+        try:
+            lst = os.lstat(path)
+        except Exception:
+            return
+        import stat as _stat
+        if not _stat.S_ISREG(lst.st_mode):
+            return
+        try:
+            raw = path.read_bytes()
+        except Exception:
+            return
+        self._metadata_proofs[str(path)] = {
+            "dev": int(lst.st_dev),
+            "ino": int(lst.st_ino),
+            "size": int(lst.st_size),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }
+
+    def _verify_metadata_proof(self, path: Path) -> bool:
+        """Verify one metadata file against its trusted creation proof.
+
+        Returns False when the file is uninspectable, not a regular file
+        (symlink/special), unowned (no trusted proof recorded), replaced
+        (dev/ino mismatch), resized (size mismatch) or altered in place at the
+        same size (content sha256 mismatch).
+        """
+        proof = self._metadata_proofs.get(str(path))
+        if proof is None:
+            return False
+        try:
+            lst = os.lstat(path)
+        except Exception:
+            return False
+        import stat as _stat
+        if not _stat.S_ISREG(lst.st_mode):
+            return False
+        if (
+            int(lst.st_dev),
+            int(lst.st_ino),
+            int(lst.st_size),
+        ) != (int(proof["dev"]), int(proof["ino"]), int(proof["size"])):
+            return False
+        try:
+            if hashlib.sha256(path.read_bytes()).hexdigest() != proof["sha256"]:
+                return False
+        except Exception:
+            return False
+        return True
+
+    def _scan_owned_tile_dir(self, tile_dir: Path) -> bool:
+        """Scan one owned tile dir for unexpected files or identity mismatches.
+
+        Returns True if the tile dir is clean (only verified payloads present),
+        False if any suspect content was found (in which case the spool is
+        quarantined and the dir must be preserved).
+        """
+        import stat as _stat
+        try:
+            entries = sorted(tile_dir.iterdir())
+        except Exception:
+            # Cannot inspect the directory: never treat as clean. Quarantine
+            # and preserve so no third-party file is silently deleted.
+            self._quarantined = True
+            return False
+        for entry in entries:
+            name = entry.name
+            if name in (IMAGES_NAME, WEIGHTS_NAME):
+                reg = self._windowed_payloads.get(str(entry))
+                if reg is None:
+                    # Payload exists but was never registered: suspect.
+                    self._quarantined = True
+                    return False
+                expected = reg[0]
+                try:
+                    lst = os.lstat(entry)
+                except Exception:
+                    self._quarantined = True
+                    return False
+                if not _stat.S_ISREG(lst.st_mode):
+                    self._quarantined = True
+                    return False
+                identity = {
+                    "dev": int(lst.st_dev),
+                    "ino": int(lst.st_ino),
+                    "size": int(lst.st_size),
+                }
+                if identity != expected:
+                    self._quarantined = True
+                    return False
+            else:
+                # Any file that is not one of our two payloads is suspect.
+                self._quarantined = True
+                return False
+        return True
+
+    def _scan_attempt_root(self, target: Path) -> None:
+        """Scan the attempt root for unexpected entries before deletion.
+
+        Only legitimate entries may exist:
+        - SPOOL_OWNER_NAME (ATTEMPT) regular file
+        - SPOOL_MANIFEST_NAME (manifest.json) regular file, only if finalized
+        - Registered owned tile directories (verified contents)
+
+        Anything else (unknown file, sub-directory even empty, fake tile,
+        symlink, scan/stat error) causes quarantine and preservation.
+        """
+        import stat as _stat
+
+        try:
+            entries = sorted(target.iterdir())
+        except Exception:
+            self._quarantine_and_raise(
+                ExternalSpoolLiveOwnerError(
+                    f"cannot inspect attempt root {target}: inspection error"
+                )
+            )
+
+        for entry in entries:
+            name = entry.name
+
+            # Legitimate spool metadata files.
+            if name in (SPOOL_OWNER_NAME, PHASE_LOG_NAME):
+                try:
+                    lst = os.lstat(entry)
+                except Exception:
+                    self._quarantine_and_raise(
+                        ExternalSpoolLiveOwnerError(
+                            f"cannot stat root entry {entry}: inspection error"
+                        )
+                    )
+                if not _stat.S_ISREG(lst.st_mode):
+                    self._quarantine_and_raise(
+                        ExternalSpoolLiveOwnerError(
+                            f"root entry {name} is not a regular file"
+                        )
+                    )
+                    # Proof must match the trusted producer write:
+                    # replaced/unowned/altered metadata is refused even for
+                    # same-size edits or byte-identical replacements.
+                if not self._verify_metadata_proof(entry):
+                    self._quarantine_and_raise(
+                        ExternalSpoolLiveOwnerError(
+                            f"root entry {name} failed metadata ownership "
+                            f"proof: {entry}"
+                        )
+                    )
+                continue
+
+            if name == SPOOL_MANIFEST_NAME:
+                if not self._finalized:
+                    self._quarantine_and_raise(
+                        ExternalSpoolLiveOwnerError(
+                            f"manifest present but attempt not finalized: {entry}"
+                        )
+                    )
+                try:
+                    lst = os.lstat(entry)
+                except Exception:
+                    self._quarantine_and_raise(
+                        ExternalSpoolLiveOwnerError(
+                            f"cannot stat root entry {entry}: inspection error"
+                        )
+                    )
+                if not _stat.S_ISREG(lst.st_mode):
+                    self._quarantine_and_raise(
+                        ExternalSpoolLiveOwnerError(
+                            f"root entry {SPOOL_MANIFEST_NAME} is not a regular file"
+                        )
+                    )
+                    # Finalized manifest must match the trusted proof.
+                if not self._verify_metadata_proof(entry):
+                    self._quarantine_and_raise(
+                        ExternalSpoolLiveOwnerError(
+                            f"root entry {SPOOL_MANIFEST_NAME} failed metadata "
+                            f"ownership proof: {entry}"
+                        )
+                    )
+                continue
+
+            # Legitimate registered tile directories. Use lstat (no symlink
+            # following): a symlink here is never ours.
+            if str(entry) in self._owned_tile_dirs:
+                try:
+                    lst = os.lstat(entry)
+                except Exception:
+                    self._quarantine_and_raise(
+                        ExternalSpoolLiveOwnerError(
+                            f"cannot stat tile dir {entry}: inspection error"
+                        )
+                    )
+                if not _stat.S_ISDIR(lst.st_mode):
+                    self._quarantine_and_raise(
+                        ExternalSpoolLiveOwnerError(
+                            f"registered tile dir {entry} is not a directory"
+                        )
+                    )
+                if not self._scan_owned_tile_dir(entry):
+                    # Suspect content found: quarantine and preserve.
+                    self._quarantine_and_raise(
+                        ExternalSpoolLiveOwnerError(
+                            f"refusing to clean spool attempt with suspect tile "
+                            f"content: {entry}"
+                        )
+                    )
+                continue
+
+            # Anything else is suspect.
+            self._quarantine_and_raise(
+                ExternalSpoolLiveOwnerError(
+                    f"unexpected entry in attempt root: {entry}"
+                )
+            )
+
+    def _quarantine_and_raise(self, exc: Exception) -> None:
+        """Central quarantine: memory flag + best-effort durable marker, then raise.
+
+        Single point for all W1 ownership failures so every refusal produces:
+        - in-memory quarantine flag set,
+        - best-effort durable QUARANTINE_MARKER_NAME write,
+        - the original exception raised (never masked by marker write).
+        """
+        self._quarantined = True
+        try:
+            _atomic_json(
+                self.attempt_dir / QUARANTINE_MARKER_NAME,
+                {
+                    "schema": "zemosaic-a1-quarantine-v1",
+                    "cell_id": str(self.cell_id),
+                    "attempt_id": str(self.attempt_id),
+                    "reason": "ownership_mismatch",
+                    "created_unix_ns": int(time.time_ns()),
+                },
+            )
+        except Exception:
+            pass
+        raise exc
+
     def cleanup(self) -> None:
-        """Delete the attempt directory (only inside the resolved root)."""
+        """Delete the attempt directory (only inside the resolved root).
+
+        Refuses when the spool is quarantined (W1 identity mismatch detected):
+        the suspect files must be preserved even if the durable quarantine
+        marker could not be written (e.g. ENOSPC).
+        Before any deletion, scans the attempt root and owned tile dirs for
+        unexpected files or identity mismatches; any suspect content causes
+        quarantine and preservation of the entire attempt directory.
+        """
         if self._cleaned:
             return
+        if self._quarantined:
+            raise ExternalSpoolLiveOwnerError(
+                "refusing to clean a quarantined spool attempt: "
+                f"{self.attempt_dir}"
+            )
         target = self.attempt_dir.resolve(strict=False)
         if self.root not in target.parents:
             raise ExternalSpoolPathError(
                 f"refusing to delete {target}: outside spool root {self.root}"
             )
-        if (target / QUARANTINE_MARKER_NAME).exists():
+        if _marker_present(target / QUARANTINE_MARKER_NAME):
             raise ExternalSpoolLiveOwnerError(
                 "refusing to clean a quarantined attempt whose producer set "
                 f"may still be live: {target}"
             )
+        # Legacy pure spools (never used W1) keep the historical cleanup
+        # behavior: no root inspection, just remove the attempt dir.
+        if not self._used_w1:
+            shutil.rmtree(target, ignore_errors=False)
+            self._cleaned = True
+            return
+        # W1 spool: scan the attempt root (includes owned tile dirs) before deletion.
+        self._scan_attempt_root(target)
         shutil.rmtree(target, ignore_errors=False)
         self._cleaned = True
 
@@ -1455,16 +2664,22 @@ class ExternalSpool:
         return _confined_child(self.attempt_dir, name)
 
     def open_tile_writer(self, y0: int, y1: int, x0: int, x1: int, *,
-                         halo_px: int, n_frames=None, channels=None):
+                         halo_px: int, n_frames=None, channels=None,
+                         write_window_bytes=None):
         """Open ONE tile payload for writing (shared by legacy and pipeline).
 
         The authoritative tile geometry, paths, memmap shapes/dtypes and the
         stale-directory refusal live here exactly once. The caller owns the
         returned :class:`TileWriteSession` and must publish or abort it.
+
+        When ``write_window_bytes`` is set, the tile payload is pre-created at
+        full size with a NumPy NPY header and NO integral mapping; frames are
+        stored window by window via :meth:`TileWriteSession.write_frame`.
         """
         return TileWriteSession(
             spool=self, y0=y0, y1=y1, x0=x0, x1=x1, halo_px=halo_px,
             n_frames=n_frames, channels=channels,
+            write_window_bytes=write_window_bytes,
         )
 
     def write_tile(
@@ -1481,13 +2696,22 @@ class ExternalSpool:
         taper_floor: float,
         halo_px: int,
         progress_callback=None,
+        write_window_bytes=None,
     ) -> TileSpool:
-        """Prepare and spool ONE extended tile, frame by frame, exactly as RAM."""
+        """Prepare and spool ONE extended tile, frame by frame, exactly as RAM.
+
+        When ``write_window_bytes`` is set, frames are stored through bounded
+        windows (at most ``max_frames_per_window`` per window) with no integral
+        mapping ever resident; both NPY files are closed before any window
+        change or publication, so no mapping overlaps another even
+        transiently.
+        """
         n = int(p1.n_frames)
         try:
             session = self.open_tile_writer(
                 y0, y1, x0, x1, halo_px=halo_px,
                 n_frames=n, channels=int(p1.channels),
+                write_window_bytes=write_window_bytes,
             )
         except OSError as exc:
             # The payload files themselves could not be created (disk full /
@@ -1496,6 +2720,30 @@ class ExternalSpool:
                 f"failed to write tile spool {self._tile_dir(y0, x0)}: {exc}"
             ) from exc
         try:
+            if session._windowed:
+                # Windowed writes: store each frame through write_frame(),
+                # which bounds resident memory per window and closes both
+                # file handles before changing windows / publishing.
+                for i in range(n):
+                    frame, wrow = prepare_external_frame(
+                        provider, p1, i,
+                        session.ey0, session.ey1, session.ex0, session.ex1,
+                        taper_kind=taper_kind, taper_px=taper_px,
+                        taper_floor=taper_floor,
+                    )
+                    session.write_frame(i, frame, wrow)
+                    if progress_callback is not None:
+                        try:
+                            progress_callback({
+                                "phase": "write",
+                                "frame_current": int(i + 1),
+                                "frame_total": int(n),
+                                "frame_prepared": int(i + 1),
+                                "producers_effective": 1,
+                            })
+                        except Exception:  # noqa: BLE001 - telemetry never fails
+                            pass
+                return session.publish()
             images = session.images
             weights = session.weights
             for i in range(n):
@@ -1557,7 +2805,165 @@ class ExternalSpool:
             raise ExternalSpoolPathError(
                 f"refusing to delete tile outside the attempt dir: {tile_dir}"
             )
+        # W1 path selected by persistent flag (not by registry emptiness):
+        # legacy pure spools keep the historical idempotent rmtree behavior.
+        if not self._used_w1:
+            shutil.rmtree(tile_dir, ignore_errors=True)
+            return
+        # W1 ownership guard: if this tile dir is not registered as an owned
+        # payload, it no longer belongs to us (e.g. recreated after a prior
+        # discard, or symlink). Proven absence is a no-op; anything else is
+        # fail-closed (quarantine).
+        tile_dir_str = str(tile_dir)
+        if tile_dir_str not in self._owned_tile_dirs:
+            try:
+                lst = os.lstat(tile_dir)
+            except FileNotFoundError:
+                # Directory already removed (e.g. by a prior discard): no-op.
+                return
+            except Exception:
+                self._quarantined = True
+                try:
+                    _atomic_json(
+                        self.attempt_dir / QUARANTINE_MARKER_NAME,
+                        {
+                            "schema": "zemosaic-a1-quarantine-v1",
+                            "cell_id": str(self.cell_id),
+                            "attempt_id": str(self.attempt_id),
+                            "reason": "ownership_mismatch",
+                            "created_unix_ns": int(time.time_ns()),
+                        },
+                    )
+                except Exception:
+                    pass
+                raise ExternalSpoolLiveOwnerError(
+                    f"cannot stat tile dir {tile_dir}: inspection error"
+                )
+            import stat as _stat
+            if not _stat.S_ISDIR(lst.st_mode):
+                self._quarantined = True
+                try:
+                    _atomic_json(
+                        self.attempt_dir / QUARANTINE_MARKER_NAME,
+                        {
+                            "schema": "zemosaic-a1-quarantine-v1",
+                            "cell_id": str(self.cell_id),
+                            "attempt_id": str(self.attempt_id),
+                            "reason": "ownership_mismatch",
+                            "created_unix_ns": int(time.time_ns()),
+                        },
+                    )
+                except Exception:
+                    pass
+                raise ExternalSpoolLiveOwnerError(
+                    f"tile dir {tile_dir} is not a directory"
+                )
+            # Path exists but is not registered as an owned payload: suspect.
+            self._quarantined = True
+            try:
+                _atomic_json(
+                    self.attempt_dir / QUARANTINE_MARKER_NAME,
+                    {
+                        "schema": "zemosaic-a1-quarantine-v1",
+                        "cell_id": str(self.cell_id),
+                        "attempt_id": str(self.attempt_id),
+                        "reason": "ownership_mismatch",
+                        "created_unix_ns": int(time.time_ns()),
+                    },
+                )
+            except Exception:
+                pass
+            return
+        # W1 ownership guard: before scanning, check the tile dir actually
+        # exists via lstat. Proven absence (FileNotFoundError) is a no-op;
+        # any other inspection error is fail-closed (quarantine).
+        try:
+            lst = os.lstat(tile_dir)
+        except FileNotFoundError:
+            # Directory already removed (e.g. by a prior discard): no-op.
+            self._unregister_tile(tile_dir)
+            return
+        except Exception:
+            self._quarantined = True
+            try:
+                _atomic_json(
+                    self.attempt_dir / QUARANTINE_MARKER_NAME,
+                    {
+                        "schema": "zemosaic-a1-quarantine-v1",
+                        "cell_id": str(self.cell_id),
+                        "attempt_id": str(self.attempt_id),
+                        "reason": "ownership_mismatch",
+                        "created_unix_ns": int(time.time_ns()),
+                    },
+                )
+            except Exception:
+                pass
+            raise ExternalSpoolLiveOwnerError(
+                f"cannot stat tile dir {tile_dir}: inspection error"
+            )
+        import stat as _stat
+        if not _stat.S_ISDIR(lst.st_mode):
+            self._quarantined = True
+            try:
+                _atomic_json(
+                    self.attempt_dir / QUARANTINE_MARKER_NAME,
+                    {
+                        "schema": "zemosaic-a1-quarantine-v1",
+                        "cell_id": str(self.cell_id),
+                        "attempt_id": str(self.attempt_id),
+                        "reason": "ownership_mismatch",
+                        "created_unix_ns": int(time.time_ns()),
+                    },
+                )
+            except Exception:
+                pass
+            raise ExternalSpoolLiveOwnerError(
+                f"tile dir {tile_dir} is not a directory"
+            )
+        # W1 ownership guard: scan the tile dir for unexpected files or
+        # identity mismatches before deleting.
+        if not self._scan_owned_tile_dir(tile_dir):
+            # Suspect content: mark quarantined and preserve the tile dir.
+            self._quarantined = True
+            try:
+                _atomic_json(
+                    self.attempt_dir / QUARANTINE_MARKER_NAME,
+                    {
+                        "schema": "zemosaic-a1-quarantine-v1",
+                        "cell_id": str(self.cell_id),
+                        "attempt_id": str(self.attempt_id),
+                        "reason": "ownership_mismatch",
+                        "created_unix_ns": int(time.time_ns()),
+                    },
+                )
+            except Exception:
+                pass
+            return
         shutil.rmtree(tile_dir, ignore_errors=True)
+        # Only unregister if the directory was actually removed (proven
+        # absence via lstat). If it still exists (e.g. files could not be
+        # unlinked), keep registered so cleanup can handle it rather than
+        # treating it as an intruder.
+        try:
+            os.lstat(tile_dir)
+        except FileNotFoundError:
+            self._unregister_tile(tile_dir)
+        except OSError:
+            pass
+
+    def _unregister_tile(self, tile_dir: Path) -> None:
+        """Unregister a tile dir and its two payloads from W1 registries.
+
+        Called only after successful removal (rmtree) or proven absence.
+        Never masks errors: if unregistration fails, the registries keep
+        their previous state so the tile remains protected.
+        """
+        tile_dir_str = str(tile_dir)
+        self._owned_tile_dirs.discard(tile_dir_str)
+        images_path = str(tile_dir / IMAGES_NAME)
+        weights_path = str(tile_dir / WEIGHTS_NAME)
+        self._windowed_payloads.pop(images_path, None)
+        self._windowed_payloads.pop(weights_path, None)
 
 
 def validate_tile(handle: TileSpool) -> None:
@@ -3762,6 +5168,110 @@ def _close_readonly_memmaps(*arrays) -> int:
     return failures
 
 
+def _fstat_identity(fd) -> dict | None:
+    """Bounded file identity from an open file descriptor (dev/ino/size).
+
+    Captured via os.fstat() on the live handle: this is the identity of the
+    file actually opened, not derived a posteriori from a path that may have
+    been replaced between open and stat.
+    """
+    try:
+        st = os.fstat(int(fd))
+        identity = {
+            "dev": int(st.st_dev),
+            "ino": int(st.st_ino),
+            "size": int(st.st_size),
+        }
+    except Exception:  # noqa: BLE001 - absent identity never invents values
+        return None
+    if int(identity["ino"]) <= 0 or int(identity["size"]) <= 0:
+        return None
+    return identity
+
+
+def _open_verified(path, expected_identity):
+    """Open one payload file with identity verification.
+
+    Uses ``open(path, "r+b")`` so that patches to ``builtins.open`` (e.g. in
+    tests that redirect the opened file descriptor) are intercepted. After
+    opening, the live file descriptor identity (``os.fstat``) is compared
+    against ``expected_identity`` (dev/ino/size), and the path itself is
+    checked with ``os.lstat`` (regular file, not a symlink). On any mismatch
+    the attempt is quarantined and :class:`ExternalSpoolCorruptError` is raised.
+    """
+    import stat as _stat
+    try:
+        lst = os.lstat(path)
+    except Exception:
+        raise ExternalSpoolCorruptError(
+            f"windowed payload path unverifiable (lstat): {path}"
+        )
+    if not _stat.S_ISREG(lst.st_mode):
+        raise ExternalSpoolCorruptError(
+            f"windowed payload is not a regular file (symlink or special): {path}"
+        )
+    path_identity = {
+        "dev": int(lst.st_dev),
+        "ino": int(lst.st_ino),
+        "size": int(lst.st_size),
+    }
+    fh = open(path, "r+b")
+    try:
+        fd_identity = _fstat_identity(fh.fileno())
+    except Exception:
+        fh.close()
+        raise
+    if fd_identity is None:
+        fh.close()
+        raise ExternalSpoolCorruptError(
+            f"windowed payload fd identity unverifiable: {path}"
+        )
+    if expected_identity is not None and fd_identity != expected_identity:
+        fh.close()
+        raise ExternalSpoolCorruptError(
+            f"windowed payload fd identity diverged from creation: {path}"
+        )
+    if expected_identity is not None and path_identity != expected_identity:
+        fh.close()
+        raise ExternalSpoolCorruptError(
+            f"windowed payload path identity diverged from creation: {path}"
+        )
+    return fh
+
+
+def _npy_create_full_file(path, shape, dtype):
+    """Create one NPY payload file at full size with NO integral mapping.
+
+    The file is created exclusively (``xb`` mode): if a payload already exists
+    at the path, creation fails instead of silently truncating or replacing a
+    third-party file. The header is written by NumPy's own
+    :func:`numpy.lib.format.write_array_header_1_0` (no hand-rolled NPY header
+    and no ``mmap.PAGESIZE`` alignment constant). The file is then extended to
+    the full payload size by truncation only, so the array contents are never
+    materialised and no mapping exists at initialisation.
+
+    Returns ``(data_start, identity)`` where ``identity`` is the bounded
+    file identity captured via os.fstat(fh.fileno()) AFTER truncate+flush
+    and BEFORE closing the ``xb`` handle -- never derived a posteriori from
+    a path that may have been replaced between creation and opening.
+    """
+    dtype = np.dtype(dtype)
+    header = {
+        "descr": dtype.str,
+        "fortran_order": False,
+        "shape": tuple(int(s) for s in shape),
+    }
+    with open(path, "xb") as fh:
+        np_format.write_array_header_1_0(fh, header)
+        data_start = int(fh.tell())
+        nbytes = int(np.prod(shape)) * int(dtype.itemsize)
+        fh.truncate(data_start + nbytes)
+        fh.flush()
+        os.fsync(fh.fileno())
+        identity = _fstat_identity(fh.fileno())
+    return data_start, identity
+
+
 def _memmap_file_identity(path):
     """Bounded stat identity for one spool file, or ``None`` if unverifiable.
 
@@ -3787,6 +5297,77 @@ def _memmap_file_identity(path):
     if int(identity["ino"]) <= 0 or int(identity["size"]) <= 0:
         return None
     return identity
+
+
+def _file_identity(path) -> dict | None:
+    """Bounded stat identity for one file (dev/ino/size/mtime_ns/ctime_ns).
+
+    Same bounded contract as :func:`_memmap_file_identity`: returns ``None``
+    when the platform cannot verify the identity. Callers must refuse to
+    proceed when identity cannot be proven.
+    """
+    return _memmap_file_identity(path)
+
+
+def _stable_file_identity(path) -> dict | None:
+    """Stable file identity for windowed writes (dev/ino/size only).
+
+    Uses os.lstat() (never follows symlinks) and requires the path to be a
+    regular file (stat.S_ISREG). Excludes mtime_ns and ctime_ns because they
+    naturally change during active writes. Only dev, ino and size are stable
+    across writes to the same file. This is sufficient to detect atomic
+    replacement (different inode) or truncation (different size) between
+    window rotations and publication. A symlink or special file returns None.
+    """
+    import stat as _stat
+    try:
+        st = os.lstat(path)
+    except Exception:  # noqa: BLE001 - absent identity never invents values
+        return None
+    if not _stat.S_ISREG(st.st_mode):
+        return None
+    identity = {
+        "dev": int(st.st_dev),
+        "ino": int(st.st_ino),
+        "size": int(st.st_size),
+    }
+    if int(identity["ino"]) <= 0 or int(identity["size"]) <= 0:
+        return None
+    return identity
+
+
+def _path_presence(path) -> str:
+    """Classify a path as ``"present"``, ``"absent"`` or ``"error"``.
+
+    Uses ``os.lstat`` (never follows symlinks). ``FileNotFoundError`` is the
+    only confirmed absence; any other OSError is an inspection failure
+    (uncertainty), which callers must treat as preserve + quarantine rather
+    than as a confirmed absence to delete.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "error"
+    return "present"
+
+
+def _lstat_dir_identity(path) -> tuple | None:
+    """Return ``(dev, ino)`` of a directory via ``os.lstat`` (never follows
+    symlinks), or ``None`` when the path is not a directory or is
+    uninspectable. Used to bind a tile directory to the one this constructor
+    created, so an empty-directory cleanup on a creation failure can only
+    remove the proven owned directory.
+    """
+    import stat as _stat
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not _stat.S_ISDIR(st.st_mode):
+        return None
+    return (int(st.st_dev), int(st.st_ino))
 
 
 def _extent_memmap_identities(handle):
@@ -3983,6 +5564,7 @@ def run_cell_prepare_once_external(
     memmap_pressure_probe=None,
     memmap_recycle_out: dict | None = None,
     require_gpu_backend: bool | None = None,
+    write_window_bytes: int | None = None,
 ) -> CanonicalStackResult:
     """Prepare each frame ONCE per admitted preparation extent, then reduce
     full-N spatial blocks from that single spooled extent.
@@ -4587,6 +6169,18 @@ def run_cell_prepare_once_external(
 
     def _phase_line(kind: str, label: str, seconds=None) -> None:
         try:
+            # Verify the trusted previous proof BEFORE appending: never follow
+            # a link (even a dangling one) or append to (and thereby bless) a
+            # replaced/unowned phases.log. Path.exists() is deliberately not
+            # used: it follows symlinks and would report a dangling link as
+            # absent, then open(..., "a") would create its target. On
+            # uncertainty the write is skipped — telemetry is nonfatal and an
+            # absent log stays legitimate.
+            pl = _path_presence(_phase_log_path)
+            if pl != "absent" and (
+                pl == "error" or not spool._verify_metadata_proof(_phase_log_path)
+            ):
+                return
             suffix = "" if seconds is None else f" ({float(seconds):.3f}s)"
             with open(_phase_log_path, "a", encoding="utf-8") as f:
                 f.write(
@@ -4594,6 +6188,9 @@ def run_cell_prepare_once_external(
                     f"{kind.upper()}{suffix}\n"
                 )
                 f.flush()
+                # Refresh the proof on each legitimate producer append so
+                # cleanup accepts real updates while refusing tampering.
+                spool._record_metadata_proof(_phase_log_path)
         except Exception:  # noqa: BLE001 - telemetry must never fail a cell
             pass
 
@@ -4895,6 +6492,7 @@ def run_cell_prepare_once_external(
                         taper_kind=taper_kind,
                         taper_px=taper_px,
                         taper_floor=taper_floor,
+                        write_window_bytes=write_window_bytes,
                         halo_px=halo,
                         drain_timeout_s=float(producer_drain_timeout_s),
                         progress_callback=(
@@ -4977,6 +6575,7 @@ def run_cell_prepare_once_external(
                     taper_kind=taper_kind,
                     taper_px=taper_px,
                     taper_floor=taper_floor,
+                    write_window_bytes=write_window_bytes,
                     halo_px=halo,
                     progress_callback=(
                         (lambda fields, _ei=_extent_index: _live({
@@ -5756,7 +7355,21 @@ def run_cell_prepare_once_external(
                 )
             except Exception:  # noqa: BLE001
                 _quarantined = False
-        if _quarantined:
+        _payload_integrity = isinstance(_exc, ExternalPayloadIntegrityError)
+        _marker_persisted = False
+        if _payload_integrity:
+            # Integrity failures preserve the current extent and all completed
+            # checkpoints, but do not imply a failed drain of producer threads.
+            _quarantined = True
+            spool._quarantined = True
+            _producer_runtime["quarantined"] = True
+            _retained_tile_dir = getattr(_exc, "retained_tile_dir", None)
+            _marker_persisted = _try_write_payload_quarantine_marker(
+                spool, _retained_tile_dir
+            )
+            _producer_runtime["quarantine_marker_persisted"] = _marker_persisted
+            _producer_runtime["retained_attempt_dir"] = str(spool.attempt_dir)
+        elif _quarantined:
             _retained_tile_dir = getattr(_exc, "retained_tile_dir", None)
             _producer_runtime["quarantined"] = True
             _producer_runtime["drain_incomplete"] = True
@@ -5779,6 +7392,10 @@ def run_cell_prepare_once_external(
                 prepare_once_out.update({
                     "schema": PREPARE_ONCE_RUNTIME_SCHEMA,
                     "failed": True,
+                    **({
+                        "quarantine_marker_persisted": _marker_persisted,
+                        "retained_attempt_dir": str(spool.attempt_dir),
+                    } if _payload_integrity else {}),
                     "quarantined": bool(_quarantined),
                     "retained_tile_dir": _retained_tile_dir,
                     "failure_type": type(_exc).__name__,
@@ -6239,6 +7856,18 @@ def run_cell_streaming_external(
 
     def _phase_line(kind: str, label: str, seconds=None) -> None:
         try:
+            # Verify the trusted previous proof BEFORE appending: never follow
+            # a link (even a dangling one) or append to (and thereby bless) a
+            # replaced/unowned phases.log. Path.exists() is deliberately not
+            # used: it follows symlinks and would report a dangling link as
+            # absent, then open(..., "a") would create its target. On
+            # uncertainty the write is skipped — telemetry is nonfatal and an
+            # absent log stays legitimate.
+            pl = _path_presence(_phase_log_path)
+            if pl != "absent" and (
+                pl == "error" or not spool._verify_metadata_proof(_phase_log_path)
+            ):
+                return
             suffix = "" if seconds is None else f" ({float(seconds):.3f}s)"
             with open(_phase_log_path, "a", encoding="utf-8") as f:
                 f.write(
@@ -6246,6 +7875,9 @@ def run_cell_streaming_external(
                     f"{kind.upper()}{suffix}\n"
                 )
                 f.flush()
+                # Refresh the proof on each legitimate producer append so
+                # cleanup accepts real updates while refusing tampering.
+                spool._record_metadata_proof(_phase_log_path)
         except Exception:  # noqa: BLE001 - telemetry must never fail a cell
             pass
 

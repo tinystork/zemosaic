@@ -1046,6 +1046,7 @@ def write_tile_two_producers(
     drain_timeout_s: float = 5.0,
     progress_callback=None,
     cancel_event=None,
+    write_window_bytes=None,
 ):
     """Write ONE tile with ``producers`` private providers and ONE writer.
 
@@ -1056,6 +1057,7 @@ def write_tile_two_producers(
     session = spool.open_tile_writer(
         y0, y1, x0, x1, halo_px=halo_px,
         n_frames=int(p1.n_frames), channels=int(p1.channels),
+        write_window_bytes=write_window_bytes,
     )
     _n = int(p1.n_frames)
     pipeline = PreparationPipeline(
@@ -1075,14 +1077,18 @@ def write_tile_two_producers(
     )
 
     def _write(index: int, frame, wrow) -> None:
-        # Use the SESSION's mappings so no caller/closure reference survives an
-        # abort() (deterministic close before rmtree, Windows-safe).
-        if frame is None:
-            session.images[index] = np.nan
-            session.weights[index] = 0.0
+        # Single bounded writer: if windowed, store via session.write_frame()
+        # (offset-based NPY writes, bounded resident memory); otherwise use the
+        # legacy direct memmap assignment unchanged.
+        if session._windowed:
+            session.write_frame(index, frame, wrow)
         else:
-            session.images[index] = frame
-            session.weights[index] = wrow
+            if frame is None:
+                session.images[index] = np.nan
+                session.weights[index] = 0.0
+            else:
+                session.images[index] = frame
+                session.weights[index] = wrow
 
     try:
         stats = pipeline.run(_write)
