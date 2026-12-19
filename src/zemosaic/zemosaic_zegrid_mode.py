@@ -5835,6 +5835,10 @@ def _run_cell_external(
                         )
                 _po_opt = dict(prepare_once_options)
                 _proof_args = {}
+                if (_po_opt.get("verify_spool_payload") is not True
+                        and (_po_opt.get("write_window_bytes") is not None
+                             or _po_opt.get("planned_proof_bytes") is not None)):
+                    raise ValueError("incomplete verified A1 handoff")
                 if _po_opt.get("verify_spool_payload", False) is not False:
                     if (_po_opt["verify_spool_payload"] is not True
                             or int(_po_opt.get("planned_proof_bytes") or 0) <= 0):
@@ -12041,6 +12045,18 @@ def _external_gpu_admission(
     return record
 
 
+def _a1_write_window_bytes(worst_patch_hw, channels):
+    """Rotate after at most 8 MiB, or one complete RGB+weight contribution.
+
+    This is a file-handle rotation interval, not a buffer allocation. A1
+    writes existing float32 arrays directly. Never scale this value with N.
+    """
+    h, w = map(int, worst_patch_hw)
+    if min(h, w, int(channels)) < 1:
+        raise ValueError("A1 requires positive patch dimensions and channels")
+    return max(8 * 1024**2, h * w * (int(channels) + 1) * 4)
+
+
 def _wire_prepare_once_external_selection(
     selection,
     *,
@@ -12060,9 +12076,10 @@ def _wire_prepare_once_external_selection(
     cpu_count,
     require_prepare_once=False,
     verified_write_window_bytes=None,
+    auto_verify_durable=False,
 ):
-    """A1 policy. Verified writes are internal opt-in only, never inferred
-    from a previous run, environment or the availability of spare RAM.
+    """A1 policy. Product activation is limited to eligible global,
+    checkpointed whole-cell plans. Do not upgrade historical non-A1 stores.
     An explicit request is mandatory for this invocation: never downgrade
     to unverified streaming, nor upgrade an incompatible legacy resume.
     """
@@ -12199,6 +12216,20 @@ def _wire_prepare_once_external_selection(
         return serial, two, producers_n, peak, proof
 
     plan = _plan(False)
+    # Leave non-A1 routes and unresolved auto/per-cell gauges alone. Decide
+    # BEFORE pricing producers/cache, so verification is never free or dropped
+    # during a batch shrink. The proof is per attempt, not durable identity.
+    if (
+        auto_verify_durable
+        and verified_write_window_bytes is None
+        and mode == "global"
+        and output_dir is not None
+        and _tile_checkpoints_requested()
+        and not plan.get("refused")
+        and plan.get("mode") == "whole_cell"
+        and plan.get("extent_count") == 1
+    ):
+        verified_write_window_bytes = _a1_write_window_bytes(worst_patch_hw, channels)
     cache_active = False
     if not plan.get("refused"):
         _serial0, _two0, _prod0, _peak0, _ = _peak_for(plan)
@@ -13579,8 +13610,21 @@ def _build_execution_bundle(
                     combine=str(combine),
                     cpu_count=int(cpu_count or os.cpu_count() or 1),
                     require_prepare_once=bool(require_prepare_once),
+                    auto_verify_durable=True,
                 )
                 _po_info = external_selection.get("prepare_once") or {}
+                _ram01_opts = _po_info.get("options") or {}
+                if _ram01_opts.get("verify_spool_payload") and log_line is not None:
+                    try:
+                        log_line(
+                            "ZeGrid: RAM-01 PLAN verified=true "
+                            f"window_bytes={_ram01_opts['write_window_bytes']} "
+                            f"proof_bytes={_ram01_opts['planned_proof_bytes']} "
+                            f"host_bytes={_ram01_opts['ram_budget_bytes']} "
+                            f"ceiling_bytes={external_selection['phase_budget_bytes']}"
+                        )
+                    except Exception:  # telemetry must not affect admission
+                        pass
                 if bool(_po_info.get("enabled")) and isinstance(
                     _external_gpu_record, dict
                 ) and bool(_external_gpu_record.get("admitted")):
@@ -28995,6 +29039,24 @@ def _run_single(
             phases = (rec.get("memory_peak") or {}).get("phases") or {}
             if not isinstance(phases, dict):
                 return
+            storage = rec.get("storage") or {}
+            proof = (storage.get("prepare_once") or {}).get("payload_proofs")
+            if proof:
+                def rss(label):
+                    size = (phases.get(label) or {}).get("total_peak_bytes")
+                    return "NA" if size is None else f"{size / 1024**2:.1f}"
+
+                reused = (storage.get("tile_checkpoints") or {}).get("reused_tiles", 0)
+                _lifecycle_log(
+                    f"ZeGrid: RAM-01 CELL {cell_id} computed "
+                    f"window_bytes={proof['window_bytes']} "
+                    f"proof_bytes={proof['peak_bytes']} "
+                    f"recorded={proof['recorded_frames']} "
+                    f"verified={proof['verified_blocks']} reused={reused} "
+                    f"record_s={proof['record_s']:.6f} verify_s={proof['verify_s']:.6f} "
+                    f"write_rss_mib={rss('write')} reduce_rss_mib={rss('reduce')} "
+                    f"finalize_rss_mib={rss('finalize')}"
+                )
             for label in ("write", "reduce", "finalize"):
                 ph = phases.get(label)
                 if isinstance(ph, dict) and ph.get("elapsed_s") is not None:

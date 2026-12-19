@@ -1719,7 +1719,10 @@ class TileWriteSession:
         self._im_fh.flush()
         self._w_fh.flush()
         if self._proof is not None:
+            start = time.perf_counter()
             self._proof.table.record(i, frame_img, frame_w)
+            self._proof.stats["record_s"] += time.perf_counter() - start
+            self._proof.stats["recorded_frames"] += 1
         self._written_indices[i] = 1
         self._frames_in_window += 1
         # Window rotation: close both before opening the next window.
@@ -5585,7 +5588,10 @@ class _ExtentProof:
 
     def verify(self, tile, rect, images, weights):
         self.check(tile)
+        start = time.perf_counter()
         self.table.verify(rect, images, weights)
+        self.stats["verify_s"] += time.perf_counter() - start
+        # Counts checks, including rechecks on a GPU retry, not unique tiles.
         self.stats["verified_blocks"] += 1
 
 
@@ -5930,7 +5936,11 @@ def run_cell_prepare_once_external(
         _proof_peak = prepare_once_proof_bytes(
             _plan_extents, n, c, write_window_bytes
         )
-        _proof_stats = {"peak_bytes": _proof_peak, "verified_blocks": 0}
+        _proof_stats = {
+            "peak_bytes": _proof_peak, "window_bytes": int(write_window_bytes),
+            "verified_blocks": 0, "recorded_frames": 0,
+            "record_s": 0.0, "verify_s": 0.0,
+        }
     _serial_peak = int(plan["ram"]["peak_bytes"]) + _proof_peak
     if verify_spool_payload and _serial_peak > int(ram_budget_bytes):
         raise ExternalBudgetError(
