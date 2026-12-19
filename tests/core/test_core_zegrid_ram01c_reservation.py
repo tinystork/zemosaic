@@ -102,7 +102,10 @@ def test_verified_a1_phase_budget_exact_and_one_byte_short(tmp_path, monkeypatch
     assert exact["host_peak_bytes"] == opts["ram_budget_bytes"] == ceiling
     assert exact["phase_budget_bytes"] == ceiling
 
-    ref = run(ceiling - 1)
+    ref = dict(sel, phase_budget_bytes=ceiling - 1)
+    with pytest.raises(RuntimeError, match="verified A1.*a1_host_peak_exceeds_external_phase_budget"):
+        _m45_wire(ref, cpu_count=1, output_dir=tmp_path,
+                  verified_write_window_bytes=WINDOW)
     assert ref["phase_budget_bytes"] == ceiling - 1
     assert ref["prepare_once"]["enabled"] is False
     assert ref["prepare_once"]["reason"] == "a1_host_peak_exceeds_external_phase_budget"

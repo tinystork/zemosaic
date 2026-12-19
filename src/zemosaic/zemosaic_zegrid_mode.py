@@ -5982,6 +5982,11 @@ def _run_cell_external(
                         channels=_channels,
                     )
                 if str(gauge_mode or "global").strip().lower() == "per_cell":
+                    if _proof_args:
+                        raise RuntimeError(
+                            "verified A1 cannot use unverified streaming: "
+                            "per_cell_gauge_legacy_fallback"
+                        )
                     _prepare_once_info = {
                         "schema": zext.PREPARE_ONCE_RUNTIME_SCHEMA,
                         "fallback": True,
@@ -6051,6 +6056,11 @@ def _run_cell_external(
                         **_proof_args,
                     )
                 except zext.PrepareOnceCheckpointUnsupported as _po_exc:
+                    if _proof_args:
+                        raise RuntimeError(
+                            "verified A1 cannot use unverified streaming: "
+                            "prepare_once_checkpoint_unsupported"
+                        ) from _po_exc
                     _prepare_once_info = {
                         "schema": zext.PREPARE_ONCE_RUNTIME_SCHEMA,
                         "fallback": True,
@@ -12053,6 +12063,8 @@ def _wire_prepare_once_external_selection(
 ):
     """A1 policy. Verified writes are internal opt-in only, never inferred
     from a previous run, environment or the availability of spare RAM.
+    An explicit request is mandatory for this invocation: never downgrade
+    to unverified streaming, nor upgrade an incompatible legacy resume.
     """
     info = {
         "schema": "zemosaic-prepare-once-external-policy-v1",
@@ -12075,9 +12087,18 @@ def _wire_prepare_once_external_selection(
             frozen_checkpoint_tile_size = _fws.get("checkpoint_tile_size")
     _strict_a1 = bool(frozen_a1_enabled or require_prepare_once)
 
-    def _reject(reason, detail=None):
+    def _legacy(reason, detail=None):
         info["reason"] = str(reason)
         info["detail"] = detail
+        if verified_write_window_bytes is not None:
+            raise RuntimeError(
+                f"verified A1 cannot use unverified streaming: {reason}"
+                + (f" ({detail})" if detail else "")
+            )
+        return selection
+
+    def _reject(reason, detail=None):
+        _legacy(reason, detail)
         if _strict_a1:
             raise RuntimeError(
                 "A1 prepare_once contract cannot be preserved: "
@@ -12087,18 +12108,15 @@ def _wire_prepare_once_external_selection(
         return selection
 
     if frozen_admission is not None and not frozen_a1_enabled:
-        info["reason"] = "frozen_resume_stays_legacy_external"
-        return selection
+        return _legacy("frozen_resume_stays_legacy_external")
     if restored_geometry is not None and not frozen_a1_enabled:
-        info["reason"] = "restored_geometry_stays_legacy_external"
-        return selection
+        return _legacy("restored_geometry_stays_legacy_external")
     if (
         checkpoint_run_id is not None
         and not _strict_a1
         and frozen_admission is None
     ):
-        info["reason"] = "durable_resume_run_stays_legacy_external"
-        return selection
+        return _legacy("durable_resume_run_stays_legacy_external")
     if not zsp.is_bounded(_STACK_STORAGE_PROFILE):
         return _reject("bounded_storage_required_for_a1")
     mode = str(cell_gauge_mode or "global").strip().lower()
