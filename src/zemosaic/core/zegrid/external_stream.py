@@ -48,6 +48,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+
+from ._spool_integrity import ReceiptError
 from numpy.lib import format as np_format
 
 from zemosaic.core.canonical_engine import (
@@ -1171,7 +1173,8 @@ class TileWriteSession:
 
     def __init__(self, *, spool: "ExternalSpool", y0: int, y1: int, x0: int,
                  x1: int, halo_px: int, n_frames=None, channels=None,
-                 write_window_bytes=None) -> None:
+                 write_window_bytes=None, proof=None) -> None:
+        self._proof = proof
         self.spool = spool
         self.y0 = int(y0)
         self.y1 = int(y1)
@@ -1224,7 +1227,14 @@ class TileWriteSession:
         # directory.
         self._tile_dir_identity = None
         if write_window_bytes is not None:
-            self._open_windowed_payload(write_window_bytes)
+            try:
+                self._open_windowed_payload(write_window_bytes)
+                if proof is not None:
+                    proof.bind(self)
+            except ExternalSpoolCorruptError as exc:
+                if proof is not None:
+                    self._preserve_integrity_failure(exc)
+                raise
         else:
             try:
                 n = self._n_frames
@@ -1550,6 +1560,9 @@ class TileWriteSession:
         """
         self._quarantined = True
         self.spool._quarantined = True
+        if self._proof is not None:
+            # R2a owns the exclusive marker; do not overwrite a prior marker.
+            return
         try:
             _atomic_json(
                 self.spool.attempt_dir / QUARANTINE_MARKER_NAME,
@@ -1705,6 +1718,8 @@ class TileWriteSession:
             )
         self._im_fh.flush()
         self._w_fh.flush()
+        if self._proof is not None:
+            self._proof.table.record(i, frame_img, frame_w)
         self._written_indices[i] = 1
         self._frames_in_window += 1
         # Window rotation: close both before opening the next window.
@@ -1972,6 +1987,9 @@ class TileWriteSession:
         if self._published or self._closed:
             raise ExternalSpoolError("tile write session already closed")
         if self._windowed:
+            if self._proof is not None:
+                self._proof.check(self)
+                self._proof.table.seal()
             return self._windowed_publish_files()
         images, weights = self.images, self.weights
         try:
@@ -2001,6 +2019,23 @@ class TileWriteSession:
         self.spool._tiles.append(handle)
         del images, weights
         return handle
+
+    def _preserve_integrity_failure(self, exc):
+        self._quarantined = self.spool._quarantined = True
+        try:
+            self.close_without_delete()
+        except Exception:  # retain the primary mismatch even on close failure
+            pass
+        if not isinstance(exc, ExternalPayloadIntegrityError):
+            raise ExternalPayloadIntegrityError(str(exc)) from exc
+
+    def abort_failed_write(self, exc):
+        if self._proof is not None and isinstance(
+            exc, (ExternalSpoolCorruptError, ReceiptError)
+        ):
+            self._preserve_integrity_failure(exc)
+        else:
+            self.abort()
 
     def abort(self) -> None:
         """Drop this tile; a partial payload must never survive an attempt.
@@ -2665,7 +2700,7 @@ class ExternalSpool:
 
     def open_tile_writer(self, y0: int, y1: int, x0: int, x1: int, *,
                          halo_px: int, n_frames=None, channels=None,
-                         write_window_bytes=None):
+                         write_window_bytes=None, proof=None):
         """Open ONE tile payload for writing (shared by legacy and pipeline).
 
         The authoritative tile geometry, paths, memmap shapes/dtypes and the
@@ -2679,7 +2714,7 @@ class ExternalSpool:
         return TileWriteSession(
             spool=self, y0=y0, y1=y1, x0=x0, x1=x1, halo_px=halo_px,
             n_frames=n_frames, channels=channels,
-            write_window_bytes=write_window_bytes,
+            write_window_bytes=write_window_bytes, proof=proof,
         )
 
     def write_tile(
@@ -2697,6 +2732,7 @@ class ExternalSpool:
         halo_px: int,
         progress_callback=None,
         write_window_bytes=None,
+        proof=None,
     ) -> TileSpool:
         """Prepare and spool ONE extended tile, frame by frame, exactly as RAM.
 
@@ -2711,7 +2747,7 @@ class ExternalSpool:
             session = self.open_tile_writer(
                 y0, y1, x0, x1, halo_px=halo_px,
                 n_frames=n, channels=int(p1.channels),
-                write_window_bytes=write_window_bytes,
+                write_window_bytes=write_window_bytes, proof=proof,
             )
         except OSError as exc:
             # The payload files themselves could not be created (disk full /
@@ -2778,11 +2814,11 @@ class ExternalSpool:
             raise ExternalSpoolWriteError(
                 f"failed to write tile spool {session.tile_dir}: {exc}"
             ) from exc
-        except BaseException:
-            # A partial tile must never survive for a later attempt.
+        except BaseException as exc:
+            # Preserve suspect payloads before any abort can discard them.
             images = weights = None
             del images, weights
-            session.abort()
+            session.abort_failed_write(exc)
             raise
 
     def open_tile(self, handle: TileSpool):
@@ -4065,6 +4101,7 @@ def reduce_spooled_extent_block(
     block_probe=None,
     images=None,
     weights=None,
+    proof=None,
 ) -> dict:
     """Reduce ONE spatial block inside a prepared preparation extent.
 
@@ -4108,6 +4145,11 @@ def reduce_spooled_extent_block(
         )
     img_view = images[:, iy0:iy0 + bh, ix0:ix0 + bw, :]
     w_view = weights[:, iy0:iy0 + bh, ix0:ix0 + bw]
+    if proof is not None:
+        try:
+            proof.verify(extent, (y0, y1, x0, x1), img_view, w_view)
+        except ReceiptError as exc:
+            raise ExternalPayloadIntegrityError(str(exc)) from exc
     return _reduce_spooled_payload(
         img_view, w_view, p1, request,
         iy0=0, ix0=0, h_int=bh, w_int=bw,
@@ -5511,6 +5553,51 @@ def _observe_memmap_capacity(probe):
     return int(val), None
 
 
+class _ExtentProof:
+    """One driver-owned table, borrowed synchronously by writer and reducers."""
+
+    def __init__(self, spool, geometry, stats):
+        from ._spool_integrity import ReceiptTable
+        self.attempt = spool.attempt_dir
+        self.geometry = geometry
+        self.stats = stats
+        self.binding = None
+        self.table = ReceiptTable(**geometry, budget_bytes=stats["peak_bytes"])
+
+    @staticmethod
+    def _paths(tile):
+        return (Path(tile.images_path), Path(tile.weights_path))
+
+    def bind(self, session):
+        if (self.binding is not None or not session._windowed
+                or session.spool.attempt_dir != self.attempt):
+            raise ExternalPayloadIntegrityError("invalid receipt writer binding")
+        self.binding = (self._paths(session), (session._im_identity, session._w_identity))
+        self.check(session)
+
+    def check(self, tile):
+        paths = self._paths(tile)
+        ids = tuple(_stable_file_identity(path) for path in paths)
+        if (None in ids or self.binding != (paths, ids)
+                or (tile.y0, tile.y1, tile.x0, tile.x1) != self.geometry["interior"]
+                or (tile.ey0, tile.ey1, tile.ex0, tile.ex1) != self.geometry["expanded"]):
+            raise ExternalPayloadIntegrityError("A1 receipt extent or file identity changed")
+
+    def verify(self, tile, rect, images, weights):
+        self.check(tile)
+        self.table.verify(rect, images, weights)
+        self.stats["verified_blocks"] += 1
+
+
+def _proof_geometry(extent, n, c):
+    return dict(
+        n_frames=n, channels=c,
+        interior=tuple(extent[k] for k in ("y0", "y1", "x0", "x1")),
+        expanded=tuple(extent[k] for k in ("ey0", "ey1", "ex0", "ex1")),
+        block_hw=tuple(extent["reduction_block_hw"]),
+    )
+
+
 def run_cell_prepare_once_external(
     provider,
     request: CanonicalStackRequest,
@@ -5565,6 +5652,7 @@ def run_cell_prepare_once_external(
     memmap_recycle_out: dict | None = None,
     require_gpu_backend: bool | None = None,
     write_window_bytes: int | None = None,
+    verify_spool_payload: bool = False,
 ) -> CanonicalStackResult:
     """Prepare each frame ONCE per admitted preparation extent, then reduce
     full-N spatial blocks from that single spooled extent.
@@ -5585,6 +5673,14 @@ def run_cell_prepare_once_external(
     originally admitted external GPU record re-bound to the actual A1
     microbatch geometry and host peak.
     """
+    if not isinstance(verify_spool_payload, bool):
+        raise ValueError("verify_spool_payload requires an explicit bool")
+    if verify_spool_payload and (
+        isinstance(write_window_bytes, bool)
+        or not isinstance(write_window_bytes, (int, np.integer))
+        or write_window_bytes < 1
+    ):
+        raise ValueError("verify_spool_payload requires positive integer write_window_bytes")
     if not isinstance(request, CanonicalStackRequest):
         raise CanonicalStackValidationError(
             f"request must be a CanonicalStackRequest, got {type(request).__name__}"
@@ -5804,6 +5900,31 @@ def run_cell_prepare_once_external(
             producer_count=2,
             producer_cache_bytes=_producer_cache_bytes,
         )
+    # Extents are sequential: at most one receipt table overlaps any
+    # preparation or reduction peak. Keep the underlying plan unchanged.
+    _proof_peak = 0
+    _proof_stats = None
+    if verify_spool_payload:
+        from ._spool_integrity import required_bytes
+
+        max_frame = max(
+            int(e["extended_hw"][0]) * int(e["extended_hw"][1]) * (c + 1) * 4
+            for e in _plan_extents
+        )
+        if int(write_window_bytes) < max_frame:
+            raise ExternalBudgetError(
+                f"write_window_bytes must cover one contribution ({max_frame} B)"
+            )
+        _proof_peak = max(
+            required_bytes(**_proof_geometry(e, n, c)) for e in _plan_extents
+        )
+        _proof_stats = {"peak_bytes": _proof_peak, "verified_blocks": 0}
+    _serial_peak = int(plan["ram"]["peak_bytes"]) + _proof_peak
+    if verify_spool_payload and _serial_peak > int(ram_budget_bytes):
+        raise ExternalBudgetError(
+            f"A1 payload proofs require {_proof_peak} B in addition to "
+            f"the serial plan; total {_serial_peak} B exceeds {ram_budget_bytes} B"
+        )
     _producer_admission = {
         "schema": "zemosaic-prepare-once-producer-admission-v1",
         "requested_producers": int(producers),
@@ -5839,9 +5960,9 @@ def run_cell_prepare_once_external(
             ),
         },
         "two_producer_ram": dict(_two_bound),
-        "serial_host_peak_bytes": int(plan["ram"]["peak_bytes"]),
-        "admitted_host_peak_bytes": int(plan["ram"]["peak_bytes"]),
-        "effective_host_peak_bytes": int(plan["ram"]["peak_bytes"]),
+        "serial_host_peak_bytes": _serial_peak,
+        "admitted_host_peak_bytes": _serial_peak,
+        "effective_host_peak_bytes": _serial_peak,
     }
     _effective_producers = 1
     if int(producers) == 2:
@@ -5849,7 +5970,7 @@ def run_cell_prepare_once_external(
         _live_val, _live_err = _observe_live_ram()
         _producer_admission["cpu_count"] = _cpu_count
         _producer_admission["live_available_bytes"] = _live_val
-        _two_peak = int(_two_bound["peak_bytes"])
+        _two_peak = int(_two_bound["peak_bytes"]) + _proof_peak
         _fallback_reason = None
         _fallback_detail = None
         if not callable(producer_factory):
@@ -5894,7 +6015,7 @@ def run_cell_prepare_once_external(
             })
         else:
             _effective_producers = 2
-            _admitted_peak = max(int(plan["ram"]["peak_bytes"]), _two_peak)
+            _admitted_peak = max(_serial_peak, _two_peak)
             _producer_admission.update({
                 "initial_effective_producers": 2,
                 "effective_producers": 2,
@@ -6407,6 +6528,7 @@ def run_cell_prepare_once_external(
 
         return {"block_probe": _probe_block}
 
+    _proof = None
     try:
         _phase_start("write")
         for _extent_index, extent in enumerate(plan["extents"], start=1):
@@ -6436,8 +6558,16 @@ def run_cell_prepare_once_external(
             x0, x1 = int(extent["x0"]), int(extent["x1"])
             # Live RAM revalidation is an admission fallback at the extent
             # boundary (before any new provider/write), never a midstream error.
-            if _effective_producers == 2 and live_ram_probe is not None:
+            if verify_spool_payload and live_ram_probe is not None:
                 _re_live, _re_err = _observe_live_ram()
+                if _re_err or _re_live is None or _re_live < _serial_peak:
+                    raise ExternalBudgetError(
+                        f"A1 proof-inclusive serial peak {_serial_peak} B "
+                        f"not covered by live RAM {_re_live!r}"
+                    )
+            if _effective_producers == 2 and live_ram_probe is not None:
+                if not verify_spool_payload:
+                    _re_live, _re_err = _observe_live_ram()
                 _re_reason = None
                 _re_detail = None
                 if _re_err is not None:
@@ -6446,11 +6576,11 @@ def run_cell_prepare_once_external(
                 elif _re_live is None:
                     _re_reason = "live_ram_unknown"
                     _re_detail = "live available RAM was not observed at extent boundary"
-                elif int(_re_live) < int(_two_bound["peak_bytes"]):
+                elif int(_re_live) < _two_peak:
                     _re_reason = "live_ram_below_two_producer_bound"
                     _re_detail = (
                         f"live available {int(_re_live)} B < two-producer "
-                        f"bound {int(_two_bound['peak_bytes'])} B"
+                        f"bound {_two_peak} B"
                     )
                 if _re_reason is not None:
                     _effective_producers = 1
@@ -6479,6 +6609,8 @@ def run_cell_prepare_once_external(
             })
             _probe("write")
             _tw = time.perf_counter()
+            if verify_spool_payload:
+                _proof = _ExtentProof(spool, _proof_geometry(extent, n, c), _proof_stats)
             if _effective_producers == 2:
                 from . import prepare_pipeline as _pp_mod
                 try:
@@ -6493,6 +6625,7 @@ def run_cell_prepare_once_external(
                         taper_px=taper_px,
                         taper_floor=taper_floor,
                         write_window_bytes=write_window_bytes,
+                        **({"proof": _proof} if _proof is not None else {}),
                         halo_px=halo,
                         drain_timeout_s=float(producer_drain_timeout_s),
                         progress_callback=(
@@ -6576,6 +6709,7 @@ def run_cell_prepare_once_external(
                     taper_px=taper_px,
                     taper_floor=taper_floor,
                     write_window_bytes=write_window_bytes,
+                    **({"proof": _proof} if _proof is not None else {}),
                     halo_px=halo,
                     progress_callback=(
                         (lambda fields, _ei=_extent_index: _live({
@@ -6618,10 +6752,16 @@ def run_cell_prepare_once_external(
             spool_bytes_written += int(handle.images_bytes) + int(handle.weights_bytes)
             images = weights = None
             try:
+                if _proof is not None:
+                    _proof.check(handle)
                 validate_tile(handle)
                 images, weights, _map_identities = _open_extent_memmap_pair(
                     handle, None
                 )
+                if _proof is not None:
+                    _proof.check(handle)
+                    if None in _map_identities:
+                        raise ExternalPayloadIntegrityError("unverifiable initial A1 mapping")
                 _map_shapes = (
                     tuple(images.shape),
                     tuple(weights.shape),
@@ -6851,6 +6991,8 @@ def run_cell_prepare_once_external(
                         if not _memmap_identities_match(
                             _map_identities, _preclose_identities
                         ):
+                            if _proof is not None:
+                                raise ExternalPayloadIntegrityError("A1 identity changed before recycle")
                             # Identity cannot be proven for BOTH files before
                             # unmapping: do not recycle, keep the current
                             # already-open (and internally consistent) maps.
@@ -6858,6 +7000,8 @@ def run_cell_prepare_once_external(
                             _memmap_recycle_publish()
                             _recycle_now = False
                     if _recycle_now:
+                        if _proof is not None:
+                            _proof.check(handle)
                         _recycle_t0 = time.perf_counter()
                         # Drop our references before unmapping; no ndarray
                         # view or in-flight consumer exists at this boundary.
@@ -6892,6 +7036,8 @@ def run_cell_prepare_once_external(
                             raise
                         images, weights = _new_images, _new_weights
                         _new_images = _new_weights = None
+                        if _proof is not None:
+                            _proof.check(handle)
                         _memmap_recycle_stats["recycle_events"] += 1
                         _memmap_recycle_stats["recycle_seconds_total"] += float(
                             time.perf_counter() - _recycle_t0
@@ -7003,6 +7149,8 @@ def run_cell_prepare_once_external(
                             _extent_index, reduction_block_current,
                             reduction_blocks_total,
                         )
+                        if _proof is not None:
+                            _extra["proof"] = _proof
                         if gpu_active:
                             try:
                                 tile = reduce_spooled_extent_block(
@@ -7193,6 +7341,9 @@ def run_cell_prepare_once_external(
                 _release_memmap_pair(images, weights)
                 images = weights = None
                 del images, weights
+            if _proof is not None:
+                _proof.table.close()
+                _proof = None
             spool.discard_tile(handle)
 
         if _checkpoint_store is not None:
@@ -7323,6 +7474,8 @@ def run_cell_prepare_once_external(
             "cpu_blocks": int(_backend_counts.get("cpu", 0)),
             "bytes_written": int(spool_bytes_written),
         }
+        if _proof_stats is not None:
+            runtime["payload_proofs"] = dict(_proof_stats)
         if prepare_once_out is not None:
             prepare_once_out.update(runtime)
         if spool_out is not None:
@@ -7355,7 +7508,9 @@ def run_cell_prepare_once_external(
                 )
             except Exception:  # noqa: BLE001
                 _quarantined = False
-        _payload_integrity = isinstance(_exc, ExternalPayloadIntegrityError)
+        _payload_integrity = isinstance(_exc, ExternalPayloadIntegrityError) or (
+            verify_spool_payload and isinstance(_exc, ExternalSpoolCorruptError)
+        )
         _marker_persisted = False
         if _payload_integrity:
             # Integrity failures preserve the current extent and all completed
@@ -7398,7 +7553,9 @@ def run_cell_prepare_once_external(
                     } if _payload_integrity else {}),
                     "quarantined": bool(_quarantined),
                     "retained_tile_dir": _retained_tile_dir,
-                    "failure_type": type(_exc).__name__,
+                    "failure_type": (ExternalPayloadIntegrityError.__name__
+                                     if _payload_integrity and verify_spool_payload
+                                     else type(_exc).__name__),
                     "producer_admission": dict(_producer_admission),
                     "producer_runtime": dict(_producer_runtime),
                 })
@@ -7412,8 +7569,24 @@ def run_cell_prepare_once_external(
                 spool.cleanup()
             except Exception:
                 pass
+        if _payload_integrity and verify_spool_payload:
+            # Release writer/reducer views retained by chained exceptions.
+            # Do not traverse into unrelated ambient exceptions.
+            import traceback
+            cause = _exc
+            seen_causes = set()
+            while cause is not None and id(cause) not in seen_causes:
+                seen_causes.add(id(cause))
+                traceback.clear_frames(cause.__traceback__)
+                if not isinstance(cause, ExternalPayloadIntegrityError):
+                    break
+                cause = cause.__cause__
+            if not isinstance(_exc, ExternalPayloadIntegrityError):
+                raise ExternalPayloadIntegrityError(str(_exc)) from _exc
         raise
     finally:
+        if _proof is not None:
+            _proof.table.close()
         if _checkpoint_store is not None:
             try:
                 _checkpoint_store.close()

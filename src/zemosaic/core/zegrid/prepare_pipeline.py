@@ -1047,6 +1047,7 @@ def write_tile_two_producers(
     progress_callback=None,
     cancel_event=None,
     write_window_bytes=None,
+    proof=None,
 ):
     """Write ONE tile with ``producers`` private providers and ONE writer.
 
@@ -1058,6 +1059,7 @@ def write_tile_two_producers(
         y0, y1, x0, x1, halo_px=halo_px,
         n_frames=int(p1.n_frames), channels=int(p1.channels),
         write_window_bytes=write_window_bytes,
+        **({"proof": proof} if proof is not None else {}),
     )
     _n = int(p1.n_frames)
     pipeline = PreparationPipeline(
@@ -1099,6 +1101,9 @@ def write_tile_two_producers(
         exc.retained_tile_dir = str(session.tile_dir)
         session.close_without_delete()
         raise
-    except BaseException:
-        session.abort()
+    except BaseException as exc:
+        if proof is None:
+            session.abort()
+        else:
+            session.abort_failed_write(exc)
         raise
