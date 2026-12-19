@@ -505,6 +505,25 @@ def _validate_restored_tile_backend(
     return stored_eff, False
 
 
+def _gpu02_device_key(probe):
+    """Return comparable identity only for an unambiguous active device.
+
+    A device name alone may identify several boards. Missing identity never
+    authorizes growth; existing point-of-use and shrink guards still apply.
+    """
+    idx = probe.get("device_index")
+    if type(idx) is not int or idx < 0 or probe.get("current_device_query_ok") is not True:
+        return None
+    for key in ("current_device_before", "current_device_after"):
+        if type(probe.get(key)) is not int or probe[key] != idx:
+            return None
+    uid, pci = probe.get("uuid"), probe.get("pci_bus_id")
+    if not any(isinstance(v, str) and v.strip() for v in (uid, pci)):
+        return None
+    return (idx, probe.get("device"), uid if isinstance(uid, str) else None,
+            pci if isinstance(pci, str) else None)
+
+
 def _resolve_durable_gpu_point_of_use(
     po_record: dict,
     *,
@@ -5796,6 +5815,11 @@ def run_cell_prepare_once_external(
         if require_gpu_backend is None
         else bool(require_gpu_backend and str(token) == "gpu")
     )
+    # Only a transient device clamp can be revisited. The host plan,
+    # checkpoint identity and original admission remain immutable.
+    _gpu02 = None
+    _gpu02_band = None
+    _gpu02_device = None
     _gpu_exec_column_batch = int(column_batch)
     for attr in ("n_frames", "height", "width", "channels", "original_mono"):
         if not hasattr(provider, attr):
@@ -7131,8 +7155,13 @@ def run_cell_prepare_once_external(
                     )
                     _tr = time.perf_counter()
                     try:
-                        if gpu_active and not _device_point["done"]:
+                        _refresh = (
+                            _gpu02 is not None and not _gpu02["oom_locked"]
+                            and by0 != _gpu02_band
+                        )
+                        if gpu_active and (not _device_point["done"] or _refresh):
                             _device_point["done"] = True
+                            _prior_batch = _gpu_exec_column_batch
                             _orig_cap = (
                                 None
                                 if _gpu_admission_binding is None
@@ -7145,17 +7174,42 @@ def run_cell_prepare_once_external(
                             _pre_purge = _purge_external_gpu_pool(
                                 "external_pre_point_of_use"
                             )
-                            if _pre_purge is not None:
+                            if _refresh:
+                                _gpu02["rechecks"] += 1
+                                _gpu02_band = by0
+                            elif _pre_purge is not None:
                                 _device_point["pre_point_of_use_cleanup"] = (
                                     dict(_pre_purge)
                                 )
+                            _fresh_probe = _current_probe()
                             _po_record = zgx.validate_external_gpu_point_of_use(
-                                probe=_current_probe(),
+                                probe=_fresh_probe,
                                 n_frames=int(n),
                                 positions=int(_po_positions),
                                 interior_hw=(int(_max_block_h), int(_max_block_w)),
                                 channels=int(c),
                             )
+                            if _refresh:
+                                # A different or missing device must never authorize
+                                # growth. Keep the first point-of-use record intact.
+                                _now = _gpu02_device_key(_fresh_probe)
+                                if (_now is not None and _gpu02_device is not None
+                                        and _now != _gpu02_device):
+                                    raise ExternalGpuDurableContractError(
+                                        "GPU device changed during A1 batch recheck",
+                                        cell_id=str(cell_id), reason="device_changed",
+                                    )
+                                if (not _pre_purge or not _pre_purge.get("sync_ok")
+                                        or not _pre_purge.get("purge_ok")
+                                        or _pre_purge.get("cleanup_failures")):
+                                    _gpu02["cleanup_misses"] += 1
+                                elif _now is not None and _gpu02_device is not None:
+                                    # Reconsider only the already priced geometry.
+                                    # The same point-of-use clamp/refusal below
+                                    # still applies before any kernel is launched.
+                                    _gpu_exec_column_batch = min(
+                                        int(column_batch), int(_po_positions)
+                                    )
                             if bool(_po_record.get("ok")) and _gpu_admission_binding is not None:
                                 _point_budget = int(
                                     _po_record.get("budget_bytes") or 0
@@ -7182,7 +7236,8 @@ def run_cell_prepare_once_external(
                                         f"effective cap {_effective_cap} B < "
                                         f"frozen block+residual {_req_with_res} B"
                                     )
-                            _device_point["point_of_use"] = dict(_po_record)
+                            if not _refresh:
+                                _device_point["point_of_use"] = dict(_po_record)
                             if not bool(_po_record.get("ok")):
                                 if _durable_gpu_required:
                                     _gpu_exec_column_batch = (
@@ -7202,9 +7257,20 @@ def run_cell_prepare_once_external(
                                             orig_cap=_orig_cap,
                                         )
                                     )
-                                    _device_point["point_of_use"] = dict(
-                                        _po_record
-                                    )
+                                    if not _refresh:
+                                        _device_point["point_of_use"] = dict(_po_record)
+                                        if (_proof is not None and checkpoint_root is not None
+                                                and (callable(gpu_probe) or gpu_probe is None)
+                                                and _gpu_exec_column_batch < _po_positions):
+                                            _gpu02_band = by0
+                                            _gpu02_device = _gpu02_device_key(_fresh_probe)
+                                            _gpu02 = {
+                                                "ceiling": int(_po_positions),
+                                                "initial": int(_gpu_exec_column_batch),
+                                                "rechecks": 0, "increases": 0,
+                                                "decreases": 0, "cleanup_misses": 0,
+                                                "oom_locked": False,
+                                            }
                                     _publish_backend_progress()
                                 else:
                                     gpu_active = False
@@ -7216,6 +7282,10 @@ def run_cell_prepare_once_external(
                                         "record": dict(_po_record),
                                     }
                                     _publish_backend_progress()
+                            if _refresh:
+                                _gpu02["increases"] += int(_gpu_exec_column_batch > _prior_batch)
+                                _gpu02["decreases"] += int(_gpu_exec_column_batch < _prior_batch)
+                                _gpu02["last_budget_bytes"] = int(_po_record["budget_bytes"])
                         _extra = _reduce_extra(
                             _extent_index, reduction_block_current,
                             reduction_blocks_total,
@@ -7238,6 +7308,8 @@ def run_cell_prepare_once_external(
                                 if not is_gpu_runtime_error(exc):
                                     raise
                                 if _durable_gpu_required:
+                                    if _gpu02 is not None:
+                                        _gpu02["oom_locked"] = True
                                     tile, _gpu_exec_column_batch = (
                                         _retry_durable_gpu_oom(
                                             exc,
@@ -7498,6 +7570,10 @@ def run_cell_prepare_once_external(
                 int(_max_block_h), int(_max_block_w)
             ],
         }
+        if _gpu02 is not None:
+            _executed_batch_summary["gpu02"] = {
+                **_gpu02, "final": int(_gpu_exec_column_batch)
+            }
         _two_extents = int(_producer_runtime["two_producer_extents"])
         _serial_extents = int(_producer_runtime["serial_extents"])
         if int(producers) == 1:

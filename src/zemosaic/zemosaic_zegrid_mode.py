@@ -29070,6 +29070,18 @@ def _run_single(
                         f"reopen_failures={window['reopen_failures']} "
                         f"recycle_s={window['recycle_seconds_total']:.6f}"
                     )
+                batch = storage["prepare_once"].get("executed_batch") or {}
+                gpu02 = batch.get("gpu02")
+                if gpu02:
+                    _lifecycle_log(
+                        f"ZeGrid: GPU-02 CELL {cell_id} "
+                        f"ceiling={gpu02['ceiling']} initial={gpu02['initial']} "
+                        f"final={gpu02['final']} rechecks={gpu02['rechecks']} "
+                        f"increases={gpu02['increases']} decreases={gpu02['decreases']} "
+                        f"cleanup_misses={gpu02['cleanup_misses']} "
+                        f"oom_locked={gpu02['oom_locked']} "
+                        f"micro_blocks={batch['micro_block_count']}"
+                    )
             for label in ("write", "reduce", "finalize"):
                 ph = phases.get(label)
                 if isinstance(ph, dict) and ph.get("elapsed_s") is not None:
