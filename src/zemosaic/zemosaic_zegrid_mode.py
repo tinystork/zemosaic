@@ -2181,27 +2181,40 @@ def _window_source_bounds(frame_desc, cell_bounds, patch_wcs, window):
     rect. That clip is REQUIRED for parity: the historical whole-cell path could
     only ever see source pixels inside that same rect.
 
-    Returns ``(bounds, uncovered)``:
+    Returns ``(bounds, uncovered, source)``:
     * ``bounds`` is a :class:`SourceBounds` (the cell rect when the window's
       preimage lies entirely outside the cell plan, which is parity-safe and
       never a whole-frame read), or ``None`` when no projection is available;
     * ``uncovered`` is True only if, after the bounded expansion AND the cell
       clip, an in-cell sample is still not covered (pathological): the caller
-      then degrades explicitly and counts it.
+      then degrades explicitly and counts it;
+    * ``source`` is the private source WCS constructed exactly once for this
+      call (from ``frame_desc.wcs()``) and used for the sample projection. The
+      caller reuses this same object for ``slice_wcs`` on the success path, so
+      the WCS snapshot is parsed once per window instead of twice. It is NOT
+      shared across calls or threads, and is ``None`` when no projection is
+      available. On any construction or projection failure the caller degrades
+      to the historical whole-frame decode with its own independently fresh
+      WCS.
     """
     y0, y1, x0, x1 = (int(v) for v in window)
     if y1 <= y0 or x1 <= x0:
-        return None, False
+        return None, False, None
     pts = _window_sample_points((y0, y1, x0, x1))
     try:
+        # One private source WCS per call: used both here for the sample
+        # projection and by the caller for slice_wcs on the success path.
+        source = frame_desc.wcs()
         xi, yi = pixel_to_pixel(
-            patch_wcs, frame_desc.wcs(), pts[:, 0], pts[:, 1]
+            patch_wcs, source, pts[:, 0], pts[:, 1]
         )
     except Exception:  # noqa: BLE001 - unprojectable window -> degrade
-        return None, False
+        # Construction or projection failure: nothing is returned/shared; the
+        # degraded path in the caller constructs its own fresh WCS (retry).
+        return None, False, None
     finite = np.isfinite(xi) & np.isfinite(yi)
     if not bool(finite.any()):
-        return None, False
+        return None, False, None
     xi = np.asarray(xi, dtype=float)[finite]
     yi = np.asarray(yi, dtype=float)[finite]
     # Bounded hull expansion: the grid-only hull first, then fold in any
@@ -2241,7 +2254,7 @@ def _window_source_bounds(frame_desc, cell_bounds, patch_wcs, window):
         # The window's preimage lies entirely outside the cell plan (edge /
         # corner tile). The cell rect is still a valid, smaller bounding read
         # and the reprojection stays bounded to the window.
-        return cell_bounds, uncovered
+        return cell_bounds, uncovered, source
     # Coverage guard on the READABLE samples only (inside the cell plan): the
     # historical path could not see anything outside it, so those samples need
     # no coverage. This is the formal check behind the clamp above.
@@ -2258,7 +2271,7 @@ def _window_source_bounds(frame_desc, cell_bounds, patch_wcs, window):
                 | (yi[in_cell] >= float(out.y1))
             ).any()
         )
-    return out, uncovered
+    return out, uncovered, source
 
 
 class _SourceFrameCache:
@@ -2384,11 +2397,17 @@ def _prepare_cell_source_window(
     is computed for that window's output pixels only, and every returned pixel is
     byte-identical to slicing the whole-cell preparation. Any case that cannot be
     bounded (Bayer sources, unexpected layouts, unprojectable windows) degrades to
-    the historical whole-frame decode and is counted."""
+    the historical whole-frame decode and is counted.
+
+    The source WCS is parsed exactly once per call, inside
+    :func:`_window_source_bounds`, and the same private object is reused for
+    ``slice_wcs`` on the success path. The degraded full-decode path constructs
+    its own fresh WCS (``frame_desc.wcs()``). Nothing is shared across calls or
+    threads; the WCS lifetime is bounded to a single call."""
     stats = stats if stats is not None else _new_source_window_stats()
     window = (int(window[0]), int(window[1]), int(window[2]), int(window[3]))
     patch_wcs = WCS(patch_wcs_header)
-    src_bounds, uncovered = _window_source_bounds(
+    src_bounds, uncovered, source = _window_source_bounds(
         frame_desc, cell_bounds, patch_wcs, window
     )
     if uncovered:
@@ -2401,7 +2420,7 @@ def _prepare_cell_source_window(
         )
         if decoded is not None:
             crop_hwc, _decoded_bytes, _decoded_pixels = decoded
-            crop_wcs = zxe.slice_wcs(frame_desc.wcs(), src_bounds)
+            crop_wcs = zxe.slice_wcs(source, src_bounds)
             stats["source_pixels_decoded"] += int(_decoded_pixels)
             stats["source_bytes_decoded"] += int(_decoded_bytes)
     if crop_hwc is None:
