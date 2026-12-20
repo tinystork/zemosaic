@@ -29580,11 +29580,23 @@ def _run_single(
             except Exception:  # noqa: BLE001 - telemetry is never fatal
                 pass
 
+        def _event_cell_id(event):
+            # pmap_reserved supplies the ID; generic pmap supplies only an
+            # index LOCAL to this batch. A resumed wave can be sparse. Without
+            # SUBMITTED, the live reader never polls the worker's RUNNING event.
+            cid = event.get("cell_id")
+            index = event.get("index")
+            if cid is None and type(index) is int and 0 <= index < len(_tasks):
+                cid = _tasks[index][0].cell_id
+            return cid
+
         def _state_cb(event):
             """Parent state event -> run-wide registry + run log (best effort)."""
             kind = str(event.get("event", ""))
-            cid = event.get("cell_id")
             try:
+                cid = _event_cell_id(event)
+                if cid is None:
+                    return
                 if state_registry is not None:
                     if kind == "submitted":
                         state_registry.update(cid, zcs.SUBMITTED)
@@ -29596,7 +29608,7 @@ def _run_single(
                         # Only a future the parent REALLY cancelled (never
                         # started) reaches this event.
                         state_registry.update(cid, zcs.CANCELLED)
-                if _life is None or cid is None:
+                if _life is None:
                     return
                 if kind == "submitted":
                     _life(zpar.cell_lifecycle_line(
@@ -29625,7 +29637,7 @@ def _run_single(
                 exc = event.get("error")
                 line = zpar.fatal_lifecycle_line(
                     exc,
-                    cell_id=event.get("cell_id"),
+                    cell_id=_event_cell_id(event),
                     index=event.get("index"),
                     stage=event.get("stage"),
                 )

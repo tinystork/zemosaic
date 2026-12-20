@@ -1910,9 +1910,23 @@ def test_real_a1_partial_resume_emits_sparse_base_true_ids_no_pseudo_commit(
     committed_ids = set(first_commits)
 
     resumed_calls = []
+    reporters = []
+    samples = []
+
+    class _ObservedReporter(zz.zcs.LiveReporter):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            reporters.append(self)
+
+    monkeypatch.setattr(zz.zcs, "LiveReporter", _ObservedReporter)
 
     def _count_resumed(*args, **kwargs):
         resumed_calls.append(kwargs.get("cell_id"))
+        # Deterministic heartbeat inside the actual worker. Do not inject a
+        # state: only the real worker's telemetry may promote it to RUNNING.
+        reporter = reporters[-1]
+        reporter.sample()
+        samples.append(reporter.states.snapshot())
         return original_ext(*args, **kwargs)
 
     monkeypatch.setattr(zz, "_run_cell_external", _count_resumed)
@@ -1943,6 +1957,14 @@ def test_real_a1_partial_resume_emits_sparse_base_true_ids_no_pseudo_commit(
     assert set(resumed_calls) == {
         "r0000c0002", "r0002c0000", "r0002c0001", "r0002c0002"
     }
+    assert len(samples) == len(resumed_calls) == 4
+    for cid, snapshot in zip(resumed_calls, samples):
+        assert snapshot["running"] == 1, zz.zcs.live_status_line(snapshot)
+        assert snapshot["submitted"] == 0
+        assert snapshot["resumed_committed"] == len(committed_ids)
+        assert [row["cell_id"] for row in snapshot["rows"]
+                if row["state"] == zz.zcs.RUNNING] == [cid]
+        assert snapshot["committed"] + snapshot["queued"] + 1 == 9
     facts2 = [item[1] for item in second_captured if item[0] == "fact"]
     contract2 = next(f for f in facts2 if f.get("kind") == "contract")
     assert contract2.get("available") is True
