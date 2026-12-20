@@ -1891,6 +1891,76 @@ _CFA_SECTION_MARGIN_PX = 4
 _CFA_PRESCAN_CHUNK_ELEMS = 4 << 20
 
 
+class _SectionReadMismatch(Exception):
+    """PERF-F3: a FITS section disagrees with the verified raw int16 contract.
+
+    The fast path falls back to the legacy algorithm from the start when this
+    is raised, so no partial extrema ever leak out of a bounded chunk scan.
+    """
+
+
+def _raw_int16_section_extrema(hdu, rows, cols):
+    """Exact signed-int16 ``(min, max)`` over bounded FITS sections.
+
+    Reads ONE bounded chunk at a time (never the full frame, never a copy of
+    it). Every section is verified to be signed int16 (either endian) with the
+    expected shape. Scalar extrema are widened to Python ints before the
+    BZERO offset, so the full int16 range cannot overflow; endianness is
+    irrelevant because comparisons happen on decoded integer values.
+    """
+    step = max(1, int(_CFA_PRESCAN_CHUNK_ELEMS) // max(1, cols))
+    lo = 32767
+    hi = -32768
+    for y in range(0, rows, step):
+        end = min(rows, y + step)
+        raw = np.asarray(hdu.section[y:end, :])
+        raw_dtype = np.dtype(getattr(raw, "dtype", None))
+        if (
+            raw_dtype.kind != "i"
+            or raw_dtype.itemsize != 2
+            or tuple(int(v) for v in raw.shape) != (end - y, cols)
+        ):
+            raise _SectionReadMismatch(
+                "raw section is not signed int16 with the expected shape"
+            )
+        chunk_lo = int(raw.min())
+        chunk_hi = int(raw.max())
+        if chunk_lo < lo:
+            lo = chunk_lo
+        if chunk_hi > hi:
+            hi = chunk_hi
+    return lo, hi
+
+
+def _is_real_card_value(v):
+    """Strict real scalar card value: no bool/complex/str/array/nonfinite.
+
+    ``bool`` is a subclass of ``int`` in Python and must be rejected explicitly;
+    ``complex`` compares equal to real values (``complex(1,0) == 1``) but is not
+    a legitimate FITS scaling card; numpy scalars are accepted when finite.
+    """
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, (int, float, np.integer, np.floating)):
+        return bool(np.isfinite(float(v)))
+    return False
+
+
+def _card_real(header, key):
+    """Return ``float(card)`` for a strict real scalar card, else ``None``.
+
+    Any unreadable, malformed, bool, complex, string, array or nonfinite card
+    yields ``None`` so the caller prefers the legacy path from the start.
+    """
+    try:
+        v = header.get(key)
+    except Exception:  # noqa: BLE001 - unreadable card -> not qualified
+        return None
+    if _is_real_card_value(v):
+        return float(v)
+    return None
+
+
 def _fits_int_scaling(header):
     """Return ``(bscale, bzero, apply)`` exactly as the product loader does."""
     bzero = header.get("BZERO", 0.0)
@@ -1914,7 +1984,63 @@ def _frame_global_minmax(frame_desc, hdu, header):
     because min/max are order-insensitive and every per-pixel transform is
     reproduced byte-for-byte. Peak memory is one chunk (~16 MiB), never the
     frame. Returns ``None`` when the geometry is not a plain 2-D CFA frame.
+
+    PERF-F3 fast path (bounded, exact, raw integer): qualified inputs only --
+    a 2-D positive GRBG frame with explicit cards BITPIX=16, BSCALE=1,
+    BZERO=32768, no BLANK, and raw signed int16 data verified on the image and
+    on every section (either endian). The signed scalar extrema are widened to
+    Python ints *before* the offset (no int16 overflow); ``x + 32768`` is exact
+    and strictly increasing over the whole int16 range, so these two float32
+    scalars equal the legacy per-pixel float32 nanmin/nanmax. No per-pixel
+    float conversion, no full-frame cast/copy, no cache. Any unqualified input
+    or section dtype/shape mismatch uses the unchanged legacy path from the
+    start (never partial extrema); an unreadable section returns ``None``.
     """
+    # --- Fast-path qualification: every metadata/data access inside the guard --
+    try:
+        shape = tuple(int(v) for v in hdu.shape)
+        rows, cols = int(shape[0]), int(shape[1])
+        hdr = header if isinstance(header, Mapping) else {}
+        bitpix = _card_real(hdr, "BITPIX")
+        bscale = _card_real(hdr, "BSCALE")
+        bzero = _card_real(hdr, "BZERO")
+        bayerpat = hdr.get("BAYERPAT")
+        has_blank = "BLANK" in hdr
+    except Exception:  # noqa: BLE001 - unreadable geometry/metadata -> degrade
+        return None
+    qualified = (
+        len(shape) == 2
+        and rows >= 1
+        and cols >= 1
+        and bitpix == 16.0
+        and bscale == 1.0
+        and bzero == 32768.0
+        and not has_blank
+        and bayerpat == "GRBG"
+    )
+    if qualified:
+        try:
+            raw_data = getattr(hdu, "data", None)
+            raw_dtype = (
+                np.dtype(raw_data.dtype) if raw_data is not None else None
+            )
+        except Exception:  # noqa: BLE001 - unreadable image data -> None
+            return None
+        if raw_dtype is not None and raw_dtype.kind == "i" and raw_dtype.itemsize == 2:
+            try:
+                lo, hi = _raw_int16_section_extrema(hdu, rows, cols)
+            except _SectionReadMismatch:
+                qualified = False  # legacy path from the start, no partials
+            except Exception:  # noqa: BLE001 - unreadable section -> None, no partials
+                return None
+            if qualified:
+                # Widen to Python ints BEFORE the offset: no int16 overflow.
+                # +32768 is exact and monotonic over the whole int16 range.
+                return (
+                    float(np.float32(lo + 32768)),
+                    float(np.float32(hi + 32768)),
+                )
+    # --- Legacy path: product-loader statistics, verbatim and unchanged -----
     try:
         shape = tuple(int(v) for v in hdu.shape)
         if len(shape) != 2:
