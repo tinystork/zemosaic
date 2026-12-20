@@ -30891,6 +30891,22 @@ def _run_single(
                             lvl="ERROR",
                             callback=progress_callback,
                         )
+                # The batch has unwound and no further receipts can arrive.
+                # A caller retaining the exception also keeps this frame and
+                # its store alive: release the writer here, not at GC time.
+                if _terminal_store is not None:
+                    _store_state["publishing"] = False
+                    try:
+                        if _resume_boot is not None and _resume_boot.store is _terminal_store:
+                            _resume_boot.close()
+                        else:
+                            _terminal_store.close()
+                    except Exception as _close_exc:
+                        # Never replace the original computation failure.
+                        if hasattr(_wave_exc, "add_note"):
+                            _wave_exc.add_note(
+                                f"Durable store close failed: {type(_close_exc).__name__}"
+                            )
                 raise
             wave_wall = time.perf_counter() - wave_t0
             # One final bounded sample for THIS wave (the heartbeat may not have

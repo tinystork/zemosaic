@@ -4322,6 +4322,55 @@ def _e2e_multi_cell_fixture(
     )
 
 
+def test_terminal_cpu_wave_releases_writer_even_with_retained_tracebacks(
+    tmp_path, monkeypatch
+):
+    """The caller may retain errors from both the fresh and resumed waves."""
+    from zemosaic.core.zegrid import run_resume as zres
+
+    store = tmp_path / "store"
+    # Use the standard synthetic host, not the 512 MiB pressure fixture:
+    # the frozen admission must remain feasible on the second pass.
+    fx = _active_ingress_fixture(
+        tmp_path, monkeypatch, n=8, h=4, w=4, pinned_layout=(3, 3),
+        durable_store_dir=store, write_frames=True,
+        frame_crval_offsets=_E2E_MULTI_CELL_OFFSETS,
+        science_backend="cpu", gpu_enabled=False,
+    )
+    original = fx.zz._cpu_durable_commit
+    retained = []
+    committed = []
+
+    class CommitInterrupted(RuntimeError):
+        pass
+
+    def interrupt(state, registry, cell_id, receipt, **kwargs):
+        assert cell_id not in committed
+        if len(committed) > len(retained):
+            # The store must still exclude a concurrent writer during work.
+            with pytest.raises(zres.ResumeLocked):
+                zres.ResumeBootstrap.open(store)
+            raise CommitInterrupted("before next commit")
+        result = original(state, registry, cell_id, receipt, **kwargs)
+        committed.append(cell_id)
+        return result
+
+    monkeypatch.setattr(fx.zz, "_cpu_durable_commit", interrupt)
+    for mode in ("never", "auto"):
+        with pytest.raises(CommitInterrupted, match="before next commit") as error:
+            fx.run(resume_mode=mode, with_gauge_import=(mode == "never"))
+        retained.append(error.value)
+        assert len(committed) == len(retained)
+        boot = zres.ResumeBootstrap.open(store)
+        try:
+            assert not boot.finalized
+            plan = boot.plan(boot.expected_cell_ids)
+            assert sorted(plan["completed_cell_ids"]) == sorted(committed)
+        finally:
+            boot.close()
+    assert all(exc.__traceback__ is not None for exc in retained)
+
+
 def _mock_numpy_gpu_backend(monkeypatch, fx):
     zz = fx.zz
     monkeypatch.setattr(
