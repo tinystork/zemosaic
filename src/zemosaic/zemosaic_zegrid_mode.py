@@ -10195,6 +10195,14 @@ def _gauge_decode(frame_desc):
     return _decode_frame_hwc(frame_desc, None)
 
 
+def _relative_photometry_decode_frame(frame_desc):
+    """REWORK-4: module-level (picklable) 1-arg decode wrapper for the
+    parallel relative-photometry measurement path (``measure_frames``
+    workers run it under fork AND spawn). Raw pixels: the plan is not armed
+    yet at estimation time."""
+    return _decode_frame_hwc(frame_desc, None)
+
+
 def _payload_error_in_chain(exc: BaseException) -> FramePayloadError | None:
     """Return the first structured payload error in an exception chain."""
     seen: set[int] = set()
@@ -25083,6 +25091,7 @@ def _relative_photometry_enabled(zconfig) -> bool:
 
 def _relative_photometry_plan_for_run(
     descs, *, resumed, resume_identity, progress_callback, log_line,
+    workers=None,
 ):
     """Build (fresh) or restore (resume) the relative-photometry plan.
 
@@ -25132,17 +25141,28 @@ def _relative_photometry_plan_for_run(
             "refused by the strict identity comparison)"
         )
         return plan
-    # REWORK-3: the GUI must stay alive during the extra decode pass — the
+    # REWORK-3/4: the GUI must stay alive during the extra decode pass — the
     # start is journaled and measure_frames emits one progress call per frame
-    # through the SAME progress_callback the setup phase uses.
+    # through the SAME progress_callback the setup phase uses. REWORK-4: the
+    # per-frame work reuses the engine's OWN parallel machinery (``pmap``,
+    # same as the gauge) when the run already has workers available; the
+    # measurement function is a MODULE-LEVEL picklable wrapper, so spawned
+    # (Windows) workers can decode too.
+    _relphot_mode = (
+        f"parallel ({int(workers)} workers)"
+        if (workers is not None and int(workers) > 1)
+        else "sequential"
+    )
     log_line(
         "ZeGrid: estimating relative photometric normalization on "
-        f"{len(descs)} frame(s) (one extra decode per frame; the legacy "
-        "mixed-scale refusal is replaced by the photometric constraints)"
+        f"{len(descs)} frame(s) in {_relphot_mode} (one extra decode per "
+        "frame; the legacy mixed-scale refusal is replaced by the photometric "
+        "constraints)"
     )
     measurements, failures = zrelph.measure_frames(
-        descs, lambda d: _decode_frame_hwc(d, None),
+        descs, _relative_photometry_decode_frame,
         progress_callback=progress_callback,
+        workers=workers,
     )
     if failures:
         raise RuntimeError(
@@ -26272,6 +26292,7 @@ def _run_single(
                 ),
                 progress_callback=progress_callback,
                 log_line=_log_line,
+                workers=workers,
             )
             science_config = replace(
                 science_config, relative_photometry=_relphot_plan.to_dict()

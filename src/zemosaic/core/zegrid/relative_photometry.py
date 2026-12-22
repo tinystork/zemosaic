@@ -152,7 +152,13 @@ def detect_stars(hwc, *, sat_frac: float = SATURATION_FRACTION,
                  det_sigma: float = DETECTION_SIGMA,
                  max_stars: int = MAX_STARS,
                  margin: int = STAR_MARGIN_PX):
-    """Detect + measure NON-SATURATED stars on a decoded HWC float32 frame.
+    """Detect + measure NON-SATURATED stars on a decoded frame.
+
+    Accepts BOTH layouts (REWORK-4 fix): the documented product layout HWC
+    ``(H, W, 3)`` (what ``_decode_frame_hwc`` returns — the earlier releases
+    misinterpreted it as ``(W, 3)`` in the product estimation path) and the
+    synthetic CHW ``(3, H, W)`` used by the witnesses. A channel-last 3-D
+    array is normalised to CHW first, so the whole function is layout-safe.
 
     Returns ``(pos, flux, peak)``:
       * ``pos``  ``(N, 2)`` float ``(x, y)`` pixel positions;
@@ -166,6 +172,9 @@ def detect_stars(hwc, *, sat_frac: float = SATURATION_FRACTION,
     img = np.asarray(hwc, dtype=np.float64)
     if img.ndim == 2:
         img = img[None, ...]
+    elif img.ndim == 3 and img.shape[2] == 3:
+        img = np.moveaxis(img, -1, 0)  # HWC -> CHW (channel-last layout)
+    # now CHW (C, H, W); a (3, H, 3) ambiguity resolves to HWC by contract
     H, W = img.shape[1], img.shape[2]
     lum = img.mean(axis=0)
     sky = float(np.median(lum))
@@ -839,8 +848,71 @@ def build_plan(
     )
 
 
+#: Minimum corpus size before the parallel measurement path is used
+#: (REWORK-4). Below this, the sequential loop is faster and always used.
+MIN_PARALLEL_FRAMES = 8
+
+
+@dataclass(frozen=True)
+class _MeasureFailure:
+    """Fail-closed marker returned by the parallel worker for ONE frame."""
+
+    frame_id: str
+    reason: str
+
+    def to_dict(self) -> dict:
+        return {"frame_id": self.frame_id, "reason": self.reason}
+
+
+def _measure_frames_worker(task) -> object:
+    """Picklable per-frame measurement worker (REWORK-4 parallel path).
+
+    ``task = (frame_desc, decode_fn)``; decodes the frame, detects the
+    NON-SATURATED stars, reads the WCS and returns the COMPACT
+    :class:`FrameMeasurement` (positions + fluxes + peak + WCS + shape) —
+    never the decoded pixels, so memory stays O(1 frame) per worker. Any
+    per-frame failure is returned as a :class:`_MeasureFailure` (the parent
+    keeps the fail-closed ``failures`` list identical to the sequential path).
+    Deterministic: identical per-frame logic to the sequential loop.
+    """
+    try:
+        desc, decode_fn = task
+        hwc = np.asarray(decode_fn(desc), dtype=np.float32)
+        pos, flux, peak = detect_stars(hwc)
+        wcs = None
+        try:
+            wcs = desc.wcs()
+        except Exception:  # noqa: BLE001 - unreadable WCS -> overlap refused
+            wcs = None
+        shape = tuple(int(v) for v in desc.shape_hw)
+        return FrameMeasurement(
+            frame_id=str(desc.frame_id.logical_path),
+            shape_hw=shape, wcs=wcs, pos=pos, flux=flux, peak=peak,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail-closed per-frame failure
+        fid = str(getattr(task[0], "frame_id", "?"))
+        return _MeasureFailure(frame_id=fid, reason=f"measurement failed: {exc}")
+
+
+def _measure_progress_note(done, total, ordered, progress_callback) -> None:
+    """Parent-side per-completed-frame progress emission (machine shape)."""
+    if progress_callback is None:
+        return
+    try:
+        fid = str(ordered[int(done) - 1].frame_id.logical_path)
+        progress_callback(
+            f"[ZEGRID] ZeGrid: estimating relative photometric "
+            f"normalization — frame {int(done)}/{int(total)} ({fid})",
+            None,
+            "INFO",
+        )
+    except Exception:  # noqa: BLE001 - progress never fatal
+        pass
+
+
 def measure_frames(descs, decode_fn,
-                   progress_callback=None) -> tuple[list, list]:
+                   progress_callback=None,
+                   workers: int | None = None) -> tuple[list, list]:
     """Measure every frame descriptor with an existing decoder.
 
     ``decode_fn(desc) -> HWC float32`` (the product decoder, called BEFORE the
@@ -849,29 +921,65 @@ def measure_frames(descs, decode_fn,
     ``{frame_id, reason}`` for frames whose WCS/pixels could not be measured;
     failures become refusals in the plan.
 
-    ``progress_callback`` (REWORK-3): when provided, one call is emitted per
-    decoded frame with the EXACT engine call shape ``(message, None, level)``
-    used by ``zemosaic_zegrid_mode._emit`` (message tagged ``[ZEGRID]``, level
-    an uppercase string). This keeps the GUI progress bar alive during the
-    extra decode pass on large corpora (5019 frames on the real corpus) — the
-    estimation phase is never silent again. A failing callback is swallowed
-    exactly like the engine does (progress must never fail the run).
+    ``workers`` (REWORK-4): when ``> 1`` AND the corpus has at least
+    :data:`MIN_PARALLEL_FRAMES` frames, the per-frame work (decode + star
+    detection + WCS) runs through the engine's OWN parallel machinery
+    (``parallel.pmap``, the same mechanism ``compute_global_gauge`` uses);
+    every worker returns only the compact :class:`FrameMeasurement` (memory
+    O(1 frame) per worker, never the decoded pixels), results are ordered in
+    task order, and per-frame failures stay fail-closed in the same list.
+    Any pmap unavailability, pickling failure or pool failure falls back to
+    the deterministic sequential loop (same science, same failures). The
+    plan derivation happens in the PARENT exactly as before, so the anchored
+    plan (anchor = first frame in stable frame-id order, coefficients,
+    digest) is bit-identical sequential vs parallel.
+
+    ``progress_callback`` (REWORK-3): one call is emitted per completed
+    frame — from the PARENT, as results arrive (``pmap``'s own progress hook),
+    never from the workers — with the EXACT engine call shape
+    ``(message, None, level)`` used by ``zemosaic_zegrid_mode._emit``
+    (message tagged ``[ZEGRID]``, level an uppercase string). This keeps the
+    GUI progress bar alive during the extra decode pass on large corpora
+    (5019 frames on the real corpus); a failing callback is swallowed exactly
+    like the engine does (progress must never fail the run).
     """
+    total = len(descs)
+    ordered = list(descs)
+    if (
+        workers is not None
+        and int(workers) > 1
+        and total >= MIN_PARALLEL_FRAMES
+    ):
+        try:
+            # Lazy import: the module stays importable without the engine;
+            # ``parallel`` is already loaded by any product run.
+            from zemosaic.core.zegrid import parallel as _zpar
+
+            tasks = [(d, decode_fn) for d in ordered]
+            results = _zpar.pmap(
+                _measure_frames_worker, tasks, int(workers),
+                progress_callback=(
+                    (lambda done, _t, _o=ordered, _p=progress_callback:
+                        _measure_progress_note(done, _t, _o, _p))
+                    if progress_callback is not None else None
+                ),
+            )
+            measurements = [
+                r for r in results if isinstance(r, FrameMeasurement)
+            ]
+            failures = [
+                r.to_dict() for r in results
+                if isinstance(r, _MeasureFailure)
+            ]
+            return measurements, failures
+        except Exception:  # noqa: BLE001 - deterministic sequential fallback
+            pass
     measurements: list[FrameMeasurement] = []
     failures: list[dict] = []
-    total = len(descs)
-    for index, d in enumerate(descs):
+    for index, d in enumerate(ordered):
         fid = str(d.frame_id.logical_path)
         if progress_callback is not None:
-            try:
-                progress_callback(
-                    f"[ZEGRID] ZeGrid: estimating relative photometric "
-                    f"normalization — frame {index + 1}/{total} ({fid})",
-                    None,
-                    "INFO",
-                )
-            except Exception:  # noqa: BLE001 - progress never fatal
-                pass
+            _measure_progress_note(index + 1, total, ordered, progress_callback)
         try:
             hwc = np.asarray(decode_fn(d), dtype=np.float32)
             pos, flux, peak = detect_stars(hwc)

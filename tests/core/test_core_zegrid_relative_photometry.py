@@ -620,6 +620,118 @@ def test_plan_for_run_transmits_progress_callback(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# 8c. REWORK-4: parallel measurement path (pmap) — progress + determinism
+# ---------------------------------------------------------------------------
+
+import hashlib as _hashlib
+import re as _re
+
+from zemosaic.core.zegrid import geometry as zg
+
+
+def _make_desc(name, h=96, w=128):
+    """Minimal descriptor (no FITS needed: decode functions are test-local)."""
+    return zg.FrameDescriptor(
+        frame_id=zg.FrameId(name), source_path="",
+        shape_hw=(h, w), wcs_header="", header_sha256="", instrument="",
+    )
+
+
+def _noise_decode(desc):
+    """Module-level (picklable) deterministic decode: noise HWC per frame id."""
+    seed = int(
+        _hashlib.sha256(str(desc.frame_id.logical_path).encode()).hexdigest()[:8],
+        16,
+    )
+    rng = np.random.default_rng(seed)
+    h, w = desc.shape_hw
+    return (900.0 + rng.normal(0.0, 25.0, (h, w, 3))).astype(np.float32)
+
+
+_SMALL_SHAPE = (300, 240)
+
+
+def _scene_decode(desc):
+    """Module-level (picklable) deterministic decode: a synthetic star scene.
+
+    The scene is the SAME for every frame (identical content, like two
+    renderings of one field), so the anchored plan is fully RESOLVED and the
+    sequential vs parallel digest can be compared strictly.
+    """
+    h, w = _SMALL_SHAPE
+    chw = synth_scene(
+        shape=(h, w), nstars=200, seed=21,
+        flux_lo=400.0, flux_hi=9000.0, noise=20.0,
+    )
+    return np.ascontiguousarray(np.moveaxis(chw, 0, -1), dtype=np.float32)
+
+
+def test_detect_stars_hwc_and_chw_equivalent():
+    """REWORK-4 fix: the product decode layout (HWC, channel-last) and the
+    synthetic CHW layout must yield IDENTICAL detections. Before the fix,
+    HWC input was misinterpreted as (W, 3) and the real-corpus estimation
+    found no stars at all."""
+    chw = synth_scene(
+        shape=(300, 240), nstars=200, seed=22,
+        flux_lo=400.0, flux_hi=9000.0, noise=20.0,
+    ).astype(np.float32)
+    hw = np.ascontiguousarray(np.moveaxis(chw, 0, -1), dtype=np.float32)
+    p_chw, f_chw, k_chw = rp.detect_stars(chw)
+    p_hw, f_hw, k_hw = rp.detect_stars(hw)
+    assert len(p_chw) >= 30  # the detection really runs on this scene
+    assert np.array_equal(p_chw, p_hw)
+    assert np.array_equal(f_chw, f_hw)
+    assert np.array_equal(k_chw, k_hw)
+
+
+def test_parallel_measurement_emits_progress_per_frame():
+    """REWORK-4: the parallel path still emits one progress call per completed
+    frame, from the PARENT (pmap's hook), engine shape (message, None, INFO)."""
+    descs = [_make_desc(f"p{i}.fits") for i in range(10)]
+    calls: list = []
+    measurements, failures = rp.measure_frames(
+        descs, _noise_decode,
+        progress_callback=lambda *a: calls.append(a),
+        workers=2,
+    )
+    assert len(measurements) == 10 and not failures
+    assert len(calls) == 10  # one call per completed frame
+    for k, c in enumerate(calls):
+        assert c[0].startswith(
+            "[ZEGRID] ZeGrid: estimating relative photometric "
+        )
+        assert f"frame {k + 1}/10" in c[0]
+        assert c[1] is None
+        assert c[2] == "INFO"
+
+
+def test_parallel_plan_identical_to_sequential():
+    """REWORK-4: the anchored plan is BIT-IDENTICAL sequential vs parallel
+    (same anchor, same per-frame coefficients, same links, same digest)."""
+    descs = [_make_desc(f"f{i:02d}.fits") for i in range(10)]
+    ms_seq, failures_seq = rp.measure_frames(
+        descs, _scene_decode, workers=None
+    )
+    plan_seq = rp.build_plan(ms_seq, overlap_fn=rp.full_overlap)
+    plan_seq.assert_resolved()
+
+    ms_par, failures_par = rp.measure_frames(
+        descs, _scene_decode, workers=2
+    )
+    plan_par = rp.build_plan(ms_par, overlap_fn=rp.full_overlap)
+    plan_par.assert_resolved()
+
+    assert not failures_seq and not failures_par
+    assert plan_seq.anchor_frame_id == plan_par.anchor_frame_id
+    assert plan_seq.factors == plan_par.factors
+    assert plan_seq.links == plan_par.links
+    assert plan_seq.sha256() == plan_par.sha256()
+    # and each frame carries a close-to-unity factor (identical content)
+    for fid, coeffs in plan_seq.factors.items():
+        assert coeffs == pytest.approx([1.0, 1.0, 1.0], rel=1e-3), fid
+
+
+# ---------------------------------------------------------------------------
 # 9. Product wiring: the armed decode hook applies the factors exactly once,
 #    OFF stays bit-identical
 # ---------------------------------------------------------------------------
