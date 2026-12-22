@@ -117,6 +117,8 @@ from zemosaic.core.canonical_stacking import (
     CanonicalStackFailure,
     CanonicalStackValidationError,
     FrameExclusion,
+    _MIN_COMMON_FLOOR,
+    _MIN_QUALITY_SAMPLES,
     _compute_min_common,
     _sky_mean_channel,
     compute_canonical_quality_weights,
@@ -5991,6 +5993,19 @@ def compute_cell_gauge(provider, request, *, workers: int = 1) -> "CellGaugeResu
             reference_frame_id=None,
             reference_support=None,
         )
+
+    # ZM-ZEGRID-INPUT-GUARDS: when even the best frame has fewer valid pixels
+    # than the noise estimator needs, no frame of this Cell has a measurable
+    # noise and the estimator would abort the run. With normalization, every
+    # other frame is already excluded (``_MIN_COMMON_FLOOR`` is the same 256 px)
+    # and the reference weighs 1.0 whatever its noise. Without normalization,
+    # nothing is excluded: all frames are kept with equal weights.
+    if (
+        request.reference_index is None
+        and int(counts.max()) < min(_MIN_QUALITY_SAMPLES, _MIN_COMMON_FLOOR)
+        and str(request.weighting).strip().lower() != "none"
+    ):
+        request = replace(request, weighting="none")
 
     # FROZEN estimator, reused verbatim: reference = greatest valid support
     # (tie -> lowest sorted index), per-frame offsets against that local reference.

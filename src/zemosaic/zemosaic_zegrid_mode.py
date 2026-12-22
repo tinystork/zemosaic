@@ -138,6 +138,7 @@ from .core.zegrid import instrumentation as zin
 from .core.zegrid import mosaic as zmosaic
 from .core.zegrid import observability as zobs
 from .core.zegrid import parallel as zpar
+from .core.zegrid import input_checks as zinchk
 from .core.zegrid import percell_tile as zpercell
 from .core.zegrid import photometric as zphot
 from .core.zegrid import ram_contract as rcontract
@@ -24978,6 +24979,99 @@ def _discard_attempt_output_dir(output_dir) -> None:
         pass
 
 
+def _refuse_mixed_value_scales(
+    descs, output_dir, *, resumed, progress_callback, log_line,
+) -> None:
+    """Refuse a NEW run that mixes 0-1 images with raw counts.
+
+    Noise-variance weights are ``1/sigma**2``: 0-1 images outweigh raw counts
+    by about nine orders of magnitude, so the raw frames silently vanish from
+    every shared Cell. A resumed run only warns: its inputs are already frozen.
+    """
+    groups = zinchk.group_by_value_scale(
+        (str(d.source_path) for d in descs), _section_image_hdu
+    )
+    unit = groups[zinchk.SCALE_UNIT]
+    counts = groups[zinchk.SCALE_COUNTS]
+    if not unit or not counts:
+        return
+    summary = (
+        f"mixed value scales: {len(unit)} image(s) use 0-1 values and "
+        f"{len(counts)} use raw counts (0-65535). The 0-1 images would "
+        "outweigh the others almost completely in shared Cells"
+    )
+    if resumed:
+        msg = f"ZeGrid: {summary}. Resuming the frozen run unchanged."
+        _emit(msg, lvl="WARN", callback=progress_callback)
+        log_line(msg)
+        return
+    listing = Path(output_dir) / "zegrid_mixed_scales.txt"
+    try:
+        listing.write_text(
+            "".join(
+                f"{scale}\t{path}\n"
+                for scale in (zinchk.SCALE_UNIT, zinchk.SCALE_COUNTS)
+                for path in groups[scale]
+            ),
+            encoding="utf-8",
+        )
+        where = f"Full list: {listing}"
+    except OSError:
+        where = "The full list could not be written"
+    examples = ", ".join(Path(p).name for p in unit[:3])
+    msg = (
+        f"ZeGrid refused before the gauge: {summary}. Stack each group in its "
+        "own run, or convert them to one scale. No image was changed or "
+        f"removed. 0-1 examples: {examples}. {where}."
+    )
+    _emit(msg, lvl="ERROR", callback=progress_callback)
+    log_line(msg)
+    raise RuntimeError(msg)
+
+
+def _refuse_unusable_global_gauge_cells(
+    cell_ctxs, global_gauge, global_frame_ids, *, progress_callback, log_line,
+) -> None:
+    """Report global-gauge exclusions per Cell; refuse covered-but-unusable Cells.
+
+    Runs before any Cell is stacked and before a new durable store is created.
+    """
+    report = zinchk.global_gauge_cell_report(
+        ((cell.cell_id, mem.patch_ids) for (_r, _c, cell, _p, mem) in cell_ctxs),
+        global_gauge.weight_active,
+        global_frame_ids,
+    )
+    if not report["excluded_frames"]:
+        return
+    msg = (
+        "ZeGrid: the global gauge excludes "
+        f"{report['excluded_frames']} of {report['total_frames']} frame(s); "
+        f"{report['affected_cells']} of {report['covered_cells']} covered "
+        "Cell(s) lose at least one contributor."
+    )
+    _emit(msg, lvl="WARN", callback=progress_callback)
+    log_line(msg)
+    blocked = report["blocked_cells"]
+    if not blocked:
+        return
+    log_line(
+        "ZeGrid: covered Cells without any usable frame: "
+        + ", ".join(f"{cid} ({n} image(s))" for cid, n in blocked)
+    )
+    shown = ", ".join(cid for cid, _n in blocked[:8])
+    more = f", +{len(blocked) - 8} more" if len(blocked) > 8 else ""
+    msg = (
+        "ZeGrid refused before stacking: "
+        f"{len(blocked)} Cell(s) contain images but the global gauge excluded "
+        f"all of them ({shown}{more}). This is not a GPU or memory problem. "
+        "Set 'Cell gauge mode' to Auto or Per cell and start in a NEW output "
+        "folder; no image was removed."
+    )
+    _emit(msg, lvl="ERROR", callback=progress_callback)
+    log_line(msg)
+    raise RuntimeError(msg)
+
+
 def _run_single(
     frames_info,
     input_folder,
@@ -25955,6 +26049,12 @@ def _run_single(
     with timings.timed("setup"):
         descs, rejected = _build_frame_descriptors(
             frames_info, input_folder, progress_callback, sip_mode=sip_mode
+        )
+        _refuse_mixed_value_scales(
+            descs, output_dir,
+            resumed=_resume_boot is not None,
+            progress_callback=progress_callback,
+            log_line=_log_line,
         )
         if _resume_geometry is not None:
             # REWORK-1: consume the stored canvas/WCS. The descriptors are only
@@ -28877,6 +28977,23 @@ def _run_single(
         # consume the SAME single-source decision, and the frozen science
         # contract cannot disagree with what actually produced the Cells.
         science_config = replace(science_config, backend=_effective_backend)
+
+    if (
+        zphot.resolve_cell_gauge_mode(
+            getattr(science_config, "cell_gauge_mode", None)
+        )
+        == zphot.CELL_GAUGE_MODE_GLOBAL
+    ):
+        try:
+            _refuse_unusable_global_gauge_cells(
+                cell_ctxs, global_gauge, global_frame_ids,
+                progress_callback=progress_callback, log_line=_log_line,
+            )
+        except RuntimeError as _cells_exc:
+            if _resume_boot is not None:
+                _resume_runtime["refusal"] = str(_cells_exc)
+                _resume_boot.close()
+            raise
 
     # ZM-GPU-05 step C: resolve ONCE whether the guarded native-GPU reductions
     # are EFFECTIVE for this run, AFTER the final admission, the effective
@@ -37264,7 +37381,10 @@ def _run_single(
                 raise _R55RunConservedResults(
                     "R55_RUN_RESULTS_CONSERVED",
                     (
-                        f"GPU refusal after {_preserved_accepted} accepted "
+                        f"cause: {_gpu_reason}: "
+                        f"{_r55_bounded_text(_gpu_detail, 600)}"
+                        f"{_failing_note} Run stopped after "
+                        f"{_preserved_accepted} accepted "
                         "cell(s); CPU reuse refused (no numeric parity "
                         "qualification); retained pending cells="
                         f"{(_preserved_snapshot or {}).get('counts', {}).get('pending', 0)}; "
@@ -37280,7 +37400,9 @@ def _run_single(
                         "reason_code": "R55_RUN_RESULTS_CONSERVED",
                         "category": str(_conservation_category),
                         "detail": (
-                            "GPU refusal after accepted cells; accepted "
+                            "run stopped after accepted cells "
+                            f"({_gpu_reason}: "
+                            f"{_r55_bounded_text(_gpu_detail, 600)}); accepted "
                             "payloads retained in memory"
                         ),
                         "failure_classification": dict(_pool_failure),
