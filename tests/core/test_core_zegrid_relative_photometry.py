@@ -705,6 +705,78 @@ def test_parallel_measurement_emits_progress_per_frame():
         assert c[2] == "INFO"
 
 
+def _tiny_fits_descs(tmp_path, n=10):
+    """n tiny noise FITS descriptors (real decode via the product loader)."""
+    import astropy.io.fits as pyfits
+
+    rng = np.random.default_rng(5)
+    descs = []
+    for i in range(n):
+        arr = (900.0 + rng.normal(0.0, 20.0, (96, 128))).astype(np.float32)
+        path = tmp_path / f"g{i:02d}.fits"
+        pyfits.writeto(path, arr, overwrite=True)
+        descs.append(
+            zg.FrameDescriptor(
+                frame_id=zg.FrameId(path.name), source_path=str(path),
+                shape_hw=(96, 128), wcs_header="", header_sha256="",
+                instrument="",
+            )
+        )
+    return descs
+
+
+def test_plan_for_run_auto_workers_selects_parallel(tmp_path):
+    """REWORK-5 defect 1: ``workers=None`` (auto at setup) must STILL engage
+    the parallel path — the effective count is resolved from the host, and the
+    journal says "parallel (... workers)"."""
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    assert zz._resolve_relative_photometry_workers(None) > 1  # on this host
+    descs = _tiny_fits_descs(tmp_path, n=10)
+    calls: list = []
+    rec = lambda *a: calls.append(a)
+    with pytest.raises(RuntimeError, match="refused before the gauge"):
+        zz._relative_photometry_plan_for_run(
+            descs, resumed=False, resume_identity=None,
+            progress_callback=rec, log_line=rec,
+        )
+    journaled = " ".join(
+        str(c[0]) for c in calls if c and isinstance(c[0], str)
+    )
+    assert "estimating relative photometric normalization on 10 frame(s)" in journaled
+    assert "in parallel (" in journaled
+    assert "workers)" in journaled
+
+
+def test_plan_for_run_emits_stage_progress(tmp_path):
+    """REWORK-5 defect 2: the estimation ALSO feeds the 3-int stage wire
+    ("zegrid:setup", current, total) so the GUI tile counter advances, while
+    the r3 console form stays intact."""
+    import zemosaic.zemosaic_zegrid_mode as zz
+
+    descs = _tiny_fits_descs(tmp_path, n=10)
+    calls: list = []
+    rec = lambda *a: calls.append(a)
+    with pytest.raises(RuntimeError, match="refused before the gauge"):
+        zz._relative_photometry_plan_for_run(
+            descs, resumed=False, resume_identity=None,
+            progress_callback=rec, log_line=rec,
+        )
+    stage = [
+        c for c in calls
+        if len(c) == 3 and isinstance(c[0], str) and c[0].startswith("zegrid:")
+        and isinstance(c[1], int) and isinstance(c[2], int)
+    ]
+    assert stage, "no stage progress was emitted"
+    assert stage[0][0] == "zegrid:setup"
+    assert stage[0][2] == 10  # stage total = frames being measured
+    assert stage[-1][1] == 10  # completion is ALWAYS signalled, even throttled
+    # r3 console progress per frame is untouched
+    msgs = [c for c in calls if len(c) == 3 and c[2] == "INFO"]
+    assert len(msgs) == 10
+    assert "frame 1/10" in msgs[0][0]
+
+
 def test_parallel_plan_identical_to_sequential():
     """REWORK-4: the anchored plan is BIT-IDENTICAL sequential vs parallel
     (same anchor, same per-frame coefficients, same links, same digest)."""

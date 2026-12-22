@@ -895,7 +895,7 @@ def _measure_frames_worker(task) -> object:
 
 
 def _measure_progress_note(done, total, ordered, progress_callback) -> None:
-    """Parent-side per-completed-frame progress emission (machine shape)."""
+    """Parent-side per-completed-frame console progress (machine shape)."""
     if progress_callback is None:
         return
     try:
@@ -910,9 +910,25 @@ def _measure_progress_note(done, total, ordered, progress_callback) -> None:
         pass
 
 
+def _measure_stage_note(done, total, stage_callback) -> None:
+    """Parent-side per-completed-frame STAGE progress (REWORK-5).
+
+    ``stage_callback(done, total)`` feeds the GUI phase/tile counter through
+    the engine's 3-int progress wire (``progress_callback(stage, current,
+    total)`` — see ``_stage_live`` in the orchestrator). Never fatal.
+    """
+    if stage_callback is None:
+        return
+    try:
+        stage_callback(int(done), int(total))
+    except Exception:  # noqa: BLE001 - progress never fatal
+        pass
+
+
 def measure_frames(descs, decode_fn,
                    progress_callback=None,
-                   workers: int | None = None) -> tuple[list, list]:
+                   workers: int | None = None,
+                   stage_callback=None) -> tuple[list, list]:
     """Measure every frame descriptor with an existing decoder.
 
     ``decode_fn(desc) -> HWC float32`` (the product decoder, called BEFORE the
@@ -942,6 +958,12 @@ def measure_frames(descs, decode_fn,
     GUI progress bar alive during the extra decode pass on large corpora
     (5019 frames on the real corpus); a failing callback is swallowed exactly
     like the engine does (progress must never fail the run).
+
+    ``stage_callback`` (REWORK-5, optional): ``callable(done, total)`` invoked
+    per completed frame — from the PARENT too — and forwarded by the product
+    wiring to the engine's 3-int stage wire (``progress_callback(stage,
+    current, total)``), so the GUI tile counter advances during the estimation
+    instead of staying stuck at 0/N. Never fatal.
     """
     total = len(descs)
     ordered = list(descs)
@@ -955,13 +977,18 @@ def measure_frames(descs, decode_fn,
             # ``parallel`` is already loaded by any product run.
             from zemosaic.core.zegrid import parallel as _zpar
 
+            def _parallel_progress(done, _t):
+                _measure_stage_note(done, _t, stage_callback)
+                _measure_progress_note(done, _t, ordered, progress_callback)
+
             tasks = [(d, decode_fn) for d in ordered]
             results = _zpar.pmap(
                 _measure_frames_worker, tasks, int(workers),
                 progress_callback=(
-                    (lambda done, _t, _o=ordered, _p=progress_callback:
-                        _measure_progress_note(done, _t, _o, _p))
-                    if progress_callback is not None else None
+                    _parallel_progress if (
+                        progress_callback is not None
+                        or stage_callback is not None
+                    ) else None
                 ),
             )
             measurements = [
@@ -978,6 +1005,7 @@ def measure_frames(descs, decode_fn,
     failures: list[dict] = []
     for index, d in enumerate(ordered):
         fid = str(d.frame_id.logical_path)
+        _measure_stage_note(index + 1, total, stage_callback)
         if progress_callback is not None:
             _measure_progress_note(index + 1, total, ordered, progress_callback)
         try:

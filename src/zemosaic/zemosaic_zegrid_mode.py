@@ -25073,6 +25073,38 @@ def _discard_attempt_output_dir(output_dir) -> None:
         pass
 
 
+#: REWORK-5: cap for the estimation worker pool when the run requests "auto"
+#: (the per-frame work is CPU-bound decode + star detection; 8 workers is a
+#: reasonable ceiling, never oversubscribes a host).
+_RELATIVE_PHOTOMETRY_MAX_WORKERS = 8
+
+
+def _resolve_relative_photometry_workers(workers) -> int:
+    """REWORK-5: EFFECTIVE worker count for the estimation pool.
+
+    ``workers`` is the run's worker request (``None`` = "auto" at setup time).
+    ``None``/auto resolves to the host CPU count capped at
+    :data:`_RELATIVE_PHOTOMETRY_MAX_WORKERS`, so a 16-core machine actually
+    uses the parallel path (the r4 wiring fell back to sequential because the
+    raw run parameter was still ``None`` during setup). ``1`` keeps the
+    historical sequential path. Mirrors ``resolve_gauge_workers``'s clamping
+    style.
+    """
+    try:
+        cpu = int(os.cpu_count() or 1)
+    except Exception:  # noqa: BLE001 - a broken probe never crashes the run
+        cpu = 1
+    if workers is None or isinstance(workers, bool):
+        base = cpu
+    else:
+        try:
+            base = int(workers)
+        except (TypeError, ValueError):
+            base = cpu
+    base = max(1, int(base))
+    return max(1, min(base, max(1, cpu), _RELATIVE_PHOTOMETRY_MAX_WORKERS))
+
+
 def _relative_photometry_enabled(zconfig) -> bool:
     """Whether the opt-in relative photometric normalization is requested.
 
@@ -25141,17 +25173,24 @@ def _relative_photometry_plan_for_run(
             "refused by the strict identity comparison)"
         )
         return plan
-    # REWORK-3/4: the GUI must stay alive during the extra decode pass — the
+    # REWORK-3/4/5: the GUI must stay alive during the extra decode pass — the
     # start is journaled and measure_frames emits one progress call per frame
     # through the SAME progress_callback the setup phase uses. REWORK-4: the
     # per-frame work reuses the engine's OWN parallel machinery (``pmap``,
-    # same as the gauge) when the run already has workers available; the
-    # measurement function is a MODULE-LEVEL picklable wrapper, so spawned
-    # (Windows) workers can decode too.
+    # same as the gauge); the measurement function is a MODULE-LEVEL picklable
+    # wrapper, so spawned (Windows) workers can decode too. REWORK-5: when the
+    # run parameter is still ``None``/"auto" at setup (r4 defect), an EFFECTIVE
+    # worker count is resolved (CPU-capped) so the parallel path actually
+    # engages, and a throttled STAGE emitter feeds the 3-int progress wire
+    # ("zegrid:setup", current, total) so the GUI tile counter advances.
+    _relphot_workers = _resolve_relative_photometry_workers(workers)
+    _relphot_parallel = (
+        _relphot_workers > 1
+        and len(descs) >= zrelph.MIN_PARALLEL_FRAMES
+    )
     _relphot_mode = (
-        f"parallel ({int(workers)} workers)"
-        if (workers is not None and int(workers) > 1)
-        else "sequential"
+        f"parallel ({int(_relphot_workers)} workers)"
+        if _relphot_parallel else "sequential"
     )
     log_line(
         "ZeGrid: estimating relative photometric normalization on "
@@ -25159,10 +25198,28 @@ def _relative_photometry_plan_for_run(
         "frame; the legacy mixed-scale refusal is replaced by the photometric "
         "constraints)"
     )
+    _relphot_stage_state = [0.0]  # last stage emission (monotonic seconds)
+    _stage_total = int(len(descs))
+
+    def _relphot_stage(done, total):
+        if progress_callback is None:
+            return
+        now = time.monotonic()
+        if (now - _relphot_stage_state[0]) < 0.5 and int(done) < _stage_total:
+            return  # throttled: the GUI counter updates ~2x/s, always at 100%
+        _relphot_stage_state[0] = now
+        try:
+            # 3-int stage wire, same form as ``_stage_live`` (REWORK-5): the
+            # GUI tile counter advances during the estimation.
+            progress_callback("zegrid:setup", int(done), _stage_total)
+        except Exception:  # noqa: BLE001 - progress never fatal
+            pass
+
     measurements, failures = zrelph.measure_frames(
         descs, _relative_photometry_decode_frame,
         progress_callback=progress_callback,
-        workers=workers,
+        workers=_relphot_workers,
+        stage_callback=_relphot_stage,
     )
     if failures:
         raise RuntimeError(
