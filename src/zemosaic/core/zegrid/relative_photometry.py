@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
@@ -685,6 +686,9 @@ def build_plan(
     min_overlap_fraction: float = MIN_OVERLAP_FRACTION,
     match_radius_px: float = MATCH_RADIUS_PX,
     overlap_fn: Callable[[FrameMeasurement, FrameMeasurement], float] | None = None,
+    progress_callback=None,
+    stage_callback=None,
+    workers: int | None = None,
 ) -> RelativePhotometryPlan:
     """Build the anchored relative-photometry plan for a set of measurements.
 
@@ -724,6 +728,9 @@ def build_plan(
         match_radius_px=match_radius_px,
         overlap_fn=overlap_fn,
         _prefilter=True,
+        progress_callback=progress_callback,
+        stage_callback=stage_callback,
+        workers=workers,
     )
 
 
@@ -827,6 +834,139 @@ def _wcs_bboxes_may_intersect(a, b) -> bool:
     return False
 
 
+#: REWORK-7: minimum number of candidate pairs before the footprint
+#: precomputation uses the parallel pool (below, sequential is faster).
+_PARALLEL_OVERLAP_MIN = 256
+#: REWORK-7: console progress throttle for the plan build (resolved frames).
+_PLAN_CONSOLE_THROTTLE = 50
+
+
+def _candidate_pairs(ordered, bboxes) -> list[tuple[int, int]]:
+    """REWORK-7: enumerate (i, j) frame pairs whose sky boxes MAY intersect.
+
+    Every pair whose boxes are NOT provably disjoint is a candidate (a
+    ``None`` box — unknown geometry — is a candidate with everyone). The O(N^2)
+    box test is vectorized per row (numpy), so it never materialises the full
+    N^2 matrix; only the (small) candidate list is returned. Pairs with
+    disjoint boxes have overlap 0 and are excluded from the (independent)
+    footprint computation without changing the result.
+    """
+    n = len(ordered)
+    if n < 2:
+        return []
+    ids = [str(m.frame_id) for m in ordered]
+    ra_lo = np.array([(bboxes.get(i) or [0.0])[0] if bboxes.get(i) else -np.inf
+                      for i in ids])
+    ra_hi = np.array([(bboxes.get(i) or [0.0])[1] if bboxes.get(i) else np.inf
+                      for i in ids])
+    dc_lo = np.array([(bboxes.get(i) or [0.0])[2] if bboxes.get(i) else -np.inf
+                      for i in ids])
+    dc_hi = np.array([(bboxes.get(i) or [0.0])[3] if bboxes.get(i) else np.inf
+                      for i in ids])
+    cand: list[tuple[int, int]] = []
+    for i in range(n - 1):
+        j = np.arange(i + 1, n)
+        dec_ok = (dc_hi[j] >= dc_lo[i]) & (dc_lo[j] <= dc_hi[i])
+        # RA interval overlap, RA wrap-safe via +/- 360 deg shifts
+        ra_ok = (
+            ((ra_hi[j] + 0.0) >= ra_lo[i]) & ((ra_lo[j] + 0.0) <= ra_hi[i])
+        ) | (
+            ((ra_hi[j] + 360.0) >= ra_lo[i]) & ((ra_lo[j] + 360.0) <= ra_hi[i])
+        ) | (
+            ((ra_hi[j] - 360.0) >= ra_lo[i]) & ((ra_lo[j] - 360.0) <= ra_hi[i])
+        )
+        for jj in j[dec_ok & ra_ok]:
+            cand.append((int(i), int(jj)))
+    return cand
+
+
+_PAIR_WCS = []
+_PAIR_SHAPE = []
+_PAIR_ID = []
+
+
+def _init_overlap_worker(wcs_list, shape_list, id_list) -> None:
+    """REWORK-7: start-method-agnostic initializer for the footprint pool.
+
+    The WCS objects are shipped ONCE per worker process (initargs), never per
+    task — pickling a WCS per pair was dominating the transport. Workers then
+    read the frame geometry from module globals, exactly like the gauge's
+    reference-memmap initializer.
+    """
+    global _PAIR_WCS, _PAIR_SHAPE, _PAIR_ID
+    _PAIR_WCS = list(wcs_list)
+    _PAIR_SHAPE = list(shape_list)
+    _PAIR_ID = list(id_list)
+
+
+def _footprint_pair_idx_worker(task):
+    """REWORK-7: picklable worker — one footprint for the (i, j) pair, read
+    from the initializer-provided module globals (tiny index tasks). Pure
+    function: parallel results are bit-identical to the sequential call.
+    """
+    i, j = task
+    ov = footprint_overlap_fraction(
+        _PAIR_WCS[i], _PAIR_SHAPE[i], _PAIR_WCS[j], _PAIR_SHAPE[j]
+    )
+    return (_PAIR_ID[i], _PAIR_ID[j], ov)
+
+
+def _compute_pair_overlaps(ordered, candidates, *, workers, progress_callback=None):
+    """REWORK-7: footprint of every candidate pair, computed ONCE (parallel
+    via the engine's own ``parallel.pmap`` when worthwhile, else sequential).
+    Returns ``{(fid_a, fid_b): ov}`` (ids in stable sorted order). Deterministic:
+    the values are pure per-pair functions; pmap preserves task order and the
+    initializer ships the geometry once per worker.
+    """
+    out: dict[tuple[str, str], float] = {}
+    if not candidates:
+        return out
+    wcs_list = [m.wcs for m in ordered]
+    shape_list = [tuple(int(v) for v in m.shape_hw) for m in ordered]
+    id_list = [str(m.frame_id) for m in ordered]
+    tasks = [(i, j) for (i, j) in candidates]
+    total = len(tasks)
+
+    def _throttled_progress(done, _t, _state=[0.0]):
+        if progress_callback is None:
+            return
+        now = time.monotonic()
+        if (now - _state[0]) < 0.5 and int(done) < total:
+            return
+        _state[0] = now
+        try:
+            progress_callback(
+                f"[ZEGRID] ZeGrid: building relative photometric plan — "
+                f"precomputing pair overlaps {int(done)}/{int(total)}",
+                None, "INFO",
+            )
+        except Exception:  # noqa: BLE001 - progress never fatal
+            pass
+
+    if workers is not None and int(workers) > 1 and total >= _PARALLEL_OVERLAP_MIN:
+        try:
+            from zemosaic.core.zegrid import parallel as _zpar
+
+            results = _zpar.pmap(
+                _footprint_pair_idx_worker, tasks, int(workers),
+                initializer=_init_overlap_worker,
+                initargs=(wcs_list, shape_list, id_list),
+                progress_callback=_throttled_progress if progress_callback else None,
+            )
+            for fa, fb, ov in results:
+                out[(str(fa), str(fb))] = float(ov)
+            return out
+        except Exception:  # noqa: BLE001 - deterministic sequential fallback
+            pass
+    # sequential fallback: arm the globals here, then reuse the same worker
+    _init_overlap_worker(wcs_list, shape_list, id_list)
+    for idx, task in enumerate(tasks):
+        fa, fb, ov = _footprint_pair_idx_worker(task)
+        out[(str(fa), str(fb))] = float(ov)
+        _throttled_progress(idx + 1, total)
+    return out
+
+
 def _build_plan_impl(
     measurements: Sequence[FrameMeasurement],
     *,
@@ -835,6 +975,9 @@ def _build_plan_impl(
     match_radius_px: float,
     overlap_fn,
     _prefilter: bool,
+    progress_callback=None,
+    stage_callback=None,
+    workers: int | None = None,
 ) -> RelativePhotometryPlan:
     ordered = sorted(
         (m for m in measurements), key=lambda m: str(m.frame_id)
@@ -862,20 +1005,59 @@ def _build_plan_impl(
     # REWORK-6: one WCS sky bbox per frame (computed once), used by the
     # cheap disjoint-box pre-filter inside ``_overlap``.
     bboxes = None
+    pair_ov: dict[tuple[str, str], float] = {}
     if _prefilter and overlap_fn is None:
         bboxes = {
             str(m.frame_id): _footprint_wcs_bbox(m.wcs, m.shape_hw)
             for m in ordered
         }
+        # REWORK-7: enumerate the candidate pairs (boxes may intersect) and
+        # compute their footprints ONCE (parallel pmap when worthwhile), so
+        # neither the BFS nor the refusals walk recomputes a footprint.
+        candidates = _candidate_pairs(ordered, bboxes)
+        pair_ov = _compute_pair_overlaps(
+            ordered, candidates, workers=workers,
+            progress_callback=progress_callback,
+        )
+    # REWORK-7: throttled console + stage progress for the resolution walk
+    _plan_state = [0.0]
+
+    def _plan_progress(resolved: int, total: int) -> None:
+        if progress_callback is None and stage_callback is None:
+            return
+        if stage_callback is not None:
+            try:
+                stage_callback(int(resolved), int(total))
+            except Exception:  # noqa: BLE001 - progress never fatal
+                pass
+        if progress_callback is not None:
+            now = time.monotonic()
+            if (now - _plan_state[0]) < 0.2 and resolved < total:
+                return
+            _plan_state[0] = now
+            try:
+                progress_callback(
+                    f"[ZEGRID] ZeGrid: building relative photometric plan — "
+                    f"resolved {int(resolved)}/{int(total)}",
+                    None, "INFO",
+                )
+            except Exception:  # noqa: BLE001 - progress never fatal
+                pass
 
     def _overlap(a: FrameMeasurement, b: FrameMeasurement) -> float:
         if overlap_fn is not None:
             return float(overlap_fn(a, b))
         if a.wcs is None or b.wcs is None:
             return 0.0
+        # REWORK-7: the precomputed overlaps are keyed in STABLE (sorted)
+        # frame-id order, so normalize the lookup — otherwise the on-demand
+        # footprint would silently recompute every pair (correct, but slow).
+        key = tuple(sorted((str(a.frame_id), str(b.frame_id))))
+        if key in pair_ov:
+            return pair_ov[key]
         if bboxes is not None:
-            ba = bboxes.get(str(a.frame_id))
-            bb = bboxes.get(str(b.frame_id))
+            ba = bboxes.get(key[0])
+            bb = bboxes.get(key[1])
             if ba is not None and bb is not None and not _wcs_bboxes_may_intersect(ba, bb):
                 return 0.0  # provably disjoint: overlap is 0 either way
         try:
@@ -886,6 +1068,7 @@ def _build_plan_impl(
             return 0.0
 
     by_id = {str(m.frame_id): m for m in ordered}
+    resolved_count = 1  # the anchor is resolved by construction
     queue = [anchor]
     while queue:
         parent_id = queue.pop(0)
@@ -954,6 +1137,9 @@ def _build_plan_impl(
             )
             links_depth[child_id] = depth
             queue.append(child_id)
+            resolved_count += 1
+            _plan_progress(resolved_count, len(ordered))
+    _plan_progress(len(ordered), len(ordered))  # always signal completion
     # Every measurement that got no coefficient is an explicit refusal.
     for m in ordered:
         fid = str(m.frame_id)

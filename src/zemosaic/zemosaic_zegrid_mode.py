@@ -25229,7 +25229,22 @@ def _relative_photometry_plan_for_run(
             )
             + (f" (+{len(failures) - 8} more)" if len(failures) > 8 else "")
         )
-    plan = zrelph.build_plan(measurements)
+    # REWORK-7: build_plan emits per-resolved-frame console + stage progress
+    # (the same stage wire as the estimation) and runs the independent pair
+    # footprint precomputation in parallel when it helps; it stays strictly
+    # deterministic. The start/end are journaled here with the wall duration.
+    _plan_t0 = time.monotonic()
+    log_line(
+        f"ZeGrid: building relative photometric plan on {len(descs)} "
+        "measurement(s)..."
+    )
+    plan = zrelph.build_plan(
+        measurements,
+        progress_callback=progress_callback,
+        stage_callback=_relphot_stage,
+        workers=_relphot_workers,
+    )
+    _plan_elapsed = time.monotonic() - _plan_t0
     try:
         plan.assert_resolved()
     except zrelph.UnderConstrainedError as exc:
@@ -25237,6 +25252,12 @@ def _relative_photometry_plan_for_run(
         raise RuntimeError(
             "ZeGrid refused before the gauge: " + str(exc)
         ) from exc
+    log_line(
+        "ZeGrid: relative photometry plan built in "
+        f"{_plan_elapsed:.2f}s — anchor={plan.anchor_frame_id}, "
+        f"resolved={len(plan.factors)}/{len(descs)} frame(s), "
+        f"plan_sha256={plan.sha256()[:16]}..."
+    )
     link_lines = ", ".join(
         f"{l['frame_id']}->{l['parent_frame_id']}(d{l['depth']},"
         f"n={l['channels']['R']['n']},ov={l['overlap_fraction']:.2f})"

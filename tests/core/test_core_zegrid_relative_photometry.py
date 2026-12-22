@@ -610,7 +610,13 @@ def test_plan_for_run_transmits_progress_callback(tmp_path):
             progress_callback=rec, log_line=rec,
         )
     assert len(calls) >= 3  # 2 progress + >=1 journal line
-    progress = [c for c in calls if len(c) == 3 and c[2] == "INFO"]
+    # r3 console progress: the two ESTIMATION messages (build_plan now also
+    # emits its own progress, filtered out here)
+    progress = [
+        c for c in calls
+        if len(c) == 3 and c[2] == "INFO"
+        and "estimating relative photometric" in c[0]
+    ]
     assert len(progress) == 2
     assert "frame 1/2" in progress[0][0]
     assert "frame 2/2" in progress[1][0]
@@ -771,8 +777,15 @@ def test_plan_for_run_emits_stage_progress(tmp_path):
     assert stage[0][0] == "zegrid:setup"
     assert stage[0][2] == 10  # stage total = frames being measured
     assert stage[-1][1] == 10  # completion is ALWAYS signalled, even throttled
+    # the estimation drives the counter 1..10 AND build_plan reuses the same
+    # stage wire (resolved 1..10): both advance, never stuck at 0/10
+    assert any(s[1] == 10 for s in stage)
     # r3 console progress per frame is untouched
-    msgs = [c for c in calls if len(c) == 3 and c[2] == "INFO"]
+    msgs = [
+        c for c in calls
+        if len(c) == 3 and c[2] == "INFO"
+        and "estimating relative photometric" in c[0]
+    ]
     assert len(msgs) == 10
     assert "frame 1/10" in msgs[0][0]
 
@@ -890,6 +903,56 @@ def test_build_plan_performance_bounded():
     assert plan.anchor_frame_id == "n000.fits"
     assert len(plan.refusals) == 299
     assert plan.refusals[0]["best_overlap"] == 0.0  # all pairs provably disjoint
+
+
+def test_build_plan_parallel_equals_reference_and_progress():
+    """REWORK-7: the parallel footprint precomputation is STRICTLY equivalent
+    (digest identical to the reference) and ``build_plan`` emits progress —
+    console (resolved i/N) AND the 3-int stage wire (tile counter)."""
+    meas = [
+        _wcs_measurement(f"q{i:02d}.fits",
+                         (55.0 + 0.01 * i, 22.0 + 0.005 * i), seed=40)
+        for i in range(10)
+    ]
+    calls: list = []
+    stages: list = []
+    p_ref = rp.build_plan_reference(meas)
+    p_par = rp.build_plan(
+        meas, workers=2,
+        progress_callback=lambda *a: calls.append(a),
+        stage_callback=lambda *a: stages.append(a),
+    )
+    assert p_par.sha256() == p_ref.sha256()
+    assert p_par.factors == p_ref.factors
+    assert p_par.links == p_ref.links
+    # console progress: a "resolved 10/10" line must be present
+    plan_msgs = [c[0] for c in calls if "building relative photometric plan" in c[0]]
+    assert plan_msgs
+    assert any("resolved 10/10" in m for m in plan_msgs)
+    # stage progress: the module drives ``stage_callback(done, total)`` (the
+    # product wraps it into the 3-int "zegrid:setup" wire, covered by
+    # ``test_plan_for_run_emits_stage_progress``); completion is always sent
+    assert stages
+    assert (10, 10) in stages  # final completion signaled
+
+
+def test_build_plan_dense_parallel_bounded_time():
+    """REWORK-7: a DENSE corpus (hundreds of candidate pairs exercising the
+    parallel precompute) stays fast and identical to the reference."""
+    import time
+
+    meas = [
+        _wcs_measurement(f"d{i:02d}.fits",
+                         (55.0 + 0.002 * i, 22.0 + 0.002 * i),
+                         seed=50 + (i % 3))
+        for i in range(40)
+    ]
+    t0 = time.perf_counter()
+    p_par = rp.build_plan(meas, workers=2)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 30.0, f"dense parallel build_plan took {elapsed:.1f}s"
+    p_ref = rp.build_plan_reference(meas)
+    assert p_par.sha256() == p_ref.sha256()
 
 
 # ---------------------------------------------------------------------------
