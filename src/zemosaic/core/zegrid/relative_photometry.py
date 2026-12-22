@@ -75,7 +75,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
@@ -240,7 +242,9 @@ def detect_stars(hwc, *, sat_frac: float = SATURATION_FRACTION,
 # ---------------------------------------------------------------------------
 
 def footprint_overlap_fraction(wcs_a, shape_a, wcs_b, shape_b,
-                               samples: int = 41) -> float:
+                               samples: int = 41,
+                               *,
+                               min_threshold: float | None = None) -> float:
     """Fraction of the SMALLER footprint covered by the other one (0..1).
 
     Samples the ``samples x samples`` pixel grid of B (plus the corners),
@@ -248,6 +252,11 @@ def footprint_overlap_fraction(wcs_a, shape_a, wcs_b, shape_b,
     counts the finite projections inside A's bounds. The symmetric fraction of
     A inside B is computed the same way; the pair value is the MINIMUM of the
     two (conservative, never invents coverage).
+
+    ``min_threshold`` (REWORK-8, optional): unidirectional short-circuit.
+    Because the result is ``min(f_b_in_a, f_a_in_b)``, whenever ``f_b_in_a <
+    min_threshold`` the second projection ``f_a_in_b`` cannot raise the minimum
+    above ``min_threshold`` and is skipped, returning ``f_b_in_a`` directly.
 
     Any WCS failure (non-celestial transform, inversion failure, non-finite
     output) degrades that direction to 0.0 so an unlinkable pair is refused
@@ -289,6 +298,8 @@ def footprint_overlap_fraction(wcs_a, shape_a, wcs_b, shape_b,
         return float(inside.sum()) / float(finite.sum())
 
     f_b_in_a = _frac_inside(wcs_b, shape_b, wcs_a, shape_a)
+    if min_threshold is not None and f_b_in_a < float(min_threshold):
+        return f_b_in_a
     f_a_in_b = _frac_inside(wcs_a, shape_a, wcs_b, shape_b)
     return min(f_b_in_a, f_a_in_b)
 
@@ -706,20 +717,23 @@ def build_plan(
     (measurements without a WCS then have zero overlap with everyone and are
     refused, unless the caller supplies an explicit function).
 
-    REWORK-6 (performance, result-strict): for large corpora (7455 real
-    frames) the naive O(N^2) pair walk — a full ``footprint_overlap_fraction``
-    plus a full ``estimate_pair`` (bijective distance matrix + sort) per pair —
-    took hours. The optimized walk is strictly cheaper and produces the
-    STRICT SAME plan (verified by :func:`build_plan_reference`):
+    REWORK-8 (Option A — exact bit-for-bit equivalence with
+    :func:`build_plan_reference`): replaces the greedy O(K) precomputation
+    from r7 with on-demand BFS + per-frame geometric precomputation:
 
-    * one WCS RA/Dec bounding box is precomputed per frame (grid + corners +
-      perimeter, plus a small relative margin: a conservative superset of the
-      footprint samples, never a false rejection);
-    * a cheap box-intersection test (RA wrap-safe via +/- 360 deg shifts)
-      skips every pair whose bounding boxes are DISJOINT (their overlap is
-      provably 0, so they were rejected anyway);
-    * ``estimate_pair`` is only called AFTER the overlap gate: a pair with
-      ``overlap < min_overlap_fraction`` is rejected without any matching.
+    * 1x per-frame precomputation: celestial frame group, exact ``41x41 + 4
+      corners`` cached ``(ra, dec)`` grids, conservative RA/Dec bounding box
+      (full horizontal + vertical perimeter, +/- 360 deg wrap-safe), and
+      3-D unit-sphere bounding disk (immune to RA wrap and celestial poles);
+    * vectorized pre-filter over ONLY the unresolved mask using 3-D disk
+      dot product + RA/Dec bounding box, preserving strictly stable order;
+    * direct ``wcs_to.all_world2pix(ra_from, dec_from, 0)`` on the cached
+      ``(ra, dec)`` grids when both frames share an equivalent celestial frame
+      (automatic fallback to ``pixel_to_pixel`` otherwise or on non-convergence);
+    * unidirectional short-circuit (``f_c_in_p < min_overlap_fraction``) +
+      symmetric & directed exact overlap caching across BFS and ``refusals``;
+    * ``estimate_pair`` is only called AFTER the overlap gate (and skipped
+      when bijective positive-star upper bounds cannot reach the threshold).
     """
     return _build_plan_impl(
         measurements,
@@ -755,23 +769,131 @@ def build_plan_reference(
     )
 
 
-#: REWORK-6 bbox sampling: same grid + corners as :func:`footprint_overlap_fraction`,
-#: plus the full image perimeter (the TAN/SIP distortion extremes sit on the
-#: boundary) and a small relative margin, so the box is a conservative superset.
+#: REWORK-6/8 bbox sampling: same grid + corners as
+#: :func:`footprint_overlap_fraction`, plus the full image perimeter (both
+#: horizontal ``0..w-1`` and vertical ``0..h-1`` edges, including endpoints)
+#: and a small relative margin, so the box/disk is a conservative superset.
 _WCS_BBOX_SAMPLES = 41
-_WCS_BBOX_PERIMETER_POINTS = 128  # samples per edge
+_WCS_BBOX_PERIMETER_POINTS = 128  # segments per edge (129 points incl. ends)
 #: Relative margins (fraction of the box extent) + absolute floor (degrees).
 _WCS_BBOX_MARGIN_REL = 0.002
 _WCS_BBOX_MARGIN_MIN_DEG = 1e-6
+
+
+def _sample_template_for_shape(h: int, w: int,
+                               cache: dict | None = None):
+    """Cached pixel coordinate templates for ``(h, w)``.
+
+    Returns ``(x_all, y_all, n_41)`` where:
+      * ``[:n_41]`` is the exact ``41x41 + 4 corners`` grid of
+        :func:`footprint_overlap_fraction` (``samples=41``);
+      * ``[n_41:]`` is the full perimeter (horizontal ``[0, w-1]`` and
+        vertical ``[0, h-1]`` edges, including endpoints).
+    """
+    key = (int(h), int(w))
+    if cache is not None and key in cache:
+        return cache[key]
+    gx41 = np.linspace(0.0, float(w - 1), _WCS_BBOX_SAMPLES)
+    gy41 = np.linspace(0.0, float(h - 1), _WCS_BBOX_SAMPLES)
+    mx41, my41 = np.meshgrid(gx41, gy41, indexing="xy")
+    x41 = np.concatenate([mx41.ravel(), [0.0, 0.0, float(w - 1), float(w - 1)]])
+    y41 = np.concatenate([my41.ravel(), [0.0, float(h - 1), 0.0, float(h - 1)]])
+    n_41 = int(x41.size)
+
+    # REWORK-8 fix: horizontal edges span [0, w - 1] and vertical edges span
+    # [0, h - 1] independently, both including the endpoints w - 1 and h - 1.
+    hx = np.linspace(0.0, float(w - 1), _WCS_BBOX_PERIMETER_POINTS + 1)
+    vy = np.linspace(0.0, float(h - 1), _WCS_BBOX_PERIMETER_POINTS + 1)
+    xp = np.concatenate([
+        hx,
+        hx,
+        np.full(vy.shape, float(w - 1), dtype=np.float64),
+        np.zeros(vy.shape, dtype=np.float64),
+    ])
+    yp = np.concatenate([
+        np.zeros(hx.shape, dtype=np.float64),
+        np.full(hx.shape, float(h - 1), dtype=np.float64),
+        vy,
+        vy,
+    ])
+    x_all = np.concatenate([x41, xp])
+    y_all = np.concatenate([y41, yp])
+    res = (x_all, y_all, n_41)
+    if cache is not None:
+        cache[key] = res
+    return res
+
+
+def _wcs_bbox_and_disk_from_sky(ra_sky: np.ndarray, dec_sky: np.ndarray):
+    """Build ``(bbox, disk)`` from finite sky coordinates ``(ra, dec)`` in deg.
+
+    * ``bbox = (ra_lo, ra_hi, dec_lo, dec_hi)`` (RA unwrapped relative to
+      ``ra_sky[0]``; wide/polar boxes widen RA to ``[-360, 720]``).
+    * ``disk = (ux, uy, uz, r_rad)`` on the 3-D unit sphere, with a safety
+      margin ``>=`` the bbox margin (immune to RA wrap and celestial poles).
+    """
+    finite = np.isfinite(ra_sky) & np.isfinite(dec_sky)
+    if not bool(finite.any()):
+        return None, None
+    ra = np.asarray(ra_sky[finite], dtype=np.float64)
+    dec = np.asarray(dec_sky[finite], dtype=np.float64)
+    ra0 = float(ra[0]) % 360.0
+    ra_u = ra0 + ((ra - ra0 + 180.0) % 360.0 - 180.0)
+    span_ra = float(np.max(ra_u) - np.min(ra_u))
+    span_dec = float(np.max(dec) - np.min(dec))
+    mra = max(_WCS_BBOX_MARGIN_MIN_DEG, _WCS_BBOX_MARGIN_REL * span_ra)
+    mdec = max(_WCS_BBOX_MARGIN_MIN_DEG, _WCS_BBOX_MARGIN_REL * span_dec)
+    if span_ra >= 175.0 or float(np.max(np.abs(dec))) >= 89.5:
+        bbox = (
+            -360.0,
+            720.0,
+            max(-90.0, float(np.min(dec)) - mdec),
+            min(90.0, float(np.max(dec)) + mdec),
+        )
+    else:
+        bbox = (
+            float(np.min(ra_u)) - mra,
+            float(np.max(ra_u)) + mra,
+            float(np.min(dec)) - mdec,
+            float(np.max(dec)) + mdec,
+        )
+
+    ra_r = np.radians(ra)
+    dec_r = np.radians(dec)
+    cos_d = np.cos(dec_r)
+    px = cos_d * np.cos(ra_r)
+    py = cos_d * np.sin(ra_r)
+    pz = np.sin(dec_r)
+    ux_m = float(px.mean())
+    uy_m = float(py.mean())
+    uz_m = float(pz.mean())
+    norm = math.hypot(ux_m, math.hypot(uy_m, uz_m))
+    if norm < 1e-12:
+        disk = None
+    else:
+        ux_m /= norm
+        uy_m /= norm
+        uz_m /= norm
+        dots = np.clip(px * ux_m + py * uy_m + pz * uz_m, -1.0, 1.0)
+        max_ang = float(np.max(np.arccos(dots)))
+        margin_rad = max(
+            math.radians(_WCS_BBOX_MARGIN_MIN_DEG),
+            0.005 * max_ang,
+            math.radians(max(mra, mdec)),
+        )
+        r_rad = min(math.pi, max_ang + margin_rad)
+        disk = (ux_m, uy_m, uz_m, r_rad)
+    return bbox, disk
 
 
 def _footprint_wcs_bbox(wcs, shape_hw):
     """Axis-aligned ``(ra_lo, ra_hi, dec_lo, dec_hi)`` sky bbox in DEGREES.
 
     Returns ``None`` when the WCS is absent/unusable (the pre-filter is then
-    disabled for that frame — safe, just slower). The RA values are unwrapped
-    around the box centroid (a box never straddles 360/0), so the intersection
-    test below can compare with +/- 360 deg shifts.
+    disabled for that frame — safe, just slower). Samples the full ``41x41``
+    grid + corners + complete perimeter (both horizontal ``[0, w-1]`` and
+    vertical ``[0, h-1]`` edges), unwrapped cleanly around ``ra[0]`` so the
+    intersection test can compare with +/- 360 deg shifts.
     """
     if wcs is None:
         return None
@@ -779,38 +901,13 @@ def _footprint_wcs_bbox(wcs, shape_hw):
         h, w = int(shape_hw[0]), int(shape_hw[1])
         if h <= 0 or w <= 0:
             return None
-        gx = np.linspace(0.0, w - 1.0, _WCS_BBOX_SAMPLES)
-        gy = np.linspace(0.0, h - 1.0, _WCS_BBOX_SAMPLES)
-        mx, my = np.meshgrid(gx, gy, indexing="xy")
-        xs = [mx.ravel(), [0.0, 0.0, w - 1.0, w - 1.0]]
-        ys = [my.ravel(), [0.0, h - 1.0, 0.0, h - 1.0]]
-        # full perimeter (TAN/SIP distortion extremes), 128 points per edge
-        step = max(1.0, (w - 1.0) / _WCS_BBOX_PERIMETER_POINTS)
-        top = np.arange(0.0, w, step)
-        xs.append(np.concatenate([top, top, np.full_like(top, w - 1.0),
-                                  np.full_like(top, 0.0)]))
-        ys.append(np.concatenate([np.full_like(top, 0.0),
-                                  np.full_like(top, h - 1.0), top, top]))
-        x = np.concatenate(xs)
-        y = np.concatenate(ys)
-        ra, dec = wcs.all_pix2world(x, y, 0)
-        ra = np.asarray(ra, dtype=np.float64)
-        dec = np.asarray(dec, dtype=np.float64)
-        finite = np.isfinite(ra) & np.isfinite(dec)
-        if not bool(finite.any()):
-            return None
-        ra, dec = ra[finite], dec[finite]
-        ra_u = np.degrees(np.unwrap(np.radians(ra)))
-        span_ra = float(np.max(ra_u) - np.min(ra_u))
-        span_dec = float(np.max(dec) - np.min(dec))
-        mra = max(_WCS_BBOX_MARGIN_MIN_DEG, _WCS_BBOX_MARGIN_REL * span_ra)
-        mdec = max(_WCS_BBOX_MARGIN_MIN_DEG, _WCS_BBOX_MARGIN_REL * span_dec)
-        return (
-            float(np.min(ra_u)) - mra,
-            float(np.max(ra_u)) + mra,
-            float(np.min(dec)) - mdec,
-            float(np.max(dec)) + mdec,
+        x_all, y_all, _n41 = _sample_template_for_shape(h, w)
+        ra, dec = wcs.all_pix2world(x_all, y_all, 0)
+        bbox, _disk = _wcs_bbox_and_disk_from_sky(
+            np.asarray(ra, dtype=np.float64),
+            np.asarray(dec, dtype=np.float64),
         )
+        return bbox
     except Exception:  # noqa: BLE001 - unreadable WCS -> no pre-filter
         return None
 
@@ -834,137 +931,36 @@ def _wcs_bboxes_may_intersect(a, b) -> bool:
     return False
 
 
-#: REWORK-7: minimum number of candidate pairs before the footprint
-#: precomputation uses the parallel pool (below, sequential is faster).
-_PARALLEL_OVERLAP_MIN = 256
 #: REWORK-7: console progress throttle for the plan build (resolved frames).
 _PLAN_CONSOLE_THROTTLE = 50
 
 
-def _candidate_pairs(ordered, bboxes) -> list[tuple[int, int]]:
-    """REWORK-7: enumerate (i, j) frame pairs whose sky boxes MAY intersect.
-
-    Every pair whose boxes are NOT provably disjoint is a candidate (a
-    ``None`` box — unknown geometry — is a candidate with everyone). The O(N^2)
-    box test is vectorized per row (numpy), so it never materialises the full
-    N^2 matrix; only the (small) candidate list is returned. Pairs with
-    disjoint boxes have overlap 0 and are excluded from the (independent)
-    footprint computation without changing the result.
-    """
-    n = len(ordered)
-    if n < 2:
-        return []
-    ids = [str(m.frame_id) for m in ordered]
-    ra_lo = np.array([(bboxes.get(i) or [0.0])[0] if bboxes.get(i) else -np.inf
-                      for i in ids])
-    ra_hi = np.array([(bboxes.get(i) or [0.0])[1] if bboxes.get(i) else np.inf
-                      for i in ids])
-    dc_lo = np.array([(bboxes.get(i) or [0.0])[2] if bboxes.get(i) else -np.inf
-                      for i in ids])
-    dc_hi = np.array([(bboxes.get(i) or [0.0])[3] if bboxes.get(i) else np.inf
-                      for i in ids])
-    cand: list[tuple[int, int]] = []
-    for i in range(n - 1):
-        j = np.arange(i + 1, n)
-        dec_ok = (dc_hi[j] >= dc_lo[i]) & (dc_lo[j] <= dc_hi[i])
-        # RA interval overlap, RA wrap-safe via +/- 360 deg shifts
-        ra_ok = (
-            ((ra_hi[j] + 0.0) >= ra_lo[i]) & ((ra_lo[j] + 0.0) <= ra_hi[i])
-        ) | (
-            ((ra_hi[j] + 360.0) >= ra_lo[i]) & ((ra_lo[j] + 360.0) <= ra_hi[i])
-        ) | (
-            ((ra_hi[j] - 360.0) >= ra_lo[i]) & ((ra_lo[j] - 360.0) <= ra_hi[i])
-        )
-        for jj in j[dec_ok & ra_ok]:
-            cand.append((int(i), int(jj)))
-    return cand
-
-
-_PAIR_WCS = []
-_PAIR_SHAPE = []
-_PAIR_ID = []
-
-
-def _init_overlap_worker(wcs_list, shape_list, id_list) -> None:
-    """REWORK-7: start-method-agnostic initializer for the footprint pool.
-
-    The WCS objects are shipped ONCE per worker process (initargs), never per
-    task — pickling a WCS per pair was dominating the transport. Workers then
-    read the frame geometry from module globals, exactly like the gauge's
-    reference-memmap initializer.
-    """
-    global _PAIR_WCS, _PAIR_SHAPE, _PAIR_ID
-    _PAIR_WCS = list(wcs_list)
-    _PAIR_SHAPE = list(shape_list)
-    _PAIR_ID = list(id_list)
-
-
-def _footprint_pair_idx_worker(task):
-    """REWORK-7: picklable worker — one footprint for the (i, j) pair, read
-    from the initializer-provided module globals (tiny index tasks). Pure
-    function: parallel results are bit-identical to the sequential call.
-    """
-    i, j = task
-    ov = footprint_overlap_fraction(
-        _PAIR_WCS[i], _PAIR_SHAPE[i], _PAIR_WCS[j], _PAIR_SHAPE[j]
-    )
-    return (_PAIR_ID[i], _PAIR_ID[j], ov)
-
-
-def _compute_pair_overlaps(ordered, candidates, *, workers, progress_callback=None):
-    """REWORK-7: footprint of every candidate pair, computed ONCE (parallel
-    via the engine's own ``parallel.pmap`` when worthwhile, else sequential).
-    Returns ``{(fid_a, fid_b): ov}`` (ids in stable sorted order). Deterministic:
-    the values are pure per-pair functions; pmap preserves task order and the
-    initializer ships the geometry once per worker.
-    """
-    out: dict[tuple[str, str], float] = {}
-    if not candidates:
-        return out
-    wcs_list = [m.wcs for m in ordered]
-    shape_list = [tuple(int(v) for v in m.shape_hw) for m in ordered]
-    id_list = [str(m.frame_id) for m in ordered]
-    tasks = [(i, j) for (i, j) in candidates]
-    total = len(tasks)
-
-    def _throttled_progress(done, _t, _state=[0.0]):
-        if progress_callback is None:
-            return
-        now = time.monotonic()
-        if (now - _state[0]) < 0.5 and int(done) < total:
-            return
-        _state[0] = now
-        try:
-            progress_callback(
-                f"[ZEGRID] ZeGrid: building relative photometric plan — "
-                f"precomputing pair overlaps {int(done)}/{int(total)}",
-                None, "INFO",
-            )
-        except Exception:  # noqa: BLE001 - progress never fatal
-            pass
-
-    if workers is not None and int(workers) > 1 and total >= _PARALLEL_OVERLAP_MIN:
-        try:
-            from zemosaic.core.zegrid import parallel as _zpar
-
-            results = _zpar.pmap(
-                _footprint_pair_idx_worker, tasks, int(workers),
-                initializer=_init_overlap_worker,
-                initargs=(wcs_list, shape_list, id_list),
-                progress_callback=_throttled_progress if progress_callback else None,
-            )
-            for fa, fb, ov in results:
-                out[(str(fa), str(fb))] = float(ov)
-            return out
-        except Exception:  # noqa: BLE001 - deterministic sequential fallback
-            pass
-    # sequential fallback: arm the globals here, then reuse the same worker
-    _init_overlap_worker(wcs_list, shape_list, id_list)
-    for idx, task in enumerate(tasks):
-        fa, fb, ov = _footprint_pair_idx_worker(task)
-        out[(str(fa), str(fb))] = float(ov)
-        _throttled_progress(idx + 1, total)
-    return out
+def _is_standard_celestial_wcs(wcs) -> bool:
+    """True when ``wcs`` is a plain 2-D celestial WCS with (lon, lat) in deg
+    and no ``pixel_bounds`` clipping, matching direct ``all_world2pix``."""
+    try:
+        if int(getattr(wcs, "pixel_n_dim", 0)) != 2:
+            return False
+        if int(getattr(wcs, "world_n_dim", 0)) != 2:
+            return False
+        if not bool(getattr(wcs, "has_celestial", False)):
+            return False
+        if getattr(wcs, "pixel_bounds", None) is not None:
+            return False
+        inner = getattr(wcs, "wcs", None)
+        if inner is None:
+            return False
+        if int(getattr(inner, "lng", -1)) != 0 or int(getattr(inner, "lat", -1)) != 1:
+            return False
+        cunit = getattr(inner, "cunit", None)
+        if cunit is not None and len(cunit) >= 2:
+            for u in (cunit[0], cunit[1]):
+                token = str(u).strip().lower()
+                if token not in ("deg", "degree", "degrees", ""):
+                    return False
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _build_plan_impl(
@@ -995,6 +991,7 @@ def _build_plan_impl(
         "min_overlap_fraction": float(min_overlap_fraction),
         "match_radius_px": float(match_radius_px),
     }
+    n_frames = len(ordered)
     anchor = str(ordered[0].frame_id)
     factors: dict[str, list[float]] = {
         anchor: [1.0, 1.0, 1.0]  # the anchor is the reference: never estimated
@@ -1002,27 +999,48 @@ def _build_plan_impl(
     links: list[dict] = []
     refusals: list[dict] = []
     links_depth: dict[str, int] = {anchor: 0}
-    # REWORK-6: one WCS sky bbox per frame (computed once), used by the
-    # cheap disjoint-box pre-filter inside ``_overlap``.
-    bboxes = None
-    pair_ov: dict[tuple[str, str], float] = {}
-    if _prefilter and overlap_fn is None:
-        bboxes = {
-            str(m.frame_id): _footprint_wcs_bbox(m.wcs, m.shape_hw)
-            for m in ordered
-        }
-        # REWORK-7: enumerate the candidate pairs (boxes may intersect) and
-        # compute their footprints ONCE (parallel pmap when worthwhile), so
-        # neither the BFS nor the refusals walk recomputes a footprint.
-        candidates = _candidate_pairs(ordered, bboxes)
-        pair_ov = _compute_pair_overlaps(
-            ordered, candidates, workers=workers,
-            progress_callback=progress_callback,
-        )
-    # REWORK-7: throttled console + stage progress for the resolution walk
-    _plan_state = [0.0]
 
-    def _plan_progress(resolved: int, total: int) -> None:
+    wcs_list = [m.wcs for m in ordered]
+    shape_list = [(int(m.shape_hw[0]), int(m.shape_hw[1])) for m in ordered]
+    id_list = [str(m.frame_id) for m in ordered]
+
+    # Exact bijective upper bound on common positive stars per frame:
+    # if a frame has fewer than ``min_common_stars`` positive stars in its
+    # poorest channel, it can never satisfy ``estimate_pair``.
+    pos_counts = np.zeros(n_frames, dtype=np.int64)
+    for idx, m in enumerate(ordered):
+        if m.flux is not None and m.flux.size > 0:
+            pos_counts[idx] = int(np.min((m.flux > 0.0).sum(axis=0)))
+
+    # REWORK-8: throttled console + stage progress helper
+    _plan_state = [0.0]
+    _geom_state = [0.0]
+
+    def _geom_progress(done: int, total: int) -> None:
+        if total < 64:
+            return
+        if progress_callback is None and stage_callback is None:
+            return
+        now = time.monotonic()
+        if (now - _geom_state[0]) < 0.5 and done < total:
+            return
+        _geom_state[0] = now
+        if stage_callback is not None:
+            try:
+                stage_callback(int(done), int(total))
+            except Exception:  # noqa: BLE001
+                pass
+        if progress_callback is not None:
+            try:
+                progress_callback(
+                    f"[ZEGRID] ZeGrid: building relative photometric plan — "
+                    f"precomputing frame geometry {int(done)}/{int(total)}",
+                    None, "INFO",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _plan_progress(resolved: int, total: int, *, force: bool = False) -> None:
         if progress_callback is None and stage_callback is None:
             return
         if stage_callback is not None:
@@ -1032,7 +1050,7 @@ def _build_plan_impl(
                 pass
         if progress_callback is not None:
             now = time.monotonic()
-            if (now - _plan_state[0]) < 0.2 and resolved < total:
+            if not force and (now - _plan_state[0]) < 0.2 and resolved < total:
                 return
             _plan_state[0] = now
             try:
@@ -1044,48 +1062,290 @@ def _build_plan_impl(
             except Exception:  # noqa: BLE001 - progress never fatal
                 pass
 
-    def _overlap(a: FrameMeasurement, b: FrameMeasurement) -> float:
-        if overlap_fn is not None:
-            return float(overlap_fn(a, b))
-        if a.wcs is None or b.wcs is None:
-            return 0.0
-        # REWORK-7: the precomputed overlaps are keyed in STABLE (sorted)
-        # frame-id order, so normalize the lookup — otherwise the on-demand
-        # footprint would silently recompute every pair (correct, but slow).
-        key = tuple(sorted((str(a.frame_id), str(b.frame_id))))
-        if key in pair_ov:
-            return pair_ov[key]
-        if bboxes is not None:
-            ba = bboxes.get(key[0])
-            bb = bboxes.get(key[1])
-            if ba is not None and bb is not None and not _wcs_bboxes_may_intersect(ba, bb):
-                return 0.0  # provably disjoint: overlap is 0 either way
-        try:
-            return footprint_overlap_fraction(
-                a.wcs, a.shape_hw, b.wcs, b.shape_hw
-            )
-        except Exception:  # noqa: BLE001 - unlinkable -> refused explicitly
-            return 0.0
+    # REWORK-8: 1x per-frame geometry precomputation (WCS celestial frame,
+    # cached (ra, dec) fine/coarse grids, ICRS RA/Dec bbox and 3D unit-sphere
+    # bounding disk). Replaces the greedy O(K) precomputation from r7.
+    ux = np.zeros(n_frames, dtype=np.float64)
+    uy = np.zeros(n_frames, dtype=np.float64)
+    uz = np.zeros(n_frames, dtype=np.float64)
+    r_rad = np.full(n_frames, math.pi, dtype=np.float64)
+    disk_valid = np.zeros(n_frames, dtype=bool)
+    ra_lo = np.full(n_frames, -np.inf, dtype=np.float64)
+    ra_hi = np.full(n_frames, np.inf, dtype=np.float64)
+    dc_lo = np.full(n_frames, -np.inf, dtype=np.float64)
+    dc_hi = np.full(n_frames, np.inf, dtype=np.float64)
+    bbox_valid = np.zeros(n_frames, dtype=bool)
+    frame_group = np.full(n_frames, -1, dtype=np.int64)
+    grids_41: list[tuple[np.ndarray, np.ndarray] | None] = [None] * n_frames
 
-    by_id = {str(m.frame_id): m for m in ordered}
+    if _prefilter and overlap_fn is None:
+        try:
+            from astropy.coordinates import ICRS, SkyCoord
+            from astropy.wcs.utils import wcs_to_celestial_frame
+        except Exception:  # noqa: BLE001
+            ICRS = None
+            SkyCoord = None
+            wcs_to_celestial_frame = None
+
+        shape_templates: dict[tuple[int, int], tuple] = {}
+        unique_frames: list[Any] = []
+
+        for i in range(n_frames):
+            wcs = wcs_list[i]
+            h, w = shape_list[i]
+            if wcs is not None and h > 0 and w > 0:
+                try:
+                    x_all, y_all, n_41 = _sample_template_for_shape(
+                        h, w, shape_templates
+                    )
+                    lon_all, lat_all = wcs.all_pix2world(x_all, y_all, 0)
+                    lon_all = np.asarray(lon_all, dtype=np.float64)
+                    lat_all = np.asarray(lat_all, dtype=np.float64)
+
+                    std_ok = _is_standard_celestial_wcs(wcs)
+                    cel_frame = None
+                    if wcs_to_celestial_frame is not None:
+                        try:
+                            cel_frame = wcs_to_celestial_frame(wcs)
+                        except Exception:  # noqa: BLE001
+                            cel_frame = None
+
+                    if std_ok and cel_frame is not None:
+                        grids_41[i] = (lon_all[:n_41], lat_all[:n_41])
+                        grp = -1
+                        for g_idx, rep in enumerate(unique_frames):
+                            if type(cel_frame) is type(rep):
+                                try:
+                                    if cel_frame.is_equivalent_frame(rep):
+                                        grp = g_idx
+                                        break
+                                except Exception:  # noqa: BLE001
+                                    pass
+                        if grp < 0:
+                            grp = len(unique_frames)
+                            unique_frames.append(cel_frame)
+                        frame_group[i] = grp
+
+                    # Normalize sky coordinates to ICRS for bbox + 3D disk
+                    # so frames with different celestial systems can still be
+                    # compared safely without false rejections.
+                    ra_sky = None
+                    dec_sky = None
+                    if std_ok and ICRS is not None and isinstance(cel_frame, ICRS):
+                        ra_sky, dec_sky = lon_all, lat_all
+                    elif cel_frame is not None and std_ok and SkyCoord is not None and ICRS is not None:
+                        try:
+                            finite = np.isfinite(lon_all) & np.isfinite(lat_all)
+                            if bool(finite.any()):
+                                sc = SkyCoord(
+                                    lon_all[finite], lat_all[finite],
+                                    unit="deg", frame=cel_frame,
+                                ).transform_to(ICRS())
+                                ra_sky = np.asarray(sc.ra.deg, dtype=np.float64)
+                                dec_sky = np.asarray(sc.dec.deg, dtype=np.float64)
+                        except Exception:  # noqa: BLE001
+                            ra_sky = None
+                    if ra_sky is not None and dec_sky is not None:
+                        bbox, disk = _wcs_bbox_and_disk_from_sky(ra_sky, dec_sky)
+                        if bbox is not None:
+                            ra_lo[i], ra_hi[i], dc_lo[i], dc_hi[i] = bbox
+                            bbox_valid[i] = True
+                        if disk is not None:
+                            ux[i], uy[i], uz[i], r_rad[i] = disk
+                            disk_valid[i] = True
+                except Exception:  # noqa: BLE001 - unusable WCS -> no pre-filter
+                    pass
+            _geom_progress(i + 1, n_frames)
+
+    # Exact symmetric & directed overlap caches (lazy on-demand)
+    exact_pair_ov: dict[tuple[int, int], float] = {}
+    dir_ov: dict[tuple[int, int], float] = {}
+
+    def _p2p_frac_dir(from_i: int, to_j: int) -> float:
+        try:
+            from astropy.wcs.utils import pixel_to_pixel
+        except Exception:  # noqa: BLE001
+            return 0.0
+        wf, (hh, ww) = wcs_list[from_i], shape_list[from_i]
+        wt, (h, w) = wcs_list[to_j], shape_list[to_j]
+        if wf is None or wt is None or h <= 0 or w <= 0 or hh <= 0 or ww <= 0:
+            return 0.0
+        gx = np.linspace(0.0, float(ww - 1), _WCS_BBOX_SAMPLES)
+        gy = np.linspace(0.0, float(hh - 1), _WCS_BBOX_SAMPLES)
+        mx, my = np.meshgrid(gx, gy, indexing="xy")
+        x = np.concatenate([mx.ravel(), [0.0, 0.0, float(ww - 1), float(ww - 1)]])
+        y = np.concatenate([my.ravel(), [0.0, float(hh - 1), 0.0, float(hh - 1)]])
+        try:
+            tx, ty = pixel_to_pixel(wf, wt, x, y)
+        except Exception:  # noqa: BLE001
+            return 0.0
+        finite = np.isfinite(tx) & np.isfinite(ty)
+        if not bool(finite.any()):
+            return 0.0
+        inside = (
+            finite
+            & (tx >= -0.5) & (tx <= float(w) - 0.5)
+            & (ty >= -0.5) & (ty <= float(h) - 0.5)
+        )
+        return float(inside.sum()) / float(finite.sum())
+
+    def _exact_frac_dir(from_i: int, to_j: int) -> float:
+        dkey = (from_i, to_j)
+        if dkey in dir_ov:
+            return dir_ov[dkey]
+        gi = int(frame_group[from_i])
+        if gi >= 0 and gi == int(frame_group[to_j]) and grids_41[from_i] is not None:
+            ra_from, dec_from = grids_41[from_i]
+            wt = wcs_list[to_j]
+            h, w = shape_list[to_j]
+            if wt is None or h <= 0 or w <= 0:
+                f = 0.0
+            else:
+                try:
+                    tx, ty = wt.all_world2pix(ra_from, dec_from, 0)
+                    finite = np.isfinite(tx) & np.isfinite(ty)
+                    if not bool(finite.any()):
+                        f = 0.0
+                    else:
+                        inside = (
+                            finite
+                            & (tx >= -0.5) & (tx <= float(w) - 0.5)
+                            & (ty >= -0.5) & (ty <= float(h) - 0.5)
+                        )
+                        f = float(inside.sum()) / float(finite.sum())
+                except Exception:  # noqa: BLE001 - e.g. NoConvergence -> fallback
+                    f = _p2p_frac_dir(from_i, to_j)
+        else:
+            f = _p2p_frac_dir(from_i, to_j)
+        dir_ov[dkey] = f
+        rev = (to_j, from_i)
+        if rev in dir_ov:
+            skey = (from_i, to_j) if from_i < to_j else (to_j, from_i)
+            exact_pair_ov[skey] = min(f, dir_ov[rev])
+        return f
+
+    def _pair_overlap_bfs(p_i: int, c_i: int) -> float:
+        if overlap_fn is not None:
+            return float(overlap_fn(ordered[p_i], ordered[c_i]))
+        if wcs_list[p_i] is None or wcs_list[c_i] is None:
+            return 0.0
+        skey = (p_i, c_i) if p_i < c_i else (c_i, p_i)
+        if skey in exact_pair_ov:
+            return exact_pair_ov[skey]
+        f_c_in_p = dir_ov.get((c_i, p_i))
+        if f_c_in_p is not None and f_c_in_p < min_overlap_fraction:
+            return f_c_in_p
+        f_p_in_c = dir_ov.get((p_i, c_i))
+        if f_p_in_c is not None and f_p_in_c < min_overlap_fraction:
+            return f_p_in_c
+        if f_c_in_p is None:
+            f_c_in_p = _exact_frac_dir(c_i, p_i)
+            if f_c_in_p < min_overlap_fraction:
+                return f_c_in_p
+        if f_p_in_c is None:
+            f_p_in_c = _exact_frac_dir(p_i, c_i)
+        return min(f_c_in_p, f_p_in_c)
+
+    def _pair_overlap_refusal(p_i: int, m_i: int, cur_best_ov: float) -> float:
+        if overlap_fn is not None:
+            return float(overlap_fn(ordered[p_i], ordered[m_i]))
+        if wcs_list[p_i] is None or wcs_list[m_i] is None:
+            return 0.0
+        skey = (p_i, m_i) if p_i < m_i else (m_i, p_i)
+        if skey in exact_pair_ov:
+            return exact_pair_ov[skey]
+        f_m_in_p = dir_ov.get((m_i, p_i))
+        f_p_in_m = dir_ov.get((p_i, m_i))
+        if cur_best_ov < min_overlap_fraction:
+            if f_m_in_p is not None and f_m_in_p <= cur_best_ov:
+                return f_m_in_p
+            if f_p_in_m is not None and f_p_in_m <= cur_best_ov:
+                return f_p_in_m
+        else:
+            if f_m_in_p is not None and f_m_in_p < min_overlap_fraction:
+                return f_m_in_p
+            if f_p_in_m is not None and f_p_in_m < min_overlap_fraction:
+                return f_p_in_m
+        if f_m_in_p is None:
+            f_m_in_p = _exact_frac_dir(m_i, p_i)
+            if cur_best_ov < min_overlap_fraction:
+                if f_m_in_p <= cur_best_ov:
+                    return f_m_in_p
+            elif f_m_in_p < min_overlap_fraction:
+                return f_m_in_p
+        if f_p_in_m is None:
+            f_p_in_m = _exact_frac_dir(p_i, m_i)
+        return min(f_m_in_p, f_p_in_m)
+
+    def _filter_candidates_for(p_i: int, candidate_indices: np.ndarray) -> np.ndarray:
+        """Vectorized 3D unit-sphere disk + RA/Dec bbox pre-filter."""
+        if not _prefilter or overlap_fn is not None or candidate_indices.size == 0:
+            return candidate_indices
+        idx = candidate_indices
+        if bool(disk_valid[p_i]):
+            dvalid = disk_valid[idx]
+            if bool(dvalid.any()):
+                sub = idx[dvalid]
+                dots = (
+                    ux[p_i] * ux[sub]
+                    + uy[p_i] * uy[sub]
+                    + uz[p_i] * uz[sub]
+                )
+                cos_lim = np.cos(
+                    np.minimum(math.pi, r_rad[p_i] + r_rad[sub] + 1e-12)
+                )
+                keep_valid = dots >= (cos_lim - 1e-12)
+                keep_disk = np.ones(idx.size, dtype=bool)
+                keep_disk[dvalid] = keep_valid
+                idx = idx[keep_disk]
+                if idx.size == 0:
+                    return idx
+        if bool(bbox_valid[p_i]):
+            bvalid = bbox_valid[idx]
+            if bool(bvalid.any()):
+                sub = idx[bvalid]
+                dec_ok = (dc_hi[sub] >= dc_lo[p_i]) & (dc_lo[sub] <= dc_hi[p_i])
+                ra_ok = (
+                    ((ra_hi[sub] + 0.0) >= ra_lo[p_i]) & ((ra_lo[sub] + 0.0) <= ra_hi[p_i])
+                ) | (
+                    ((ra_hi[sub] + 360.0) >= ra_lo[p_i]) & ((ra_lo[sub] + 360.0) <= ra_hi[p_i])
+                ) | (
+                    ((ra_hi[sub] - 360.0) >= ra_lo[p_i]) & ((ra_lo[sub] - 360.0) <= ra_hi[p_i])
+                )
+                keep_box = np.ones(idx.size, dtype=bool)
+                keep_box[bvalid] = dec_ok & ra_ok
+                idx = idx[keep_box]
+        return idx
+
+    resolved_mask = np.zeros(n_frames, dtype=bool)
+    resolved_mask[0] = True
     resolved_count = 1  # the anchor is resolved by construction
-    queue = [anchor]
+    queue: deque[int] = deque([0])
+    all_indices = np.arange(n_frames, dtype=np.int64)
+
     while queue:
-        parent_id = queue.pop(0)
-        parent = by_id.get(parent_id)
-        if parent is None:
+        parent_idx = queue.popleft()
+        parent_id = id_list[parent_idx]
+        parent = ordered[parent_idx]
+        if _prefilter and int(pos_counts[parent_idx]) < min_common_stars:
             continue
-        for m in ordered:
-            child_id = str(m.frame_id)
-            if child_id in factors or child_id in refusals:
+        unresolved = np.nonzero(~resolved_mask)[0]
+        if unresolved.size == 0:
+            break
+        if _prefilter:
+            unresolved = unresolved[pos_counts[unresolved] >= min_common_stars]
+            if unresolved.size == 0:
                 continue
-            ov = _overlap(parent, m)
-            # REWORK-6 short-circuit: an overlap-failing pair is rejected
-            # WITHOUT any star matching (identical decision, far cheaper).
+        candidates = _filter_candidates_for(parent_idx, unresolved)
+        for child_idx in candidates.tolist():
+            if resolved_mask[child_idx]:
+                continue
+            ov = _pair_overlap_bfs(parent_idx, child_idx)
             if ov < min_overlap_fraction:
                 continue
+            child = ordered[child_idx]
             est = estimate_pair(
-                parent.flux, parent.pos, m.flux, m.pos,
+                parent.flux, parent.pos, child.flux, child.pos,
                 match_r=match_radius_px,
             )
             channel_counts = {
@@ -1094,6 +1354,7 @@ def _build_plan_impl(
             }
             if min(channel_counts.values()) < min_common_stars:
                 continue
+            child_id = id_list[child_idx]
             pf = factors[parent_id]
             coeffs = []
             for c in range(3):
@@ -1136,51 +1397,49 @@ def _build_plan_impl(
                 }
             )
             links_depth[child_id] = depth
-            queue.append(child_id)
+            resolved_mask[child_idx] = True
+            queue.append(child_idx)
             resolved_count += 1
-            _plan_progress(resolved_count, len(ordered))
-    _plan_progress(len(ordered), len(ordered))  # always signal completion
+            _plan_progress(resolved_count, n_frames)
+
     # Every measurement that got no coefficient is an explicit refusal.
-    for m in ordered:
-        fid = str(m.frame_id)
-        if fid in factors:
-            continue
-        # best diagnostic among the satisfiable-looking pairs. REWORK-6: the
-        # overlap is computed FIRST for every pair (cheap, bbox-prefiltered)
-        # and ``estimate_pair`` runs ONLY for overlap-qualifying pairs — the
-        # previously-naive loop called it on every pair, even geometrically
-        # impossible ones. ``best_overlap`` keeps its exact historical value
-        # (all pairs); ``best_common_stars`` now counts stars among the
-        # overlap-qualifying pairs ONLY — a diagnostic-only refinement: the
-        # refused frame set and the refusal reasons are unchanged.
-        best_ov = 0.0
-        best_n = 0
-        for p in ordered:
-            if str(p.frame_id) == fid:
-                continue
-            ov = _overlap(p, m)
-            if ov > best_ov:
-                best_ov = ov
-            if _prefilter and ov < min_overlap_fraction:
-                continue  # geometrically dead pair: no matching, same verdict
-            est = estimate_pair(
-                p.flux, p.pos, m.flux, m.pos, match_r=match_radius_px
+    if not bool(resolved_mask.all()):
+        unresolved_final = np.nonzero(~resolved_mask)[0]
+        for m_idx in unresolved_final.tolist():
+            m = ordered[m_idx]
+            fid = id_list[m_idx]
+            best_ov = 0.0
+            best_n = 0
+            others = all_indices[all_indices != m_idx]
+            cand_p = _filter_candidates_for(m_idx, others)
+            for p_idx in cand_p.tolist():
+                ov = _pair_overlap_refusal(p_idx, m_idx, best_ov)
+                if ov > best_ov:
+                    best_ov = ov
+                if _prefilter and ov < min_overlap_fraction:
+                    continue
+                if _prefilter and min(int(pos_counts[p_idx]), int(pos_counts[m_idx])) <= best_n:
+                    continue
+                p = ordered[p_idx]
+                est = estimate_pair(
+                    p.flux, p.pos, m.flux, m.pos, match_r=match_radius_px
+                )
+                n = min(int(est["channels"][c]["n"]) for c in CHANNEL_NAMES)
+                if n > best_n:
+                    best_n = n
+            refusals.append(
+                {
+                    "frame_id": fid,
+                    "reason": (
+                        f"insufficient photometric constraint: best pair overlap "
+                        f"{best_ov:.3f} (< {min_overlap_fraction}) and/or best "
+                        f"common stars per channel {best_n} (< {min_common_stars})"
+                    ),
+                    "best_overlap": float(best_ov),
+                    "best_common_stars": int(best_n),
+                }
             )
-            n = min(int(est["channels"][c]["n"]) for c in CHANNEL_NAMES)
-            if n > best_n:
-                best_n = n
-        refusals.append(
-            {
-                "frame_id": fid,
-                "reason": (
-                    f"insufficient photometric constraint: best pair overlap "
-                    f"{best_ov:.3f} (< {min_overlap_fraction}) and/or best "
-                    f"common stars per channel {best_n} (< {min_common_stars})"
-                ),
-                "best_overlap": float(best_ov),
-                "best_common_stars": int(best_n),
-            }
-        )
+    _plan_progress(n_frames, n_frames, force=True)  # always signal completion
     return RelativePhotometryPlan(
         anchor_frame_id=anchor,
         factors=factors,

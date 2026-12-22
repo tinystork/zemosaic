@@ -956,6 +956,259 @@ def test_build_plan_dense_parallel_bounded_time():
 
 
 # ---------------------------------------------------------------------------
+# 8e. REWORK-8: direct all_world2pix parity, frame fallback, 3D disk + bbox
+#     vertical coverage, oblique borderline cases, exact refusals, dense perf
+# ---------------------------------------------------------------------------
+
+def _make_advanced_wcs(ra, dec, shape=(1080, 1920), rot=0.0, scale=1e-3,
+                       sip=False, radesys="ICRS", equinox=None, ctype=None):
+    """Rotated TAN / TAN-SIP WCS with configurable celestial frame."""
+    from astropy.wcs import Sip, WCS
+
+    h, w = int(shape[0]), int(shape[1])
+    wcs = WCS(naxis=2)
+    if ctype is not None:
+        wcs.wcs.ctype = list(ctype)
+    else:
+        wcs.wcs.ctype = [
+            "RA---TAN-SIP" if sip else "RA---TAN",
+            "DEC--TAN-SIP" if sip else "DEC--TAN",
+        ]
+    wcs.wcs.crpix = [w / 2.0, h / 2.0]
+    wcs.wcs.crval = [float(ra), float(dec)]
+    c, s = np.cos(np.radians(rot)), np.sin(np.radians(rot))
+    wcs.wcs.cd = np.array([[-scale * c, scale * s], [scale * s, scale * c]])
+    if radesys is not None:
+        wcs.wcs.radesys = radesys
+    if equinox is not None:
+        wcs.wcs.equinox = equinox
+    if sip:
+        a = np.zeros((3, 3))
+        b = np.zeros((3, 3))
+        a[2, 0] = 2.0e-6
+        b[0, 2] = -2.0e-6
+        wcs.sip = Sip(a, b, np.zeros((3, 3)), np.zeros((3, 3)), wcs.wcs.crpix)
+    wcs.wcs.set()
+    return wcs
+
+
+def _star_meas(frame_id, wcs, shape=(1080, 1920), seed=101, scale_flux=1.0):
+    """Lightweight FrameMeasurement with >= 45 positive stars."""
+    rng = np.random.default_rng(seed)
+    n = 45
+    pos = rng.uniform(40.0, min(shape) - 40.0, (n, 2))
+    flux = rng.uniform(1000.0, 12000.0, (n, 3)) * float(scale_flux)
+    peak = np.full(n, 4000.0 * float(scale_flux), dtype=np.float64)
+    return rp.FrameMeasurement(
+        frame_id=frame_id, shape_hw=shape, wcs=wcs,
+        pos=pos, flux=flux, peak=peak,
+    )
+
+
+def test_rework8_direct_projection_parity_and_frame_fallback():
+    """REWORK-8: direct all_world2pix matches pixel_to_pixel across TAN,
+    TAN-SIP, rotated frames and RA=0/360 wrap, and falls back cleanly when
+    celestial frames differ (ICRS vs FK5 J1950 vs Galactic)."""
+    from astropy.coordinates import FK5, SkyCoord
+
+    # 1. RA=0/360 wrap + rotated TAN-SIP -> exact bit-parity with reference
+    shape = (1080, 1920)
+    w_wrap_a = _make_advanced_wcs(359.85, 12.0, shape=shape, rot=20.0, sip=True)
+    w_wrap_b = _make_advanced_wcs(0.15, 12.05, shape=shape, rot=-35.0, sip=True)
+    ov_full = rp.footprint_overlap_fraction(w_wrap_a, shape, w_wrap_b, shape)
+    assert ov_full > 0.30
+    # min_threshold below actual ov returns exact ov; above skips 2nd dir
+    assert rp.footprint_overlap_fraction(
+        w_wrap_a, shape, w_wrap_b, shape, min_threshold=0.10
+    ) == ov_full
+
+    # 2. Mixed celestial frames pointing at the SAME sky patch (RA=55, Dec=22)
+    sc_gal = SkyCoord(55.0, 22.0, unit="deg", frame="icrs").galactic
+    sc_fk5_50 = SkyCoord(55.0, 22.0, unit="deg", frame="icrs").transform_to(
+        FK5(equinox="J1950")
+    )
+    meas = [
+        _star_meas("f0_icrs.fits", _make_advanced_wcs(55.0, 22.0, rot=10.0, sip=True), seed=11, scale_flux=1.0),
+        _star_meas("f1_icrs_wrap_a.fits", _make_advanced_wcs(55.2, 22.1, rot=40.0, sip=False), seed=11, scale_flux=1.5),
+        _star_meas("f2_fk5_1950.fits", _make_advanced_wcs(sc_fk5_50.ra.deg, sc_fk5_50.dec.deg, rot=25.0, radesys="FK5", equinox=1950.0), seed=11, scale_flux=2.0),
+        _star_meas("f3_galactic.fits", _make_advanced_wcs(sc_gal.l.deg, sc_gal.b.deg, rot=5.0, radesys=None, ctype=["GLON-TAN", "GLAT-TAN"]), seed=11, scale_flux=0.8),
+        _star_meas("f4_far_wrap.fits", w_wrap_a, seed=11, scale_flux=1.2),
+        _star_meas("f5_far_wrap2.fits", w_wrap_b, seed=11, scale_flux=1.2),
+    ]
+    p_ref = rp.build_plan_reference(meas)
+    p_opt = rp.build_plan(meas)
+    assert p_opt.factors == p_ref.factors
+    assert p_opt.links == p_ref.links
+    assert p_opt.refusals == p_ref.refusals
+    assert p_opt.sha256() == p_ref.sha256()
+    # f0..f3 all overlap the anchor (different celestial frames, same sky!)
+    for fid in ("f0_icrs.fits", "f1_icrs_wrap_a.fits", "f2_fk5_1950.fits", "f3_galactic.fits"):
+        assert fid in p_opt.factors
+    assert sorted(p_opt.unresolved()) == ["f4_far_wrap.fits", "f5_far_wrap2.fits"]
+
+
+def test_rework8_borderline_oblique_corner_equals_reference():
+    """REWORK-8: oblique / corner overlaps around 0.08 / 0.095 / 0.105 / 0.12
+    match build_plan_reference strictly (factors, links, refusals, sha256)."""
+    shape = (1000, 1000)  # 1.0 x 1.0 deg at 1e-3 deg/px
+    w_anchor = _make_advanced_wcs(55.0, 22.0, shape=shape, rot=0.0, sip=True)
+    # Place oblique frames (rot=45 deg) across the corner boundary (~0.07..0.15)
+    meas = [_star_meas("b00.fits", w_anchor, shape=shape, seed=31)]
+    ovs = []
+    for k, delta in enumerate((0.58, 0.62, 0.65, 0.67, 0.70, 0.75)):
+        w_k = _make_advanced_wcs(
+            55.0 + delta, 22.0 + delta, shape=shape, rot=45.0, sip=True
+        )
+        ovs.append(rp.footprint_overlap_fraction(w_anchor, shape, w_k, shape))
+        meas.append(
+            _star_meas(f"b{k + 1:02d}.fits", w_k, shape=shape, seed=31,
+                       scale_flux=1.0 + 0.1 * k)
+        )
+    # Confirm we actually straddle the 0.10 threshold on oblique corners
+    assert any(0.05 < o < 0.10 for o in ovs) and any(0.10 <= o < 0.25 for o in ovs), ovs
+
+    p_ref = rp.build_plan_reference(meas)
+    p_opt = rp.build_plan(meas)
+    assert p_opt.factors == p_ref.factors
+    assert p_opt.links == p_ref.links
+    assert p_opt.refusals == p_ref.refusals
+    assert p_opt.sha256() == p_ref.sha256()
+
+
+def test_rework8_bbox_vertical_coverage_1920x1080():
+    """REWORK-8 fix: a portrait 1920x1080 frame (H=1920 > W=1080, Seestar S50)
+    must sample the FULL vertical perimeter y=0..H-1 (previously truncated at
+    y < W=1080)."""
+    from astropy.wcs import Sip, WCS
+
+    for shape in ((1920, 1080), (1080, 1920)):
+        h, w = shape
+        wcs = WCS(naxis=2)
+        wcs.wcs.ctype = ["RA---TAN-SIP", "DEC--TAN-SIP"]
+        wcs.wcs.crpix = [w / 2.0, h / 2.0]
+        wcs.wcs.crval = [55.0, 22.0]
+        wcs.wcs.cd = np.array([[-1e-3, 0.0], [0.0, 1e-3]])
+        wcs.wcs.radesys = "ICRS"
+        # Strong asymmetric SIP bulge on the bottom/right edges (y near h-1)
+        a = np.zeros((3, 3))
+        b = np.zeros((3, 3))
+        b[0, 2] = 5.0e-5
+        wcs.sip = Sip(a, b, np.zeros((3, 3)), np.zeros((3, 3)), wcs.wcs.crpix)
+        wcs.wcs.set()
+
+        ra_lo, ra_hi, dc_lo, dc_hi = rp._footprint_wcs_bbox(wcs, shape)
+        # Check bottom-edge, right-edge, and mid-vertical-edge points
+        pts_x = np.array([0.0, float(w - 1), float(w - 1), 0.0, float(w) / 2.0])
+        pts_y = np.array([float(h - 1), float(h - 1), float(h) * 0.85, float(h) * 0.85, float(h - 1)])
+        ra_p, dec_p = wcs.all_pix2world(pts_x, pts_y, 0)
+        assert np.all((ra_p >= ra_lo) & (ra_p <= ra_hi))
+        assert np.all((dec_p >= dc_lo) & (dec_p <= dc_hi))
+
+
+def test_rework8_refusals_best_overlap_exact_subthreshold():
+    """REWORK-8: refusals[i]['best_overlap'] must match build_plan_reference
+    even when overlaps are non-zero and strictly below 0.10."""
+    shape = (1000, 1000)
+    w0 = _make_advanced_wcs(55.0, 22.0, shape=shape, rot=0.0)
+    # Place 3 frames on different sides of w0 in Dec (exact angular shift,
+    # no cos(Dec) factor) so they only touch w0 (< 0.10) and are mutually disjoint
+    w_ov06 = _make_advanced_wcs(55.0, 22.94, shape=shape, rot=0.0)
+    w_ov03 = _make_advanced_wcs(55.0, 21.03, shape=shape, rot=0.0)
+    w_ov00 = _make_advanced_wcs(55.0, 26.50, shape=shape, rot=0.0)
+    empty_pos = np.zeros((0, 2), dtype=np.float64)
+    empty_flux = np.zeros((0, 3), dtype=np.float64)
+    empty_peak = np.zeros((0,), dtype=np.float64)
+    meas = [
+        _star_meas("r0.fits", w0, shape=shape, seed=71),
+        rp.FrameMeasurement("r1_ov06.fits", shape, w_ov06, empty_pos, empty_flux, empty_peak),
+        rp.FrameMeasurement("r2_ov03.fits", shape, w_ov03, empty_pos, empty_flux, empty_peak),
+        rp.FrameMeasurement("r3_ov00.fits", shape, w_ov00, empty_pos, empty_flux, empty_peak),
+    ]
+    p_ref = rp.build_plan_reference(meas)
+    p_opt = rp.build_plan(meas)
+    assert p_opt.refusals == p_ref.refusals
+    assert p_opt.sha256() == p_ref.sha256()
+    by_id = {r["frame_id"]: r["best_overlap"] for r in p_opt.refusals}
+    assert 0.04 < by_id["r1_ov06.fits"] < 0.09
+    assert 0.01 < by_id["r2_ov03.fits"] < 0.06
+    assert by_id["r3_ov00.fits"] == 0.0
+
+
+def test_rework8_dense_200_frames_fast_and_equiv():
+    """REWORK-8: 200 densely overlapping 1080x1920 TAN-SIP frames finish in a
+    few seconds, and a 30-frame dense subset matches build_plan_reference."""
+    import time
+
+    meas = [
+        _star_meas(
+            f"dense_{i:03d}.fits",
+            _make_advanced_wcs(
+                55.0 + 0.002 * (i % 10),
+                22.0 + 0.002 * (i // 10),
+                shape=(1080, 1920),
+                rot=(i % 5) * 2.0,
+                sip=True,
+            ),
+            shape=(1080, 1920),
+            seed=88,
+            scale_flux=1.0 + 0.01 * (i % 4),
+        )
+        for i in range(200)
+    ]
+    t0 = time.perf_counter()
+    p_dense = rp.build_plan(meas)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 10.0, f"200 dense TAN-SIP frames took {elapsed:.2f}s (> 10s)"
+    p_dense.assert_resolved()
+    assert len(p_dense.factors) == 200
+
+    # Strict equivalence on a 30-frame dense subset
+    sub = meas[:30]
+    p_sub_opt = rp.build_plan(sub)
+    p_sub_ref = rp.build_plan_reference(sub)
+    assert p_sub_opt.factors == p_sub_ref.factors
+    assert p_sub_opt.links == p_sub_ref.links
+    assert p_sub_opt.sha256() == p_sub_ref.sha256()
+
+
+def test_rework8_swapped_axes_wcs_equals_reference():
+    """REWORK-9 micro-fix Lot 1: a valid ICRS WCS with swapped celestial axes
+    (DEC--TAN, RA---TAN -> lng=1, lat=0 -> std_ok=False) must fall back cleanly
+    to pixel_to_pixel instead of stuffing dec into ra_sky and rejecting the
+    pair. Plus RA normalization to [0, 360) handles multi-turn offsets."""
+    from astropy.wcs import WCS
+
+    shape = (400, 400)
+    w_std = _make_advanced_wcs(55.0, 22.0, shape=shape, rot=0.0)
+
+    # Swapped axes: axis 0 is DEC--TAN, axis 1 is RA---TAN (ICRS)
+    w_swap = WCS(naxis=2)
+    w_swap.wcs.ctype = ["DEC--TAN", "RA---TAN"]
+    w_swap.wcs.crpix = [200.0, 200.0]
+    w_swap.wcs.crval = [22.02, 55.02]
+    w_swap.wcs.cdelt = [1e-3, -1e-3]
+    w_swap.wcs.radesys = "ICRS"
+    w_swap.wcs.set()
+
+    # Multi-turn RA representation (e.g. 55.0 + 360.0 = 415.0 deg, or -0.05 vs 359.95)
+    w_turn = _make_advanced_wcs(415.01, 22.01, shape=shape, rot=10.0)
+
+    meas = [
+        _star_meas("a_std.fits", w_std, shape=shape, seed=91, scale_flux=1.0),
+        _star_meas("b_swapped.fits", w_swap, shape=shape, seed=91, scale_flux=1.4),
+        _star_meas("c_multiturn.fits", w_turn, shape=shape, seed=91, scale_flux=0.7),
+    ]
+    p_ref = rp.build_plan_reference(meas)
+    p_opt = rp.build_plan(meas)
+    p_ref.assert_resolved()
+    p_opt.assert_resolved()
+    assert p_opt.factors == p_ref.factors
+    assert p_opt.links == p_ref.links
+    assert p_opt.refusals == p_ref.refusals
+    assert p_opt.sha256() == p_ref.sha256()
+
+
+# ---------------------------------------------------------------------------
 # 9. Product wiring: the armed decode hook applies the factors exactly once,
 #    OFF stays bit-identical
 # ---------------------------------------------------------------------------
