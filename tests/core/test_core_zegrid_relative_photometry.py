@@ -481,7 +481,65 @@ def test_apply_factors_noise_propagation_and_no_mutation():
 
 
 # ---------------------------------------------------------------------------
-# 8. Product wiring: the armed decode hook applies the factors exactly once,
+# 8. REWORK-2: the opt-in flag is exposed in the Qt GUI (OFF by default)
+# ---------------------------------------------------------------------------
+
+def test_gui_relative_photometry_checkbox(tmp_path, monkeypatch):
+    """ZeAlfie can switch the flag: checkbox exists, bound to ``_config_fields``,
+    OFF is the default, and toggling syncs the config key (read/write path).
+    Mirrors the ``zegrid_gpu_native_reductions`` control pattern.
+    """
+    import json as _json
+
+    import zemosaic.zemosaic_worker as zw
+    import zemosaic.zemosaic_config as zc
+    import zemosaic.zemosaic_gui_qt as gui
+
+    # declared + transported + valid default OFF (r0/r1 wiring, unchanged)
+    assert "zegrid_relative_photometry" in set(zc.ZEGRID_RUN_POLICY_KEYS)
+    assert "zegrid_relative_photometry" in set(zw._ZEGRID_POLICY_TRANSPORT_KEYS)
+    assert gui._ZEGRID_POLICY_VALID_DEFAULTS.get(
+        "zegrid_relative_photometry"
+    ) is False
+    # localized label + tip exist in the same 7 languages as gpu_native
+    from pathlib import Path
+
+    locales = Path(zc.__file__).resolve().parent / "locales"
+    for lang in ("en", "fr", "de", "es", "is", "nl", "pl"):
+        data = _json.loads((locales / f"{lang}.json").read_text(encoding="utf-8"))
+        assert f"qt_field_zegrid_relative_photometry_label" in data, lang
+        assert f"qt_field_zegrid_relative_photometry_tip" in data, lang
+
+    # real Qt window (offscreen, per conftest), like test_core_gui_debug
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    cfg_path = tmp_path / "zemosaic_config.json"
+    monkeypatch.setattr(zc, "get_config_path", lambda: cfg_path)
+    monkeypatch.setattr(gui, "_detect_analysis_backend", lambda: ("none", None, None))
+    window = gui.ZeMosaicQtMainWindow()
+    try:
+        binding = window._config_fields["zegrid_relative_photometry"]
+        assert binding["kind"] == "checkbox"
+        assert binding["type"] is bool
+        checkbox = window._zegrid_relative_photometry_checkbox
+        assert checkbox is binding["widget"]
+        assert checkbox.isChecked() is False  # OFF by default
+        # load direction: a persisted OFF stays OFF, an explicit ON is honoured
+        checkbox.setChecked(True)
+        window._sync_config_key_from_widget("zegrid_relative_photometry")
+        assert window.config.get("zegrid_relative_photometry") is True
+        checkbox.setChecked(False)
+        window._sync_config_key_from_widget("zegrid_relative_photometry")
+        assert window.config.get("zegrid_relative_photometry") is False
+    finally:
+        window.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Product wiring: the armed decode hook applies the factors exactly once,
 #    OFF stays bit-identical
 # ---------------------------------------------------------------------------
 

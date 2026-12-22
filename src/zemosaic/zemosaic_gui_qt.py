@@ -2378,6 +2378,43 @@ class ZeMosaicQtMainWindow(QMainWindow):
         layout.addRow(gpu_native)
         self._zegrid_gpu_native_checkbox = gpu_native
 
+        # ZM-ZEGRID-MIXED-SCALES: EXPERIMENTAL relative photometric
+        # normalization, OFF by default. When enabled, ZeGrid estimates one
+        # multiplicative per-channel (R, G, B) coefficient per frame from the
+        # common NON-SATURATED stars of the overlapping zones (referenced to a
+        # single anchor) and applies it once at decode time, so heterogeneous
+        # LINEAR acquisitions (e.g. raw CFA frames in ADU + PixInsight RGB [0,1]
+        # frames from another instrument/site) can share one photometric
+        # reference. OFF keeps the historical homogeneous path byte-for-byte
+        # (the legacy mixed-scale refusal stays in force). The control never
+        # changes the engine default; disabling never erases a saved choice.
+        relphot = QCheckBox(
+            self._tr(
+                "qt_field_zegrid_relative_photometry_label",
+                "Relative photometric normalization — experimental",
+            )
+        )
+        relphot.setToolTip(
+            self._tr(
+                "qt_field_zegrid_relative_photometry_tip",
+                "Experimental and OFF by default. Estimates one multiplicative "
+                "factor per channel (R, G, B) and per frame from the common "
+                "non-saturated stars of the overlapping zones, referenced to a "
+                "single anchor, and applies it to the decoded frames before the "
+                "gauge and the stack. This lets heterogeneous LINEAR "
+                "acquisitions (e.g. raw CFA frames in ADU and PixInsight RGB "
+                "frames in [0,1] from another instrument/site) share one "
+                "photometric reference. A run that cannot satisfy at least 30 "
+                "common stars per channel and 10 % overlap refuses instead of "
+                "normalising blindly. The coefficients are recorded in the run "
+                "identity, the manifest and the journal; a resumed run must use "
+                "the same factors. OFF keeps the historical path strictly "
+                "bit-identical.",
+            )
+        )
+        layout.addRow(relphot)
+        self._zegrid_relative_photometry_checkbox = relphot
+
         budget_label = QLabel(
             self._tr(
                 "qt_field_zegrid_store_budget_label",
@@ -2794,6 +2831,11 @@ class ZeMosaicQtMainWindow(QMainWindow):
             "widget": gpu_native,
             "type": bool,
         }
+        self._config_fields["zegrid_relative_photometry"] = {
+            "kind": "checkbox",
+            "widget": relphot,
+            "type": bool,
+        }
         self._config_fields["zegrid_durable_store_dir"] = {
             "kind": "line_edit",
             "widget": store_edit,
@@ -2828,6 +2870,11 @@ class ZeMosaicQtMainWindow(QMainWindow):
         gpu_native.toggled.connect(
             lambda _checked=False: self._sync_config_key_from_widget(
                 "zegrid_gpu_native_reductions"
+            )
+        )
+        relphot.toggled.connect(
+            lambda _checked=False: self._sync_config_key_from_widget(
+                "zegrid_relative_photometry"
             )
         )
         deadline_edit.textEdited.connect(
@@ -3629,6 +3676,23 @@ class ZeMosaicQtMainWindow(QMainWindow):
                 native_checkbox.setChecked(bool(native_raw))
             finally:
                 native_checkbox.blockSignals(False)
+
+        # ZM-ZEGRID-MIXED-SCALES: sync the relative-photometry checkbox from
+        # config; a non-boolean persisted value is signalled invalid and
+        # treated OFF (never coerced, never silently re-enabled).
+        relphot_raw = self.config.get("zegrid_relative_photometry", False)
+        if not isinstance(relphot_raw, bool):
+            relphot_raw = False
+            invalid["zegrid_relative_photometry"] = True
+        relphot_checkbox = getattr(
+            self, "_zegrid_relative_photometry_checkbox", None
+        )
+        if relphot_checkbox is not None:
+            relphot_checkbox.blockSignals(True)
+            try:
+                relphot_checkbox.setChecked(bool(relphot_raw))
+            finally:
+                relphot_checkbox.blockSignals(False)
 
         store_dir_raw = self.config.get("zegrid_durable_store_dir")
         store_edit = getattr(self, "_zegrid_checkpoint_store_edit", None)
