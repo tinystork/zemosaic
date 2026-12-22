@@ -1046,6 +1046,11 @@ def _verify_gauge_import(
     current_params = dict(expected_science_params)
     origin_params.pop("backend", None)
     current_params.pop("backend", None)
+    # ZM-GPU-05 step C: gpu_native_reductions is an EXECUTION field like
+    # backend (the gauge never uses these reductions), so it is excluded from
+    # the photometric comparison on both sides.
+    origin_params.pop("gpu_native_reductions", None)
+    current_params.pop("gpu_native_reductions", None)
     if origin_params != current_params:
         differing = sorted(
             key for key in set(origin_params) | set(current_params)

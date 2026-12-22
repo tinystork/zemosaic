@@ -1532,6 +1532,231 @@ def _kappa_sigma_step(orig2, survivor2, count, sigma_low, sigma_high, xp, profil
     return survivor2 & keep, degenerate
 
 
+# ---------------------------------------------------------------------------
+# ZM-GPU-05: guarded native-GPU reductions (A1 external only)
+# ---------------------------------------------------------------------------
+#
+# The guarded native kappa/mean primitives below compute their statistics with
+# the native device reductions (``xp.nanstd`` / ``xp.sum``) and then STRICTLY
+# re-reduce on the host ONLY the columns that sit close to a decision boundary
+# (rejection bound or float32 rounding boundary), so the final survivor mask and
+# float32 science are bit-identical to the strict reducer while the bulk of the
+# columns never leave the device. OFF never calls these; ON refuses anything but
+# backend gpu + kappa_sigma + mean at the reducer entry.
+#
+# Bit-exact recomputation of a subset of columns: all guarded columns are
+# gathered with ONE device fancy-index (``masked[:, guard_idx]``), downloaded in
+# one transfer and reduced on the host with the strict reducer; a single guarded
+# column is duplicated to ``[s, s]`` and a block of width M == 1 is reduced
+# directly. This is validated bit-exact for BOTH the std and the numerator/
+# denominator sums across N in {5..6250} and 2..40 scattered guard columns
+# (fix_probe.py: 0 deviation).
+
+_NATIVE_GUARD_TOL_COEFF = 8.0
+
+
+def _native_guard_columns(masked, center, std, active, sigma_low, sigma_high, xp):
+    """Return the device boolean mask of columns to re-reduce strictly.
+
+    A column is guarded when it is ACTIVE and either its std is degenerate-small
+    (``std <= tol``) or any survivor lies within ``tol`` of a rejection bound,
+    with ``tol = 8*N*eps64*(1+max(k_low,k_high))*max|x|`` of the survivors
+    (ZM-GPU-05 DESIGN section 2). Returns an ``xp`` bool ``(M,)`` array.
+    """
+    n = int(masked.shape[0])
+    amax = xp.maximum(
+        xp.abs(xp.nanmax(masked, axis=0)),
+        xp.abs(xp.nanmin(masked, axis=0)),
+    )
+    tol = (
+        _NATIVE_GUARD_TOL_COEFF
+        * n
+        * np.finfo(np.float64).eps
+        * (1.0 + max(sigma_low, sigma_high))
+        * amax
+    )
+    guard = std <= tol
+    for bound in (center - sigma_low * std, center + sigma_high * std):
+        dist = xp.abs(masked - bound[xp.newaxis, :])
+        guard = guard | (dist <= tol[xp.newaxis, :]).any(axis=0)
+    return guard & active
+
+
+def _native_recompute_std_guard(masked, std_native, guard, xp):
+    """Re-reduce strictly the guarded columns' std on the host, bit-exact.
+
+    All guarded columns are gathered with ONE device fancy-index and downloaded
+    in one transfer; a single guarded column is duplicated to ``[s, s]`` (the
+    strict ``np.nanstd`` of a duplicated single column equals the strict value
+    of that column in the full block), and a block of width M == 1 is reduced
+    directly. Non-guard columns are left untouched.
+
+    Returns ``(std_host, n_transfer_bytes)`` where ``std_host`` is a host
+    ``(M,)`` float64 std (guard columns replaced by the strict values; non-guard
+    columns carry the native device std) and ``n_transfer_bytes`` is the number
+    of float64 bytes downloaded for the guard re-reduction.
+    """
+    guard_idx = _as_host_numpy(xp.nonzero(guard)[0], xp).astype(np.int64)
+    n = int(masked.shape[0])
+    m = int(masked.shape[1])
+    if guard_idx.size == 0:
+        # No guard: leave the std on the device (no transfer, no host write).
+        return std_native, 0
+    std_host = _as_host_numpy(std_native, xp)
+    if guard_idx.size == 1:
+        gather = xp.take(masked, guard_idx, axis=1)          # (N, 1)
+        gather = xp.concatenate([gather, gather], axis=1)    # [s, s]
+        vals = _np_nanstd_cols(_as_host_numpy(gather, xp))[0]
+        std_host[guard_idx[0]] = vals
+        return std_host, 2 * n * np.dtype(np.float64).itemsize
+    if m == 1:
+        # The whole block is one column: strict direct reduction of the block.
+        vals = _np_nanstd_cols(_as_host_numpy(masked, xp))[0]
+        std_host[0] = vals
+        return std_host, n * np.dtype(np.float64).itemsize
+    gather = xp.take(masked, guard_idx, axis=1)              # (N, k) one transfer
+    vals = _np_nanstd_cols(_as_host_numpy(gather, xp))
+    std_host[guard_idx] = vals
+    n_bytes = int(guard_idx.size) * n * np.dtype(np.float64).itemsize
+    return std_host, n_bytes
+
+
+def _kappa_sigma_step_native(
+    orig2, survivor2, count, sigma_low, sigma_high, xp,
+    native_std_guard=True,
+):
+    """Guarded native kappa step: device ``nanstd`` + strict host re-reduce of
+    the near-boundary columns only.
+
+    Returns ``(keep, degenerate, guard_std_count, transfer_bytes, full_block)``
+    where ``keep``/``degenerate`` are exactly as :func:`_kappa_sigma_step`,
+    ``guard_std_count`` is the number of columns re-reduced strictly on the host
+    (0 when the guard is disabled), ``transfer_bytes`` the float64 bytes
+    downloaded for that re-reduction and ``full_block`` True when the WHOLE
+    block was re-reduced on the host (all columns guarded). When nothing is
+    guarded the std stays on the device. The native device std is used for the
+    bulk of the columns; columns whose std is degenerate-small or whose
+    survivors sit within ``tol`` of a bound are re-reduced strictly on the host
+    so the survivor mask is bit-identical to the strict path. Only used when
+    ``gpu_native_reductions`` is ON; never changes the strict primitives.
+    """
+    active = count >= 3
+    masked = xp.where(survivor2, orig2, xp.nan)
+    center = _nan_axis_median(masked, xp)
+    std_native = xp.nanstd(masked, axis=0)
+    guard_count = 0
+    transfer_bytes = 0
+    full_block = False
+    if native_std_guard:
+        guard = _native_guard_columns(
+            masked, center, std_native, active, sigma_low, sigma_high, xp
+        )
+        guard_count = int(_as_host_numpy(guard, xp).sum())
+        ncols = int(std_native.shape[0])
+        full_block = guard_count == ncols and ncols > 0
+        std, transfer_bytes = _native_recompute_std_guard(
+            masked, std_native, guard, xp
+        )
+        if isinstance(std, xp.ndarray):
+            std_device = std
+        else:
+            std_device = xp.asarray(std)
+    else:
+        std_device = std_native
+    keep, degenerate = _apply_sigma_interval(
+        orig2, center, std_device, active, sigma_low, sigma_high, xp
+    )
+    return survivor2 & keep, degenerate, guard_count, transfer_bytes, full_block
+
+
+def _combine_mean_native_guarded(
+    images64, wmap, xp,
+    native_sci_guard=True,
+):
+    """Guarded native mean combine: device ``sum`` + strict host re-reduce of
+    the float32-sensitive columns only.
+
+    ``images64`` / ``wmap`` are the full-width ``(N, M)`` float64 device arrays
+    of normalized originals and estimator weights. Returns
+    ``(numerator_host, denominator_host, guard_count, transfer_bytes,
+    full_block)``: the first two are host float64 ``(M,)`` arrays, bit-identical
+    to the strict path (the numerator/denominator are summed natively on the
+    device for the bulk of the columns, and columns whose
+    ``float32(est - t) != float32(est + t)`` — ``t`` covering the summation
+    error of the two sums — are re-reduced strictly on the host); ``guard_count``
+    is the number of science-guard columns re-reduced on the host;
+    ``transfer_bytes`` the float64 bytes downloaded for that re-reduction; and
+    ``full_block`` True when the WHOLE block was re-reduced on the host. Only
+    used when ``gpu_native_reductions`` is ON; never changes the strict
+    primitives.
+    """
+    num_terms = images64 * wmap
+    numerator_native = xp.sum(num_terms, axis=0, dtype=xp.float64)
+    denominator_native = xp.sum(wmap, axis=0, dtype=xp.float64)
+    n = int(images64.shape[0])
+    m = int(images64.shape[1])
+    eps = np.finfo(np.float64).eps
+    if not native_sci_guard:
+        return (
+            _as_host_numpy(numerator_native, xp),
+            _as_host_numpy(denominator_native, xp),
+            0, 0, False,
+        )
+    den = _as_host_numpy(denominator_native, xp)
+    num = _as_host_numpy(numerator_native, xp)
+    est = np.zeros_like(den)
+    np.divide(num, den, out=est, where=den > 0.0)
+    # Summation-error bounds of the TWO sums. A sum of N terms with per-term
+    # magnitudes |a_i| accumulates a round-off error bounded by N*eps*sum|a_i|
+    # (worst-case naive accumulation; pairwise summation is tighter, so this is
+    # an upper bound). Using the sum (not the max) is essential: with equal
+    # weights the denominator error grows like N*eps*sum(w) = N^2*eps*max(w),
+    # up to ~N^2/8 x the max-only bound (measured: 97x at N=6250, 312x at
+    # N=20000). err_den = 2*N*eps*sum(w); err_num = 2*N*eps*sum|x*w|.
+    sum_abs_num = _as_host_numpy(xp.sum(xp.abs(num_terms), axis=0), xp)
+    sum_den = _as_host_numpy(xp.sum(wmap, axis=0), xp)
+    err_num = 2.0 * n * eps * sum_abs_num
+    err_den = 2.0 * n * eps * sum_den
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = (err_num + np.abs(est) * err_den) / (den - err_den) + 4.0 * eps * np.abs(est)
+    valid = den > 0.0
+    # Guard a column when the float32 rounding could flip under a perturbation
+    # of t (native est and strict est might round differently), or when est, t or
+    # the float32 conversion is not finite while den > 0, or when den <= err_den
+    # (the denominator itself is not reliable) while den > 0.
+    est32_lo = _astype_float32(est - t, np)
+    est32_hi = _astype_float32(est + t, np)
+    nonfinite = ~(np.isfinite(est) & np.isfinite(t) & np.isfinite(est32_lo) & np.isfinite(est32_hi))
+    guard = valid & ((est32_lo != est32_hi) | nonfinite | (den <= err_den))
+    guard_idx = np.nonzero(guard)[0].astype(np.int64)
+    full_block = guard_idx.size == m and m > 0
+    if guard_idx.size == 0:
+        return num, den, 0, 0, False
+    if guard_idx.size == 1:
+        gi = xp.asarray(guard_idx)
+        gather_n = xp.concatenate([xp.take(num_terms, gi, axis=1)] * 2, axis=1)
+        gather_w = xp.concatenate([xp.take(wmap, gi, axis=1)] * 2, axis=1)
+        hn = np.sum(_as_host_numpy(gather_n, xp), axis=0, dtype=np.float64)
+        hw = np.sum(_as_host_numpy(gather_w, xp), axis=0, dtype=np.float64)
+        num[guard_idx[0]] = hn[0]
+        den[guard_idx[0]] = hw[0]
+        return num, den, 1, 4 * n * np.dtype(np.float64).itemsize, full_block
+    if m == 1:
+        hn = np.sum(_as_host_numpy(num_terms, xp), axis=0, dtype=np.float64)
+        hw = np.sum(_as_host_numpy(wmap, xp), axis=0, dtype=np.float64)
+        num[0] = hn[0]
+        den[0] = hw[0]
+        return num, den, 1, 2 * n * np.dtype(np.float64).itemsize, full_block
+    gather_n = xp.take(num_terms, xp.asarray(guard_idx), axis=1)
+    gather_w = xp.take(wmap, xp.asarray(guard_idx), axis=1)
+    hn = np.sum(_as_host_numpy(gather_n, xp), axis=0, dtype=np.float64)
+    hw = np.sum(_as_host_numpy(gather_w, xp), axis=0, dtype=np.float64)
+    num[guard_idx] = hn
+    den[guard_idx] = hw
+    n_bytes = 2 * int(guard_idx.size) * n * np.dtype(np.float64).itemsize
+    return num, den, int(guard_idx.size), n_bytes, full_block
+
+
 def _winsorized_sigma_clip_step(
     orig2, survivor2, count, sigma_low, sigma_high, winsor_low, winsor_high, xp,
     profile=None,

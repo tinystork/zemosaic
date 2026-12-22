@@ -250,6 +250,10 @@ def _request_section(request) -> dict:
         "winsor_limit_low": float(request.winsor_limit_low),
         "winsor_limit_high": float(request.winsor_limit_high),
         "equalize_rgb": bool(request.equalize_rgb),
+        # ZM-GPU-05: the gpu_native_reductions execution flag is part of the
+        # block identity ONLY when it is ON (a strict block and a native block
+        # must never be mixed); OFF keeps the historical section byte-identical.
+        **({"gpu_native_reductions": True} if bool(request.gpu_native_reductions) else {}),
     }
 
 

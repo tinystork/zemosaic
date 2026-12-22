@@ -129,6 +129,9 @@ except Exception:  # pragma: no cover - defensive
         "zegrid_gauge_memory_policy",
         "zegrid_stack_phase_profiling",
         "zegrid_gauge_counts_decoupling",
+        # ZM-GPU-05-NATIVE-REDUCTIONS: declared run-policy key (fallback mirror
+        # of ZEGRID_RUN_POLICY_KEYS, used only if the config import fails).
+        "zegrid_gpu_native_reductions",
     )
 
 _ZEGRID_POLICY_VALID_DEFAULTS = {
@@ -148,6 +151,8 @@ _ZEGRID_POLICY_VALID_DEFAULTS = {
     "zegrid_gauge_counts_decoupling": True,
     # ZM-GPU-PERCELL-PRODUCT: experimental, default OFF.
     "zegrid_gpu_percell_tiles": False,
+    # ZM-GPU-05-NATIVE-REDUCTIONS: experimental, default OFF.
+    "zegrid_gpu_native_reductions": False,
 }
 
 # ZM-GAUGE-SWAP-G2b: the two policy tokens the checkbox maps to. The engine
@@ -2338,6 +2343,35 @@ class ZeMosaicQtMainWindow(QMainWindow):
         layout.addRow(gpu_percell)
         self._zegrid_gpu_percell_checkbox = gpu_percell
 
+        # ZM-GPU-05-NATIVE-REDUCTIONS: EXPERIMENTAL, default OFF. Relevant only
+        # for ZeGrid ACTIVE with an admitted external GPU on the prepare-once
+        # A1 route with a global gauge, kappa_sigma rejection and mean combine.
+        # A user GPU OFF always wins (the control is disabled); disabling never
+        # erases the saved choice. It never enables the GPU by itself.
+        gpu_native = QCheckBox(
+            self._tr(
+                "qt_field_zegrid_gpu_native_label",
+                "Native GPU reductions — experimental",
+            )
+        )
+        gpu_native.setToolTip(
+            self._tr(
+                "qt_field_zegrid_gpu_native_tip",
+                "Experimental and OFF by default. Computes the standard "
+                "deviations and sums directly on the GPU; pixels close to a "
+                "threshold are recomputed with the strict method. Applies only "
+                "to ZeGrid ACTIVE with GPU, when the external prepare-once "
+                "processing is admitted, with a global gauge, Kappa-Sigma "
+                "rejection and the mean. In other cases the strict computation "
+                "is used and the log says why. The weight sum may differ by a "
+                "tiny rounding. A run started with this option must be resumed "
+                "with it, and conversely. On a GPU failure the run stops "
+                "instead of falling back to the CPU.",
+            )
+        )
+        layout.addRow(gpu_native)
+        self._zegrid_gpu_native_checkbox = gpu_native
+
         budget_label = QLabel(
             self._tr(
                 "qt_field_zegrid_store_budget_label",
@@ -2749,6 +2783,11 @@ class ZeMosaicQtMainWindow(QMainWindow):
             "widget": gpu_percell,
             "type": bool,
         }
+        self._config_fields["zegrid_gpu_native_reductions"] = {
+            "kind": "checkbox",
+            "widget": gpu_native,
+            "type": bool,
+        }
         self._config_fields["zegrid_durable_store_dir"] = {
             "kind": "line_edit",
             "widget": store_edit,
@@ -2778,6 +2817,11 @@ class ZeMosaicQtMainWindow(QMainWindow):
         gpu_percell.toggled.connect(
             lambda _checked=False: self._sync_config_key_from_widget(
                 "zegrid_gpu_percell_tiles"
+            )
+        )
+        gpu_native.toggled.connect(
+            lambda _checked=False: self._sync_config_key_from_widget(
+                "zegrid_gpu_native_reductions"
             )
         )
         deadline_edit.textEdited.connect(
@@ -3565,6 +3609,21 @@ class ZeMosaicQtMainWindow(QMainWindow):
             finally:
                 percell_checkbox.blockSignals(False)
 
+        # ZM-GPU-05-NATIVE-REDUCTIONS: sync the native checkbox from config;
+        # a non-boolean persisted value is signalled invalid and treated OFF
+        # (never coerced, never silently re-enabled).
+        native_raw = self.config.get("zegrid_gpu_native_reductions", False)
+        if not isinstance(native_raw, bool):
+            native_raw = False
+            invalid["zegrid_gpu_native_reductions"] = True
+        native_checkbox = getattr(self, "_zegrid_gpu_native_checkbox", None)
+        if native_checkbox is not None:
+            native_checkbox.blockSignals(True)
+            try:
+                native_checkbox.setChecked(bool(native_raw))
+            finally:
+                native_checkbox.blockSignals(False)
+
         store_dir_raw = self.config.get("zegrid_durable_store_dir")
         store_edit = getattr(self, "_zegrid_checkpoint_store_edit", None)
         if store_edit is not None:
@@ -3937,6 +3996,11 @@ class ZeMosaicQtMainWindow(QMainWindow):
             # Relevant only for ZeGrid ACTIVE + GPU. Disabling keeps the saved
             # value untouched (a later GPU/Active launch restores it).
             percell_box.setEnabled(bool(enabled and self._zegrid_gpu_percell_relevant()))
+        native_box = getattr(self, "_zegrid_gpu_native_checkbox", None)
+        if native_box is not None:
+            # ZM-GPU-05-NATIVE-REDUCTIONS: same ACTIVE + GPU gating as the
+            # per-Cell GPU option; disabling never erases the saved choice.
+            native_box.setEnabled(bool(enabled and self._zegrid_gpu_percell_relevant()))
 
     def _validate_zegrid_policy_for_start(self) -> bool:
         """Strictly validate the six keys; block only an effective ZeGrid run.

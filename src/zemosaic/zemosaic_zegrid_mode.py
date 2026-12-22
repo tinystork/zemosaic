@@ -6131,6 +6131,19 @@ def _run_cell_external(
                         channels=_channels,
                     )
                 if str(gauge_mode or "global").strip().lower() == "per_cell":
+                    # ZM-GPU-05: gpu_native_reductions is only proven for the
+                    # prepare-once A1 global-gauge path. An effective per_cell
+                    # gauge would switch to the legacy per-tile route (which
+                    # refuses the flag anyway); refuse clearly instead of a
+                    # silent fallback.
+                    if bool(getattr(config, "gpu_native_reductions", False)):
+                        raise RuntimeError(
+                            "gpu_native_reductions=True cannot use the "
+                            "per_cell gauge (legacy per-tile fallback); the "
+                            "guarded native reductions are only implemented "
+                            "for the prepare-once A1 global-gauge path. "
+                            "Refusing instead of silently switching to strict."
+                        )
                     if _proof_args:
                         raise RuntimeError(
                             "verified A1 cannot use unverified streaming: "
@@ -6209,6 +6222,15 @@ def _run_cell_external(
                         raise RuntimeError(
                             "verified A1 cannot use unverified streaming: "
                             "prepare_once_checkpoint_unsupported"
+                        ) from _po_exc
+                    # ZM-GPU-05: gpu_native_reductions cannot fall back to the
+                    # legacy per-tile streaming route; refuse clearly.
+                    if bool(getattr(config, "gpu_native_reductions", False)):
+                        raise RuntimeError(
+                            "gpu_native_reductions=True cannot use unverified "
+                            "streaming: prepare_once_checkpoint_unsupported "
+                            "(" + str(_po_exc) + "); refusing instead of "
+                            "silently switching to the strict per-tile route."
                         ) from _po_exc
                     _prepare_once_info = {
                         "schema": zext.PREPARE_ONCE_RUNTIME_SCHEMA,
@@ -16881,6 +16903,120 @@ def _resolve_gpu_percell_tiles(zconfig) -> bool:
     return bool(raw) if isinstance(raw, bool) else False
 
 
+def _resolve_gpu_native_reductions(zconfig) -> bool:
+    """The ONE pure resolution of the experimental native-GPU reductions option.
+
+    Persisted bool, DEFAULT OFF. An absent key, ``None`` config or any
+    non-boolean explicit value is OFF (the strict product validator refuses a
+    non-boolean before this point). The caller ANDs this intent with the
+    EFFECTIVE scheduler/backend/route/gauge facts: the option is relevant only
+    for ZeGrid ACTIVE with an admitted external GPU on the prepare-once A1
+    route with a global effective gauge and kappa_sigma + mean. A user GPU OFF
+    always wins and the saved value is never erased by that decision.
+
+    ZM-GPU-05 step C: this is the RUN-LEVEL INTENT only (config key
+    ``zegrid_gpu_native_reductions``, default False). The option
+    config/worker/GUI plumbing is step D; tests pass a ``zconfig`` directly.
+    """
+    if zconfig is None:
+        return False
+    if isinstance(zconfig, Mapping):
+        raw = zconfig.get("zegrid_gpu_native_reductions", False)
+    else:
+        raw = getattr(zconfig, "zegrid_gpu_native_reductions", False)
+    return bool(raw) if isinstance(raw, bool) else False
+
+
+def _resolve_gpu_native_reductions_effective(
+    *,
+    requested: bool,
+    scheduler_active: bool,
+    effective_backend: str,
+    external_gpu_admitted: bool,
+    prepare_once_enabled: bool,
+    gauge_effective_global: bool,
+    rejection: str,
+    combine: str,
+) -> dict:
+    """The ONE pure resolution of whether the native-GPU reductions are EFFECTIVE.
+
+    Returns ``{requested, effective, reason}``. The native path is effective
+    ONLY when EVERY condition holds (ZM-GPU-05 DESIGN §3): intent ON, ACTIVE
+    scheduler, effective gpu backend, an admitted external GPU bundle,
+    prepare-once A1 enabled, a GLOBAL effective gauge, kappa_sigma rejection
+    and mean combine. Otherwise the run executes strict with a WARN reason
+    (manifest requested=true/effective=false).
+
+    This is intentionally a pure function of the FROZEN/ADMITTED facts so the
+    fresh-run decision and the resume-time decision consume the SAME predicate
+    and can never disagree.
+    """
+    if not requested:
+        return {"requested": False, "effective": False, "reason": "option_off"}
+    if not scheduler_active:
+        return {
+            "requested": True, "effective": False,
+            "reason": "scheduler_not_active",
+        }
+    if str(effective_backend).strip().lower() != "gpu":
+        return {
+            "requested": True, "effective": False,
+            "reason": "backend_not_gpu",
+        }
+    if not external_gpu_admitted:
+        return {
+            "requested": True, "effective": False,
+            "reason": "external_gpu_not_admitted",
+        }
+    if not prepare_once_enabled:
+        return {
+            "requested": True, "effective": False,
+            "reason": "prepare_once_not_enabled",
+        }
+    if not gauge_effective_global:
+        return {
+            "requested": True, "effective": False,
+            "reason": "gauge_not_global",
+        }
+    if str(rejection).strip().lower() != "kappa_sigma":
+        return {
+            "requested": True, "effective": False,
+            "reason": "rejection_not_kappa_sigma",
+        }
+    if str(combine).strip().lower() != "mean":
+        return {
+            "requested": True, "effective": False,
+            "reason": "combine_not_mean",
+        }
+    return {"requested": True, "effective": True, "reason": "effective"}
+
+
+def _resume_native_frozen_mode(identity) -> bool | None:
+    """Read whether a durable store was frozen with native-GPU reductions.
+
+    Returns ``True`` when the frozen science params carry
+    ``gpu_native_reductions == True``, ``False`` when the key is absent or
+    ``False``, and ``None`` when the identity is unreadable/absent (an ancient
+    pre-ZM-GPU-05 store, treated as strict). ``identity`` is the validated run
+    identity mapping (``_resume_boot.store.identity``).
+    """
+    if identity is None:
+        return None
+    try:
+        params = (
+            (identity or {})
+            .get("science_contract", {})
+            .get("science", {})
+            .get("params") or {}
+        )
+    except AttributeError:
+        return None
+    if not isinstance(params, dict):
+        return None
+    raw = params.get("gpu_native_reductions", False)
+    return bool(raw) if isinstance(raw, bool) else None
+
+
 def _r55_gauge_credit_diagnostics_fields(
     *,
     credit_applied,
@@ -23896,6 +24032,23 @@ def _r55_array_digest(value) -> str:
     return h.hexdigest()
 
 
+def _r55_science_config_vars(science_config) -> dict:
+    """Return ``vars(science_config)`` for durable identity, WITHOUT the
+    ``gpu_native_reductions`` key when it is False.
+
+    ZM-GPU-05: adding ``gpu_native_reductions: bool = False`` to
+    :class:`MiniTileScienceConfig` would otherwise change the durable identity
+    SHA of every existing (OFF) run. OFF keeps the historical identity
+    byte-identical by dropping the key; ON includes it (so a native run gets a
+    distinct, non-resumable-against-strict identity). This is the SINGLE helper
+    used at both ``_r55_digest_tree(vars(science_config))`` sites.
+    """
+    fields = vars(science_config)
+    if not bool(fields.get("gpu_native_reductions", False)):
+        return {k: v for k, v in fields.items() if k != "gpu_native_reductions"}
+    return fields
+
+
 def _r55_digest_tree(value, label: str = "value"):
     """Deterministic, JSON-safe digest tree (arrays are hashed, not inlined)."""
     import numpy as np
@@ -24332,7 +24485,9 @@ def _r55_build_run_store_identity(
         ),
     }
     try:
-        science_params = _r55_digest_tree(vars(science_config))
+        science_params = _r55_digest_tree(
+            _r55_science_config_vars(science_config)
+        )
     except TypeError:
         science_params = {"__type__": type(science_config).__name__}
     # ZM-ZEGRID-BACKEND-IDENTITY: the science block describes the backend the
@@ -24892,6 +25047,15 @@ def _run_single(
     # the UI/config intent only; it becomes effective at the ACTIVE GPU decision
     # (scheduler=active AND a GPU request). It never enables GPU by itself.
     _gpu_percell_opt_in = _resolve_gpu_percell_tiles(zconfig)
+    # ZM-GPU-05 step C: the RUN-LEVEL INTENT for the guarded native-GPU
+    # reductions (config key ``zegrid_gpu_native_reductions``, default OFF).
+    # It becomes effective only after the final admission / effective gauge /
+    # effective backend are known (see the resolution below).
+    _gpu_native_opt_in = _resolve_gpu_native_reductions(zconfig)
+    # rework-c-1 point 7: set True when a strict store resumes under intent ON
+    # (case C / ancient store): the native path is forced OFF for the whole
+    # resume; the final resolution below must never re-enable it.
+    _gpu_native_strict_resume = False
     _gauge_credit_session = None
     _gauge_credit_plan_applied = False
     # G2b: run-scoped observability of the policy. Never a decision input; it is
@@ -25342,6 +25506,138 @@ def _run_single(
                 callback=progress_callback,
             )
             _gpu_percell_opt_in = False
+
+    # ZM-GPU-05 step C: resume refusal for the guarded native-GPU reductions,
+    # checked EARLY — right after the store open + frozen identity read, before
+    # gauge/layout and before ANY write. The mode frozen in the store is never
+    # silently reinterpreted or mixed.
+    if _resume_boot is not None:
+        _native_frozen = _resume_native_frozen_mode(_resume_boot.store.identity)
+        # ZM-GPU-05 rework-c-1: the frozen ADMISSION puts prepare_once and the
+        # external class inside ``working_set`` (frozen_probe.py). Reading them
+        # at the admission root never matched (the strict->native refusal never
+        # fired). Read the REAL fields.
+        _native_frozen_ws = ((_frozen_admission or {}).get("working_set") or {})
+        _native_po_frozen = bool(
+            _native_frozen_ws.get("prepare_once_enabled", False)
+        )
+        _native_gpu_frozen = (
+            str((_frozen_admission or {}).get("backend", "cpu")).strip().lower()
+            == "gpu"
+            and str(_native_frozen_ws.get("class", "")) == WORKING_SET_EXTERNAL
+        )
+        # ONE read of the frozen science params (rework-c-1 point 9).
+        _native_frozen_params = (
+            (_resume_boot.store.identity or {})
+            .get("science_contract", {})
+            .get("science", {})
+            .get("params", {}) or {}
+        )
+        _native_jauge_frozen = str(
+            _native_frozen_params.get("cell_gauge_mode", "global")
+        ).strip().lower()
+        _native_rej_frozen = str(
+            _native_frozen_params.get("rejection", "")
+        ).strip().lower()
+        _native_comb_frozen = str(
+            _native_frozen_params.get("combine", "")
+        ).strip().lower()
+
+        def _native_resume_refuse(message: str):
+            """Close the resume lock, record the refusal, emit the ERROR and
+            raise — so a refused resume never keeps the store locked (rework-c-1
+            point 2). The store itself is unchanged (only OWNER.json, the lock
+            metadata, was written at open)."""
+            try:
+                _resume_boot.close()
+            except Exception:  # noqa: BLE001 - never mask the refusal
+                pass
+            _resume_runtime["refusal"] = message
+            _emit(
+                "ZeGrid: resume REFUSED — "
+                + message
+                + ". No silent recomputation, no best-effort recovery; the "
+                "durable store is unchanged (only the lock metadata was "
+                "touched at open).",
+                lvl="ERROR",
+                callback=progress_callback,
+            )
+            raise RuntimeError(message)
+
+        # Would the native reductions be EFFECTIVE under the FROZEN facts?
+        # (ancient store without admission -> treated as strict, OFF).
+        if _frozen_admission is not None:
+            _native_frozen_effective = _resolve_gpu_native_reductions_effective(
+                requested=True,
+                scheduler_active=(scheduler_mode == zsched.MODE_ACTIVE),
+                effective_backend=("gpu" if _native_gpu_frozen else "cpu"),
+                # rework-c-1 point 4: the frozen admission's working_set class
+                # (external_spool) + backend gpu are the frozen external-GPU
+                # facts (there is no live bundle at this early stage).
+                external_gpu_admitted=_native_gpu_frozen,
+                prepare_once_enabled=_native_po_frozen,
+                gauge_effective_global=(_native_jauge_frozen == "global"),
+                rejection=_native_rej_frozen,
+                combine=_native_comb_frozen,
+            )
+        else:
+            # Ancient pre-admission store: nothing frozen -> strict resume, OFF.
+            _native_frozen_effective = {
+                "requested": False, "effective": False,
+                "reason": "ancient_store_no_admission",
+            }
+        _native_frozen_eff = bool(_native_frozen_effective["effective"])
+        # Case A: store NATIVE + current intent OFF -> refuse.
+        if _native_frozen is True and not _gpu_native_opt_in:
+            _native_resume_refuse(
+                "this durable run was frozen with the guarded native-GPU "
+                "reductions (gpu_native_reductions=true), but the current "
+                "option 'zegrid_gpu_native_reductions' is OFF. The frozen "
+                "native mode is never silently reinterpreted or mixed with "
+                "strict blocks; turn the option ON to resume this run, or "
+                "start a NEW run in a NEW output folder."
+            )
+        # Case B: store STRICT + intent ON and the FROZEN facts would make it
+        # effective -> refuse (a strict store can never be resumed as native).
+        if (
+            _native_frozen is not True
+            and _gpu_native_opt_in
+            and _native_frozen_eff
+        ):
+            _native_resume_refuse(
+                "this durable run was frozen WITHOUT the guarded native-GPU "
+                "reductions, but the current intent ON "
+                "(zegrid_gpu_native_reductions) would be effective under the "
+                f"frozen facts (external_gpu={_native_gpu_frozen} prepare_once="
+                f"{_native_po_frozen} gauge={_native_jauge_frozen} "
+                f"rejection={_native_rej_frozen} combine={_native_comb_frozen}). "
+                "A strict store is never resumed as native; turn the option OFF "
+                "to resume this run, or start a NEW run in a NEW output folder."
+            )
+        # Case C: store STRICT + intent ON but NOT effective under frozen facts
+        # (e.g. frozen Winsor/median) -> strict resume permitted, with WARN.
+        # rework-c-1 point 7: once a strict store resumes under intent ON, the
+        # native path is FORCED off to the end (reason frozen_strict_store); the
+        # final resolution below must never re-enable it.
+        if (
+            _native_frozen is not True
+            and _gpu_native_opt_in
+            and not _native_frozen_eff
+        ):
+            _gpu_native_strict_resume = True
+            _emit(
+                "ZeGrid: gpu_native_reductions intent ON but NOT effective "
+                f"under the frozen facts (reason={_native_frozen_effective['reason']}); "
+                "resuming STRICT with the run's own settings (a strict store is "
+                "never resumed as native; the native path is forced OFF for "
+                "this resume)",
+                lvl="WARN", callback=progress_callback,
+            )
+        # Case D: store NATIVE + intent ON but effective=false at the final
+        # resolution -> refuse (a native store cannot resume as strict).
+        # The final resolution happens later; it is checked there (see the
+        # native-resolution block after the effective backend).
+
     # ZM-ZEGRID-R37-D (F1): when a capture is requested, fail-closed invalidate the
     # fixed target in THIS run's actual output dir IMMEDIATELY at run start (before
     # descriptors/layout/gauge). Idempotent with the outer invalidation; protects
@@ -25735,7 +26031,9 @@ def _run_single(
             if _requested_cell_gauge_mode is None
             else str(_requested_cell_gauge_mode)
         )
-        _gauge_import_params = _r55_digest_tree(vars(science_config))
+        _gauge_import_params = _r55_digest_tree(
+            _r55_science_config_vars(science_config)
+        )
         if isinstance(_gauge_import_params, dict):
             # The same token the artifact checks receive, so the science
             # comparison and the gauge-mode check can never disagree.
@@ -28511,7 +28809,12 @@ def _run_single(
     except Exception:
         pass
     if bool(gpu_used) is False and _final.gpu_pre_execution_fallback is not None:
-        science_config = replace(science_config, backend="cpu")
+        # ZM-GPU-05 step C: a CPU fallback always disables the native-GPU
+        # reductions (never a native block beside a CPU block). The final
+        # resolution below re-confirms effective=false on the cpu backend.
+        science_config = replace(
+            science_config, backend="cpu", gpu_native_reductions=False
+        )
         gpu_ctx = dict(gpu_ctx)
         gpu_ctx["effective"] = False
         gpu_ctx["attempted"] = False
@@ -28574,6 +28877,91 @@ def _run_single(
         # consume the SAME single-source decision, and the frozen science
         # contract cannot disagree with what actually produced the Cells.
         science_config = replace(science_config, backend=_effective_backend)
+
+    # ZM-GPU-05 step C: resolve ONCE whether the guarded native-GPU reductions
+    # are EFFECTIVE for this run, AFTER the final admission, the effective
+    # gauge and the effective backend are known and BEFORE any task is built.
+    # The decision is a pure function of the frozen/admitted facts, so a fresh
+    # run and a resume consume the SAME predicate. The value is written into
+    # ``science_config.gpu_native_reductions`` (effective only) so it reaches
+    # every execution path (gpu_cfg = replace(science_config, backend="gpu"),
+    # the workers and every bundle/identity rebuild).
+    # rework-c-1 point 9: the intent was read ONCE at run start
+    # (``_gpu_native_opt_in``); reuse it (do not re-read the config here).
+    _native_requested = bool(_gpu_native_opt_in)
+    _native_bundle = _run_scope_bundle(_r55_active_bundle, _final)
+    _native_gauge_mode = str(
+        getattr(science_config, "cell_gauge_mode", "global") or "global"
+    ).strip().lower()
+    _native_resolution = _resolve_gpu_native_reductions_effective(
+        requested=_native_requested,
+        scheduler_active=(scheduler_mode == zsched.MODE_ACTIVE),
+        effective_backend=str(_effective_backend),
+        # rework-c-1 point 4: use the REAL admitted-GPU predicate (bool(external_gpu)
+        # stays True even for a refused admission).
+        external_gpu_admitted=_r55_bundle_external_gpu_admitted(_native_bundle),
+        prepare_once_enabled=_r55_bundle_external_a1_enabled(_native_bundle),
+        gauge_effective_global=(_native_gauge_mode == "global"),
+        rejection=str(getattr(science_config, "rejection", "")),
+        combine=str(getattr(science_config, "combine", "")),
+    )
+    # rework-c-1 point 7: a strict store resumed under intent ON forces the
+    # native path OFF to the end (case C / ancient store). The final resolution
+    # must never re-enable it.
+    if _gpu_native_strict_resume and _native_resolution["effective"]:
+        _native_resolution = {
+            "requested": True,
+            "effective": False,
+            "reason": "frozen_strict_store",
+        }
+    _native_effective = bool(_native_resolution["effective"])
+    science_config = replace(
+        science_config, gpu_native_reductions=_native_effective
+    )
+    # rework-c-1 point 5: OFF emits NO new WARN/log line (an OFF run must stay
+    # byte-for-byte quiet about the native option). The line is emitted only
+    # when the option was REQUESTED.
+    _native_external_gpu = _r55_bundle_external_gpu_admitted(_native_bundle)
+    _native_po = _r55_bundle_external_a1_enabled(_native_bundle)
+    if _native_requested:
+        _native_line = (
+            "ZeGrid: gpu_native_reductions — requested="
+            f"{bool(_native_resolution['requested'])} effective="
+            f"{_native_effective} reason={_native_resolution['reason']!r} "
+            f"(backend={_effective_backend} scheduler_active="
+            f"{scheduler_mode == zsched.MODE_ACTIVE} "
+            f"external_gpu={_native_external_gpu} "
+            f"prepare_once={_native_po} "
+            f"gauge={_native_gauge_mode} "
+            f"rejection={getattr(science_config, 'rejection', '')} "
+            f"combine={getattr(science_config, 'combine', '')})"
+        )
+        _emit(
+            _native_line
+            + (
+                " — native-GPU reductions ENABLED" if _native_effective
+                else " — computing strict"
+            ),
+            lvl=("INFO" if _native_effective else "WARN"),
+            callback=progress_callback,
+        )
+        _log_line(_native_line)
+
+    # ZM-GPU-05 step C, resume case D: a store FROZEN native can never resume
+    # as strict. If the FINAL resolution says effective=false while the frozen
+    # store is native, refuse BEFORE any cell write (never silently degrade a
+    # native store to strict). rework-c-1 point 2: close the lock on refusal.
+    if _resume_boot is not None and _resume_native_frozen_mode(
+        _resume_boot.store.identity
+    ) is True and not _native_effective:
+        _native_resume_refuse(
+            "this durable run was frozen with the guarded native-GPU "
+            "reductions (gpu_native_reductions=true), but the final "
+            f"resolution of the current run is NOT effective "
+            f"(reason={_native_resolution['reason']!r}). A native store is "
+            "never resumed as strict; correct the run settings so the native "
+            "path is effective, or start a NEW run in a NEW output folder."
+        )
 
     _emit(
         f"ZeGrid: joint plan (ADMITTED, final) — mode={chosen_mode} "
@@ -36951,7 +37339,20 @@ def _run_single(
                 source="active_gpu_single_owner",
                 unavailable_reason="gpu_run_fallback_to_cpu",
             )
-            science_config = replace(science_config, backend="cpu")
+            # ZM-GPU-05 step C: the whole-run CPU fallback always disables the
+            # native-GPU reductions (never a native cell beside CPU cells).
+            # rework-c-1 point 6: update the resolution so the manifest/log do
+            # not keep claiming effective=true.
+            science_config = replace(
+                science_config, backend="cpu", gpu_native_reductions=False
+            )
+            if _native_resolution is not None:
+                _native_resolution = {
+                    "requested": bool(_native_resolution.get("requested")),
+                    "effective": False,
+                    "reason": "cpu_fallback",
+                }
+                _native_effective = False
             gpu_ctx = dict(gpu_ctx)
             gpu_ctx["effective"] = False
             gpu_ctx["final_effective"] = False
@@ -37191,7 +37592,21 @@ def _run_single(
                     lvl="WARN", callback=progress_callback,
                 )
                 gpu_used = False
-                science_config = replace(science_config, backend="cpu")
+                # ZM-GPU-05 step C: the whole-run GPU->CPU runtime fallback
+                # always disables the native-GPU reductions (never a native
+                # cell beside CPU cells).
+                # rework-c-1 point 6: update the resolution so the manifest/log
+                # do not keep claiming effective=true.
+                science_config = replace(
+                    science_config, backend="cpu", gpu_native_reductions=False
+                )
+                if _native_resolution is not None:
+                    _native_resolution = {
+                        "requested": bool(_native_resolution.get("requested")),
+                        "effective": False,
+                        "reason": "cpu_fallback",
+                    }
+                    _native_effective = False
                 gpu_ctx = dict(gpu_ctx)
                 # R22 test-debt: ``attempted`` records the START-TIME selection
                 # and the genuine execution attempt, NOT its outcome. A runtime
@@ -38738,6 +39153,8 @@ def _run_single(
             r55_run_telemetry=_r55_run_telemetry,
             publication=_publication,
             gauge_import_provenance=_gauge_import_provenance,
+            native_resolution=_native_resolution,
+            rebuilt_cell_ids=_rebuilt_cells,
         )
 
         _write_run_log(
@@ -39480,6 +39897,70 @@ def _cell_feather_manifest_block(cell_feather_info):
     return block
 
 
+def _native_manifest_block(native_resolution, cell_records, rebuilt_cell_ids=None):
+    """Build the public manifest ``zegrid_gpu_native_reductions`` block.
+
+    ``native_resolution`` is the ONE run-level resolution
+    ``{requested, effective, reason}``. ``cell_records`` are the per-cell
+    records; each cell that EXECUTED native reductions carries
+    ``storage.prepare_once.native_reductions`` (rework-c-1 point 3: the
+    counters live under ``storage.prepare_once``, not under a top-level
+    ``prepare_once``). The counters are summed ONLY over the cells that were
+    RECALCULATED this attempt (``rebuilt_cell_ids``); cells restored from a
+    durable store carry HISTORICAL counters and are NOT covered — they are
+    reported as ``cells_restored_not_covered``. Blocks restored from a
+    checkpoint execute no reduction and are not counted either.
+    """
+    rebuilt = (
+        {str(c) for c in rebuilt_cell_ids}
+        if rebuilt_cell_ids is not None else None
+    )
+    counters = {
+        "native_std_columns": 0,
+        "native_sum_columns": 0,
+        "host_full_block_reductions": 0,
+        "guard_std_columns": 0,
+        "guard_science_columns": 0,
+        "transfer_bytes": 0,
+        "total_columns": 0,
+        "steps": 0,
+    }
+    cells_covered = 0
+    blocks_covered = 0
+    cells_restored_not_covered = 0
+    for rec in (cell_records or ()):
+        if not isinstance(rec, dict):
+            continue
+        if rebuilt is not None and str(rec.get("cell_id", "")) not in rebuilt:
+            # A restored cell (or any cell not recalculated this attempt): if it
+            # carries native counters they are historical and must not be added.
+            po = ((rec.get("storage") or {}).get("prepare_once") or {})
+            if isinstance(po, dict) and isinstance(
+                po.get("native_reductions"), dict
+            ):
+                cells_restored_not_covered += 1
+            continue
+        po = ((rec.get("storage") or {}).get("prepare_once") or {})
+        if not isinstance(po, dict):
+            continue
+        nat = po.get("native_reductions")
+        if not isinstance(nat, dict):
+            continue
+        cells_covered += 1
+        blocks_covered += int(nat.get("blocks_covered", 0) or 0)
+        for key in counters:
+            counters[key] += int(nat.get(key, 0) or 0)
+    return {
+        "requested": bool(native_resolution.get("requested")),
+        "effective": bool(native_resolution.get("effective")),
+        "reason": str(native_resolution.get("reason") or ""),
+        "counters": counters,
+        "cells_covered": int(cells_covered),
+        "blocks_covered": int(blocks_covered),
+        "cells_restored_not_covered": int(cells_restored_not_covered),
+    }
+
+
 def _manifest_layout_block(nx, ny, layout):
     """Build the public manifest ``layout`` block.
 
@@ -39590,6 +40071,13 @@ def _write_outputs(
     # ZM-ZEGRID-GAUGE-IMPORT: additive provenance, ``None`` unless this run
     # IMPORTED its gauge (a computed/restored run keeps the historical shape).
     gauge_import_provenance=None,
+    # ZM-GPU-05 step C: the run-level native-reduction resolution
+    # (requested/effective/reason), ``None`` to keep the manifest byte-identical.
+    native_resolution=None,
+    # rework-c-1 point 3: the Cell ids actually RECALCULATED this attempt (not
+    # restored from the store). Restored cells carry historical counters and
+    # are NOT covered by the native manifest counters.
+    rebuilt_cell_ids=None,
 ):
     output_dir = Path(output_dir)
 
@@ -40059,6 +40547,21 @@ def _write_outputs(
             {"gauge_swap": (per_cell_diagnostics or {}).get("gauge_swap")}
             if isinstance(per_cell_diagnostics, dict)
             and (per_cell_diagnostics.get("gauge_swap") is not None)
+            else {}
+        ),
+        # ZM-GPU-05 step C: run-level native-reduction provenance block. Present
+        # ONLY when the option was REQUESTED (so an OFF manifest stays
+        # byte-identical to base-58d86e8). ``effective`` / ``reason`` come from
+        # the ONE resolution; ``counters`` are the SUM over the cells that
+        # actually executed native reductions (cells restored from a durable
+        # store and blocks restored from a checkpoint execute no reduction and
+        # are NOT covered — see ``blocks_covered`` / ``cells_covered``).
+        **(
+            {"zegrid_gpu_native_reductions": _native_manifest_block(
+                native_resolution, cell_records, rebuilt_cell_ids=rebuilt_cell_ids,
+            )}
+            if isinstance(native_resolution, dict)
+            and bool(native_resolution.get("requested"))
             else {}
         ),
         # ZM-ZEGRID-R36: the RAM-adaptive CPU streaming-tile decision (clear,

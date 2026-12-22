@@ -2094,6 +2094,20 @@ def run_canonical_stack_streaming(
         raise CanonicalStackValidationError(
             f"request must be a CanonicalStackRequest, got {type(request).__name__}"
         )
+    # ZM-GPU-05: gpu_native_reductions is A1-external-only. This canonical
+    # streaming executor REFUSES True before any work (never a silent strict
+    # fallback).
+    if not isinstance(request.gpu_native_reductions, bool):
+        raise CanonicalStackValidationError(
+            f"gpu_native_reductions must be a bool, got "
+            f"{type(request.gpu_native_reductions).__name__}"
+        )
+    if request.gpu_native_reductions:
+        raise CanonicalStackValidationError(
+            "gpu_native_reductions=True is only supported on the ZeGrid "
+            "external A1 executor; this canonical streaming executor refuses "
+            "the flag before any work (never falls back to strict/CPU)"
+        )
 
     # Backend: cpu (default) or gpu (ZM-ZEGRID-R22, opt-in). Mirrors the engine's
     # validation: 'gpu' raises when CuPy/GPU is unavailable (never a silent CPU

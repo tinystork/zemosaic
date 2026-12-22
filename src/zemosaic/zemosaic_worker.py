@@ -30992,6 +30992,10 @@ _ZEGRID_POLICY_TRANSPORT_KEYS = (
     "zegrid_stack_phase_profiling",
     "zegrid_gauge_counts_decoupling",
     "zegrid_gpu_percell_tiles",
+    # ZM-GPU-05-NATIVE-REDUCTIONS: experimental guarded native-GPU reductions
+    # (default OFF). Absent keeps the persisted config value; the engine ANDs it
+    # with ACTIVE + GPU + A1 + global gauge + kappa_sigma + mean.
+    "zegrid_gpu_native_reductions",
 )
 
 
@@ -31149,6 +31153,10 @@ def run_hierarchical_mosaic(
     # ZM-GPU-PERCELL-PRODUCT: EXPERIMENTAL, default OFF. Absent keeps the
     # persisted config value; the engine ANDs it with ACTIVE + GPU.
     zegrid_gpu_percell_tiles: Any = _ZEGRID_POLICY_UNSET,
+    # ZM-GPU-05-NATIVE-REDUCTIONS: EXPERIMENTAL, default OFF. Absent keeps the
+    # persisted config value; the engine ANDs it with ACTIVE + GPU + A1 +
+    # global gauge + kappa_sigma + mean. Never enables the GPU by itself.
+    zegrid_gpu_native_reductions: Any = _ZEGRID_POLICY_UNSET,
     # ZM-ZEGRID-M6-QT-STOP-RESUME: explicit GUI -> worker transport of the
     # durable resume settings. Same absence semantics as the six policy keys:
     # absent keeps the persisted config, an explicit value wins. The engine
@@ -31246,6 +31254,7 @@ def run_hierarchical_mosaic(
         "zegrid_stack_phase_profiling": zegrid_stack_phase_profiling,
         "zegrid_gauge_counts_decoupling": zegrid_gauge_counts_decoupling,
         "zegrid_gpu_percell_tiles": zegrid_gpu_percell_tiles,
+        "zegrid_gpu_native_reductions": zegrid_gpu_native_reductions,
     }
     _zegrid_durable_transport = {
         "zegrid_durable_store_dir": zegrid_durable_store_dir,

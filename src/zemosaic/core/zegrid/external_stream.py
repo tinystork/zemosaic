@@ -61,8 +61,10 @@ from zemosaic.core.canonical_stacking import (
     _as_host_numpy,
     _astype_float32,
     _axis_sum_f64,
+    _combine_mean_native_guarded,
     _get_xp,
     _kappa_sigma_step,
+    _kappa_sigma_step_native,
     _nan_axis_median,
     _resolve_backend,
     _safe_divide,
@@ -601,6 +603,7 @@ def _retry_durable_gpu_oom(
     rejection_sink,
     sink_cp,
     cell_id: str,
+    native_mode: bool = False,
 ) -> tuple[dict, int]:
     """Handle a classified GPU error under a durable GPU-frozen contract.
 
@@ -608,14 +611,27 @@ def _retry_durable_gpu_oom(
     when ``cur_column_batch`` holds > 1 pixel, halves whole pixels up to 3
     times on ``backend="gpu"`` (never CPU). Raises
     :class:`ExternalGpuDurableContractError` if GPU execution still fails.
+
+    ``native_mode`` (ZM-GPU-05 rework-c-1 point 8): when True the run uses the
+    guarded native-GPU reductions WITHOUT a durable store; the error text names
+    the native mode and what to do (disable the option or free VRAM) instead of
+    the generic durable-GPU wording.
     """
     _purge_external_gpu_pool("external_gpu_error")
     if rejection_sink is not None:
         rejection_sink.rollback(sink_cp)
+    _native = bool(native_mode)
     if not _exc_chain_has_oom(exc):
         raise ExternalGpuDurableContractError(
-            f"durable GPU-frozen cell {cell_id!r} hit a non-OOM GPU runtime "
-            f"error ({type(exc).__name__}: {exc}); refusing sticky-CPU fallback",
+            (
+                f"natively-GPU-required cell {cell_id!r} (gpu_native_reductions) "
+                f"hit a non-OOM GPU runtime error ({type(exc).__name__}: {exc}); "
+                "refusing CPU fallback; disable the native-GPU option or free "
+                "VRAM"
+            ) if _native else (
+                f"durable GPU-frozen cell {cell_id!r} hit a non-OOM GPU runtime "
+                f"error ({type(exc).__name__}: {exc}); refusing sticky-CPU fallback"
+            ),
             cell_id=str(cell_id),
             reason=str(type(exc).__name__),
             detail=str(exc),
@@ -643,17 +659,32 @@ def _retry_durable_gpu_oom(
             last_exc = exc_retry
             if not _exc_chain_has_oom(exc_retry):
                 raise ExternalGpuDurableContractError(
-                    f"durable GPU-frozen cell {cell_id!r} hit a non-OOM GPU "
-                    f"error during micro-batch retry "
-                    f"({type(exc_retry).__name__}: {exc_retry})",
+                    (
+                        f"natively-GPU-required cell {cell_id!r} "
+                        f"(gpu_native_reductions) hit a non-OOM GPU error during "
+                        f"micro-batch retry ({type(exc_retry).__name__}: "
+                        f"{exc_retry}); refusing CPU fallback; disable the "
+                        "native-GPU option or free VRAM"
+                    ) if _native else (
+                        f"durable GPU-frozen cell {cell_id!r} hit a non-OOM GPU "
+                        f"error during micro-batch retry "
+                        f"({type(exc_retry).__name__}: {exc_retry})"
+                    ),
                     cell_id=str(cell_id),
                     reason=str(type(exc_retry).__name__),
                     detail=str(exc_retry),
                 ) from exc_retry
     raise ExternalGpuDurableContractError(
-        f"durable GPU-frozen cell {cell_id!r} exhausted GPU micro-batch OOM "
-        f"retries (last_batch={next_batch}, {type(last_exc).__name__}: "
-        f"{last_exc}); refusing sticky-CPU fallback",
+        (
+            f"natively-GPU-required cell {cell_id!r} (gpu_native_reductions) "
+            f"exhausted GPU micro-batch OOM retries (last_batch={next_batch}, "
+            f"{type(last_exc).__name__}: {last_exc}); refusing CPU fallback; "
+            "disable the native-GPU option or free VRAM"
+        ) if _native else (
+            f"durable GPU-frozen cell {cell_id!r} exhausted GPU micro-batch OOM "
+            f"retries (last_batch={next_batch}, {type(last_exc).__name__}: "
+            f"{last_exc}); refusing sticky-CPU fallback"
+        ),
         cell_id=str(cell_id),
         reason=str(type(last_exc).__name__),
         detail=str(last_exc),
@@ -3854,6 +3885,32 @@ def _reduce_spooled_payload(
             f"winsor_limit_low + winsor_limit_high must be < 1, got {w_low} + {w_high}"
         )
 
+    # ZM-GPU-05: guarded native-GPU reductions. Strict bool; ON requires the
+    # gpu backend + kappa_sigma + mean (winsor/none/median refuse), else a clear
+    # validation error. OFF keeps the strict path byte-identical.
+    if not isinstance(request.gpu_native_reductions, bool):
+        raise CanonicalStackValidationError(
+            f"gpu_native_reductions must be a bool, got "
+            f"{type(request.gpu_native_reductions).__name__}"
+        )
+    native_reductions = bool(request.gpu_native_reductions)
+    if native_reductions:
+        if str(backend).strip().lower() != "gpu":
+            raise CanonicalStackValidationError(
+                "gpu_native_reductions=True requires the gpu backend; got "
+                f"{backend!r} (never silently falls back to CPU)"
+            )
+        if reject_token != "kappa_sigma":
+            raise CanonicalStackValidationError(
+                "gpu_native_reductions=True requires kappa_sigma rejection; "
+                f"got {request.rejection!r} (winsor/none are refused)"
+            )
+        if combine_token != "mean":
+            raise CanonicalStackValidationError(
+                "gpu_native_reductions=True requires mean combine; got "
+                f"{request.combine!r} (median is refused)"
+            )
+
     # A3 — backend-neutral reduction: one shared xp-generic algorithm on NumPy
     # (CPU, default) or CuPy (GPU, opt-in). ``_resolve_backend`` raises for an
     # unavailable GPU (never a silent CPU fallback); the rejection step
@@ -3900,6 +3957,24 @@ def _reduce_spooled_payload(
     low_n_count = 0
     degenerate_count = 0
     tile_iters = 0
+    # ZM-GPU-05: bounded native-reduction counters (present only when ON).
+    # ``native_std_columns`` / ``native_sum_columns`` count device-reduced
+    # columns; ``host_full_block_reductions`` counts the kappa steps AND mean
+    # combines where the WHOLE block was re-reduced on the host (all columns
+    # guarded); ``guard_std_columns`` / ``guard_science_columns`` count the
+    # columns re-reduced on the host; ``transfer_bytes`` the float64 bytes
+    # downloaded for guard re-reductions; ``total_columns``/``steps`` the
+    # device-reduced columns and executed kappa steps. All are really measured.
+    native_agg = {
+        "native_std_columns": 0,
+        "native_sum_columns": 0,
+        "host_full_block_reductions": 0,
+        "guard_std_columns": 0,
+        "guard_science_columns": 0,
+        "transfer_bytes": 0,
+        "total_columns": 0,
+        "steps": 0,
+    }
     # ZM-ZEGRID-BATCH-TRUTH-AND-USAGE: the EXECUTED block geometry is recorded
     # by the reducer itself (not re-derived by a caller). ``max_block_positions``
     # is the largest live column-batch block this tile actually formed.
@@ -3948,7 +4023,18 @@ def _reduce_spooled_payload(
                 count = None
                 for _ in range(iters):
                     count = survivor2.sum(axis=0)
-                    if reject_token == "kappa_sigma":
+                    if native_reductions:
+                        # ZM-GPU-05: guarded native kappa step (device nanstd +
+                        # strict host re-reduce of the near-boundary columns).
+                        new2, degenerate, _guard_std, _tbytes, _fullblk = (
+                            _kappa_sigma_step_native(
+                                orig2, survivor2, count, s_low, s_high, xp
+                            )
+                        )
+                        native_agg["guard_std_columns"] += int(_guard_std)
+                        native_agg["transfer_bytes"] += int(_tbytes)
+                        native_agg["host_full_block_reductions"] += int(_fullblk)
+                    elif reject_token == "kappa_sigma":
                         new2, degenerate = _kappa_sigma_step(
                             orig2, survivor2, count, s_low, s_high, xp
                         )
@@ -3967,13 +4053,46 @@ def _reduce_spooled_payload(
                 degenerate_b = _as_host_numpy(degenerate_seen, xp)
                 survivor2 = degenerate_seen = new2 = degenerate = count = None
             tile_iters = max(tile_iters, batch_iters)
+            if native_reductions:
+                native_agg["steps"] += int(batch_iters)
+                native_agg["native_std_columns"] += int(npos) * int(batch_iters)
+                native_agg["total_columns"] += int(npos) * int(batch_iters)
 
             rejection_b = initial_b & ~survivor_b
             eligible_b = survivor_b & (wmap_b > 0.0) & finite_b
 
             images64_xp = orig2 if orig2 is not None else xp.asarray(orig_b)
             orig2 = None
-            if combine_token == "mean":
+            if native_reductions:
+                # ZM-GPU-05: guarded native mean combine (device sum + strict
+                # host re-reduce of float32-sensitive columns). The masked term
+                # array and weight array are built on the device from the
+                # already-uploaded block, so the bulk of the columns never leave
+                # the device; only the guard columns are downloaded in ONE
+                # grouped transfer and strictly reduced. The returned host
+                # num/den are bit-identical to strict.
+                wmap_xp = xp.asarray(wmap_b)
+                eligible_xp = xp.asarray(eligible_b)
+                masked = xp.where(eligible_xp, images64_xp, 0.0)
+                images64_xp = None
+                w_contrib = xp.where(eligible_xp, wmap_xp, 0.0)
+                wmap_xp = eligible_xp = None
+                numerator, denominator, _guard_sci, _tbytes, _fullblk = (
+                    _combine_mean_native_guarded(masked, w_contrib, xp)
+                )
+                masked = w_contrib = None
+                native_agg["native_sum_columns"] += int(npos) * 2
+                native_agg["guard_science_columns"] += int(_guard_sci)
+                native_agg["transfer_bytes"] += int(_tbytes)
+                native_agg["host_full_block_reductions"] += int(_fullblk)
+                den_valid = denominator > 0.0
+                estimate64 = _safe_divide(numerator, denominator, np)
+                science32 = _astype_float32(estimate64, np)
+                final_finite = np.isfinite(estimate64) & np.isfinite(science32)
+                valid_out = den_valid & final_finite
+                science_b = np.where(valid_out, science32, np.nan)
+                weight_sum_b = np.where(valid_out, denominator, 0.0)
+            elif combine_token == "mean":
                 wmap_xp = xp.asarray(wmap_b)
                 eligible_xp = xp.asarray(eligible_b)
                 masked = xp.where(eligible_xp, images64_xp, 0.0)
@@ -4054,6 +4173,9 @@ def _reduce_spooled_payload(
         "rejected_count": int(rejected_count),
         "low_n_count": int(low_n_count),
         "degenerate_count": int(degenerate_count),
+        # ZM-GPU-05: native-reduction counters are present ONLY when ON; OFF
+        # keeps the historical output dict byte-identical (no new key).
+        **({"native_reductions": dict(native_agg)} if native_reductions else {}),
         # Executed (measured) block geometry: what this tile REALLY reduced.
         "batch_geometry": {
             "column_batch": int(column_batch),
@@ -5737,6 +5859,37 @@ def run_cell_prepare_once_external(
         raise CanonicalStackValidationError(
             f"request must be a CanonicalStackRequest, got {type(request).__name__}"
         )
+    # ZM-GPU-05: gpu_native_reductions=True is only meaningful on the gpu
+    # backend here. Refuse before ANY allocation/provider/plan work (never a
+    # silent strict fallback), so a native request cannot accidentally run
+    # strict on CPU.
+    if not isinstance(request.gpu_native_reductions, bool):
+        raise CanonicalStackValidationError(
+            f"gpu_native_reductions must be a bool, got "
+            f"{type(request.gpu_native_reductions).__name__}"
+        )
+    if request.gpu_native_reductions and str(request.backend).strip().lower() != "gpu":
+        raise CanonicalStackValidationError(
+            "gpu_native_reductions=True requires the gpu backend; got "
+            f"{request.backend!r} (never falls back to CPU)"
+        )
+    # ZM-GPU-05 (rework-1): refuse winsor/none/median in ON BEFORE any
+    # phase1/preparation/spool work (previously refused only inside the
+    # reducer, after preparation).
+    if request.gpu_native_reductions:
+        _rej = str(request.rejection).strip().lower()
+        _comb = str(request.combine).strip().lower()
+        if _rej != "kappa_sigma":
+            raise CanonicalStackValidationError(
+                "gpu_native_reductions=True requires kappa_sigma rejection; "
+                f"got {request.rejection!r} (winsor/none are refused before "
+                "any work)"
+            )
+        if _comb != "mean":
+            raise CanonicalStackValidationError(
+                "gpu_native_reductions=True requires mean combine; got "
+                f"{request.combine!r} (median is refused before any work)"
+            )
     if (
         provider_factory is not None
         or preparation_budget is not None
@@ -5815,6 +5968,13 @@ def run_cell_prepare_once_external(
         if require_gpu_backend is None
         else bool(require_gpu_backend and str(token) == "gpu")
     )
+    # ZM-GPU-05: gpu_native_reductions ON forbids ANY CPU fallback, with or
+    # without a store. Reuse the durable-GPU machinery (point-of-use clamp,
+    # bounded GPU sub-batch, then a clear error) so a native cell never silently
+    # recomputes a block on CPU and never mixes native with strict blocks.
+    _native_gpu_required = bool(request.gpu_native_reductions and str(token) == "gpu")
+    if _native_gpu_required:
+        _durable_gpu_required = True
     # Only a transient device clamp can be revisited. The host plan,
     # checkpoint identity and original admission remain immutable.
     _gpu02 = None
@@ -6192,6 +6352,22 @@ def run_cell_prepare_once_external(
     rejected_count = 0
     low_n_count = 0
     degenerate_count = 0
+    # ZM-GPU-05: native-reduction counters aggregated across the executed
+    # reduction blocks of this cell (present only when gpu_native_reductions ON).
+    _native_run_agg = {
+        "native_std_columns": 0,
+        "native_sum_columns": 0,
+        "host_full_block_reductions": 0,
+        "guard_std_columns": 0,
+        "guard_science_columns": 0,
+        "transfer_bytes": 0,
+        "total_columns": 0,
+        "steps": 0,
+    }
+    # Reduction blocks covered by the counters above. Blocks restored from a
+    # checkpoint execute no reduction and are deliberately NOT covered.
+    _native_run_blocks = 0
+    _native_run_active = bool(request.gpu_native_reductions)
     # Bounded streaming aggregates for executed reduction-block/micro-block
     # telemetry: no per-block dict list is ever accumulated.
     _batch_agg = {
@@ -7334,6 +7510,13 @@ def run_cell_prepare_once_external(
                                             rejection_sink=rejection_sink,
                                             sink_cp=sink_cp,
                                             cell_id=str(cell_id),
+                                            # rework-c-1 point 8: without a
+                                            # store the native mode names itself
+                                            # in the OOM error.
+                                            native_mode=bool(
+                                                _native_gpu_required
+                                                and checkpoint_run_id is None
+                                            ),
                                         )
                                     )
                                 else:
@@ -7396,6 +7579,11 @@ def run_cell_prepare_once_external(
                         rejected_count += int(tile["rejected_count"])
                         low_n_count += int(tile["low_n_count"])
                         degenerate_count += int(tile["degenerate_count"])
+                        if _native_run_active and "native_reductions" in tile:
+                            _blk_nat = tile["native_reductions"]
+                            for _nk in _native_run_agg:
+                                _native_run_agg[_nk] += int(_blk_nat[_nk])
+                            _native_run_blocks += 1
                         if "batch_geometry" in tile:
                             _record_batch_geometry(dict(tile["batch_geometry"]))
                         if _checkpoint_store is not None:
@@ -7621,6 +7809,11 @@ def run_cell_prepare_once_external(
             "cpu_blocks": int(_backend_counts.get("cpu", 0)),
             "bytes_written": int(spool_bytes_written),
         }
+        if _native_run_active:
+            runtime["native_reductions"] = {
+                **_native_run_agg,
+                "blocks_covered": int(_native_run_blocks),
+            }
         if _proof_stats is not None:
             runtime["payload_proofs"] = dict(_proof_stats)
             runtime["read_window"] = _read_window_snapshot()
@@ -7867,6 +8060,20 @@ def run_cell_streaming_external(
     if not isinstance(request, CanonicalStackRequest):
         raise CanonicalStackValidationError(
             f"request must be a CanonicalStackRequest, got {type(request).__name__}"
+        )
+    # ZM-GPU-05: gpu_native_reductions is A1-external-only. This per-tile
+    # streaming route REFUSES True before any work (never a silent strict
+    # fallback).
+    if not isinstance(request.gpu_native_reductions, bool):
+        raise CanonicalStackValidationError(
+            f"gpu_native_reductions must be a bool, got "
+            f"{type(request.gpu_native_reductions).__name__}"
+        )
+    if request.gpu_native_reductions:
+        raise CanonicalStackValidationError(
+            "gpu_native_reductions=True is only supported on the prepare-once "
+            "A1 external route; this per-tile streaming executor refuses the "
+            "flag before any work (never falls back to strict/CPU)"
         )
     # A3 — the external working set now runs CPU or GPU (opt-in). ``_resolve_backend``
     # validates the token and raises for an unavailable GPU (never a silent CPU

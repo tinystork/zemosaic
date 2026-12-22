@@ -124,6 +124,12 @@ class CanonicalStackRequest:
         Optional post-combine RGB equalization (decision J). ``True`` applies the
         canonical equalizer out-of-place to the combined science (RGB only;
         mono/HWC1 raises ``CanonicalStackValidationError``).
+    gpu_native_reductions:
+        ``False`` (default) selects the strict canonical reductions. ``True``
+        requests the guarded native-GPU reductions (ZM-GPU-05). This engine
+        entry point REFUSES ``True`` before any work (the guarded native path is
+        only reachable through the ZeGrid external A1 executor); a ``True`` flag
+        raises :class:`CanonicalStackValidationError`.
     """
 
     images: object
@@ -143,6 +149,7 @@ class CanonicalStackRequest:
     winsor_limit_high: float = 0.05
     backend: str = "cpu"
     equalize_rgb: bool = False
+    gpu_native_reductions: bool = False
 
 
 @dataclass(frozen=True)
@@ -208,6 +215,24 @@ def run_canonical_stack(request: CanonicalStackRequest) -> CanonicalStackResult:
     if not isinstance(request, CanonicalStackRequest):
         raise CanonicalStackValidationError(
             f"request must be a CanonicalStackRequest, got {type(request).__name__}"
+        )
+
+    # --- gpu_native_reductions is an A1-external-only execution flag ---
+    # ZM-GPU-05: the guarded native-GPU reductions live ONLY in the ZeGrid
+    # external A1 executor (``_reduce_spooled_payload``). This canonical engine
+    # entry point refuses ``True`` before any stage work; it never ignores it
+    # (a silent no-op would let an ON request run strict and corrupt provenance).
+    if not isinstance(request.gpu_native_reductions, bool):
+        raise CanonicalStackValidationError(
+            f"gpu_native_reductions must be a bool, got "
+            f"{type(request.gpu_native_reductions).__name__}"
+        )
+    if request.gpu_native_reductions:
+        raise CanonicalStackValidationError(
+            "gpu_native_reductions=True is only supported by the ZeGrid external "
+            "A1 executor; this canonical engine refuses the flag before any work "
+            "(the cpu/gpu backend, winsor/none/median and the per-tile route are "
+            "refused, not silently downgraded)."
         )
 
     # --- engine-level config validation (fail before any stage work) ---

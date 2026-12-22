@@ -23,6 +23,7 @@ from zemosaic.core.canonical_engine import (
     CanonicalStackResult,
     run_canonical_stack,
 )
+from zemosaic.core.canonical_stacking import CanonicalStackValidationError
 
 # Frozen default science configuration for R1. Explicit, not silent defaults.
 # NOTE (R2 finding, TWO mechanisms): ``linear_fit`` (this frozen default) rejects
@@ -89,6 +90,13 @@ class MiniTileScienceConfig:
     # "per_cell" remain explicit opt-outs. Resolution order is the caller's:
     # explicit keyword > config key > this default.
     cell_gauge_mode: str = "auto"
+    # ZM-GPU-05: guarded native-GPU reductions (A1 external only). OFF by default.
+    # A strict bool; anything else raises CanonicalStackValidationError in the
+    # request builders (never silently coerced). This field is deliberately
+    # EXCLUDED from the durable identity when it is False (see the identity
+    # helper in zemosaic_zegrid_mode), so adding it does not change the SHA of
+    # an OFF run.
+    gpu_native_reductions: bool = False
 
 
 def build_request(
@@ -100,7 +108,14 @@ def build_request(
 
     ``images`` and ``geometric_support`` must already be in STABLE sorted
     FrameId order (the caller's responsibility; this adapter does not reorder).
+    ``config.gpu_native_reductions`` must be a strict bool (``True``/``False``),
+    otherwise :class:`CanonicalStackValidationError`.
     """
+    if not isinstance(getattr(config, "gpu_native_reductions", False), bool):
+        raise CanonicalStackValidationError(
+            f"gpu_native_reductions must be a bool, got "
+            f"{type(getattr(config, 'gpu_native_reductions', False)).__name__}"
+        )
     return CanonicalStackRequest(
         images=list(images),
         geometric_support=list(geometric_support),
@@ -118,6 +133,7 @@ def build_request(
         sigma_high=config.sigma_high,
         winsor_limit_low=config.winsor_limit_low,
         winsor_limit_high=config.winsor_limit_high,
+        gpu_native_reductions=bool(getattr(config, "gpu_native_reductions", False)),
     )
 
 

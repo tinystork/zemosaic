@@ -47,6 +47,7 @@ from zemosaic.core.canonical_engine import (
     CanonicalStackRequest,
     CanonicalStackResult,
 )
+from zemosaic.core.canonical_stacking import CanonicalStackValidationError
 from zemosaic.core.canonical_streaming import (
     estimate_tile_prefetch_slot_bytes,
     run_canonical_stack_streaming,
@@ -109,11 +110,20 @@ def build_streaming_request(
     placeholder entries may be arbitrary objects (``None``, strings, ints) of the
     right length, and results are unchanged (covered by
     ``test_streaming_request_placeholder_contents_never_dereferenced``).
+
+    ``config.gpu_native_reductions`` must be a strict bool, otherwise
+    :class:`CanonicalStackValidationError`.
     """
     # Guard the coupling: the placeholder CONTENTS must never be dereferenced by
     # the streaming path. ``_require_placeholder_length_only`` is deliberately
     # minimal and documents the exact assumption the R5 executor relies on.
     _require_placeholder_length_only(n_frames)
+    _native_flag = getattr(config, "gpu_native_reductions", False)
+    if not isinstance(_native_flag, bool):
+        raise CanonicalStackValidationError(
+            f"gpu_native_reductions must be a bool, got "
+            f"{type(_native_flag).__name__}"
+        )
     return CanonicalStackRequest(
         images=[None] * n_frames,
         geometric_support=[None] * n_frames,
@@ -131,6 +141,7 @@ def build_streaming_request(
         sigma_high=config.sigma_high,
         winsor_limit_low=config.winsor_limit_low,
         winsor_limit_high=config.winsor_limit_high,
+        gpu_native_reductions=_native_flag,
     )
 
 

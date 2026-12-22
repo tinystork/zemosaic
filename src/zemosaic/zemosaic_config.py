@@ -207,6 +207,13 @@ DEFAULT_CONFIG = {
     # historical whole-run plan byte for byte. A user GPU OFF always wins; the
     # platform/GPU no-op does not erase this persisted choice.
     "zegrid_gpu_percell_tiles": False,
+    # ZM-GPU-05-NATIVE-REDUCTIONS: EXPERIMENTAL, DEFAULT OFF. When ON and the
+    # run is ZeGrid ACTIVE on an admitted external GPU with prepare-once A1,
+    # a global gauge, kappa_sigma rejection and mean combine, the guarded
+    # native-GPU reductions are used. OFF keeps the strict path byte for byte.
+    # It never enables the GPU by itself; a user GPU OFF always wins. A non-
+    # boolean explicit value is refused, never coerced.
+    "zegrid_gpu_native_reductions": False,
     "num_processing_workers": -1,  # -1 pour auto
     "grid_workers": 0,  # 0 = auto
     "stacking_normalize_method": "linear_fit",
@@ -548,6 +555,9 @@ ZEGRID_RUN_POLICY_KEYS = (
     # ZM-GPU-PERCELL-PRODUCT: experimental per-Cell GPU tile planning (default
     # OFF). Strict boolean: a non-boolean is refused, never coerced.
     "zegrid_gpu_percell_tiles",
+    # ZM-GPU-05-NATIVE-REDUCTIONS: experimental guarded native-GPU reductions
+    # (default OFF). Strict boolean: a non-boolean is refused, never coerced.
+    "zegrid_gpu_native_reductions",
 )
 
 _ZEGRID_GAUGE_MODES = ("auto", "global", "per_cell")
@@ -702,6 +712,13 @@ def validate_zegrid_run_policy(config: Any) -> dict:
             f"{type(gpu_percell_raw).__name__}={gpu_percell_raw!r}"
         )
 
+    gpu_native_raw = _policy_value(config, "zegrid_gpu_native_reductions")
+    if not isinstance(gpu_native_raw, bool):
+        raise ValueError(
+            "zegrid_gpu_native_reductions must be a boolean, got "
+            f"{type(gpu_native_raw).__name__}={gpu_native_raw!r}"
+        )
+
     return {
         "zegrid_resource_recovery_enabled": enabled,
         "zegrid_resource_recovery_deadline_s": deadline,
@@ -713,6 +730,7 @@ def validate_zegrid_run_policy(config: Any) -> dict:
         "zegrid_gauge_memory_policy": gauge_memory_policy,
         "zegrid_gauge_counts_decoupling": counts_decoupling_raw,
         "zegrid_gpu_percell_tiles": gpu_percell_raw,
+        "zegrid_gpu_native_reductions": gpu_native_raw,
     }
 
 
