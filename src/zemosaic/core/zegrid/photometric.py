@@ -3081,7 +3081,28 @@ def _aggregate_gpu_routes(pair_results) -> dict:
     return routes
 
 
-def _init_gauge_counts_profile(profile: bool = False, coord_reuse_payload=None) -> None:
+def _arm_product_relative_photometry(factors) -> None:
+    """Re-arm the PRODUCT decode wrapper in THIS (pool child) process.
+
+    The gauge pools (counts + pairs) decode frames through the product wrapper
+    (``zemosaic_zegrid_mode._gauge_decode``), which applies the opt-in
+    per-channel factors via its module global. A spawned child re-imports both
+    modules, so the global is (re-)armed here through the EXISTING initializer
+    seam (lazy import breaks the load-order cycle: ``photometric`` is imported
+    by the orchestrator at module load). ``None``/empty changes nothing.
+    """
+    if not factors:
+        return
+    try:
+        from zemosaic import zemosaic_zegrid_mode as _zz
+
+        _zz._arm_relative_photometry_factors(dict(factors))
+    except Exception:  # noqa: BLE001 - initializer arming never fatal
+        pass
+
+
+def _init_gauge_counts_profile(profile: bool = False, coord_reuse_payload=None,
+                               relative_photometry=None) -> None:
     """Counts-pool initializer: arm the WCS diagnostic for THIS run only.
 
     Under spawn the child re-imports this module, so a module-global set in the
@@ -3091,11 +3112,16 @@ def _init_gauge_counts_profile(profile: bool = False, coord_reuse_payload=None) 
 
     ``coord_reuse_payload`` (ZM-WCS-REUSE-R2, default ``None``) arms the
     run-scoped coordinate WRITER in this process. ``None`` changes nothing.
+
+    ``relative_photometry`` (ZM-ZEGRID-MIXED-SCALES, default ``None``) re-arms
+    the product decode wrapper when the opt-in plan is active; ``None`` keeps
+    the historical behaviour byte for byte.
     """
     global _GAUGE_COUNTS_PROFILE
     _GAUGE_COUNTS_PROFILE = bool(profile)
     if coord_reuse_payload:
         _zcr.arm(coord_reuse_payload, _zcr.ROLE_COUNTS)
+    _arm_product_relative_photometry(relative_photometry)
 
 
 def _init_gauge_reference(ref_dir: str) -> None:
@@ -3112,7 +3138,8 @@ def _init_gauge_reference(ref_dir: str) -> None:
 def _init_gauge_pair_worker(ref_dir: str, gpu_payload=None,
                             profile_detail: bool = False,
                             wcs_profile: bool = False,
-                            coord_reuse_payload=None) -> None:
+                            coord_reuse_payload=None,
+                            relative_photometry=None) -> None:
     """Pairs initializer: the reference planes PLUS the optional GPU client.
 
     ZM-PHOTO-2B (M2): exactly the same initializer as before when
@@ -3139,6 +3166,9 @@ def _init_gauge_pair_worker(ref_dir: str, gpu_payload=None,
         # ZM-WCS-REUSE-R2: read-only role. A miss is recomputed and NOT stored,
         # so the pairs pool can never amplify the scratch.
         _zcr.arm(coord_reuse_payload, _zcr.ROLE_PAIRS)
+    # ZM-ZEGRID-MIXED-SCALES: re-arm the product decode wrapper so the gauge
+    # measures the weights on the NORMALIZED frames (spawn-safe seam).
+    _arm_product_relative_photometry(relative_photometry)
     _init_gauge_reference(ref_dir)
     if gpu_payload is None:
         return
@@ -4412,6 +4442,14 @@ def compute_global_gauge(
     # default-on/env policy, or ``None`` for the historical path byte for byte
     # (no scratch, no clock, no new diagnostic key).
     coord_reuse: "object | None" = None,
+    # ZM-ZEGRID-MIXED-SCALES: the opt-in relative-photometry plan factors
+    # (``{frame_id.logical_path: [a_r, a_g, a_b]}``) or ``None``. ``None`` (the
+    # historical default) keeps the gauge byte-for-byte: no kwarg is added to
+    # the pool initializers and the module global stays unarmed. When set, the
+    # pool initializers re-arm the product decode wrapper so the gauge measures
+    # the noise-variance weights on the SAME normalized data the stack uses
+    # (never a mix: unscaled gauge + scaled stack would silently mis-weight).
+    relative_photometry: "Mapping | None" = None,
 ) -> tuple[FixedNormalization, tuple[str, ...]]:
     """Compute the global photometric gauge over the full canvas (bounded).
 
@@ -4572,12 +4610,18 @@ def compute_global_gauge(
     # ZM-PHOTO-WCS-P0: the counts pool gets its OWN initializer only for a
     # DEBUG-instrumented run (start-method-agnostic arming). Without it the call
     # is exactly the historical one.
+    # ZM-ZEGRID-MIXED-SCALES: the counts pool also re-arms the product decode
+    # wrapper when the opt-in plan is active (initargs stay byte-identical
+    # otherwise: ``None`` is not appended when the plan is absent).
     _count_init_kwargs = (
         {
             "initializer": _init_gauge_counts_profile,
-            "initargs": (bool(_wcs_profile), _coord_payload),
+            "initargs": (
+                bool(_wcs_profile), _coord_payload, dict(relative_photometry)
+                if relative_photometry else None,
+            ),
         }
-        if (_wcs_profile or _coord_payload) else {}
+        if (_wcs_profile or _coord_payload or relative_photometry) else {}
     )
     try:
         count_results = zpar.pmap(
@@ -4978,18 +5022,22 @@ def compute_global_gauge(
         # The initializer below turns it on for a GPU-requested run.
         _GAUGE_PAIR_PROFILE = False
         _GAUGE_WCS_PROFILE = _wcs_profile
+        _relphot_args = ((
+            dict(relative_photometry) if relative_photometry else None,
+        ) if relative_photometry else ())
         if _wcs_profile:
             # DEBUG run: the pairs initializer must also arm the WCS diagnostic,
             # so a GPU-OFF run still obtains it. Same initializer, extra flag.
             _pair_init = _init_gauge_pair_worker
-            _pair_initargs = (ref_dir, None, False, True, _coord_payload)
+            _pair_initargs = (ref_dir, None, False, True, _coord_payload) + _relphot_args
         else:
-            if _coord_payload:
-                # ZM-WCS-REUSE-R2: the reference-only initializer cannot arm the
-                # reader, so the pair-worker initializer (identical CPU state,
-                # all detail flags off) is used instead.
+            if _coord_payload or relative_photometry:
+                # ZM-WCS-REUSE-R2 / ZM-ZEGRID-MIXED-SCALES: the reference-only
+                # initializer cannot arm the reader or the decode wrapper, so
+                # the pair-worker initializer (identical CPU state, all detail
+                # flags off) is used instead.
                 _pair_init = _init_gauge_pair_worker
-                _pair_initargs = (ref_dir, None, False, False, _coord_payload)
+                _pair_initargs = (ref_dir, None, False, False, _coord_payload) + _relphot_args
             else:
                 _pair_init = _init_gauge_reference
                 _pair_initargs = (ref_dir,)
@@ -5161,7 +5209,7 @@ def compute_global_gauge(
             _pair_initargs = (
                 ref_dir, _gpu_handle.client_payload(), True, bool(_wcs_profile),
                 _coord_payload,
-            )
+            ) + _relphot_args
             _pair_mp_ctx = _gpu_handle._ctx
             _pair_shared = int(_gpu_handle.shared_bytes)
             _gpu_workers = int(_gpu_handle.workers)
@@ -5187,7 +5235,7 @@ def compute_global_gauge(
             _pair_init = _init_gauge_pair_worker
             _pair_initargs = (
                 ref_dir, None, True, bool(_wcs_profile), _coord_payload
-            )
+            ) + _relphot_args
         if (
             _conservative_historical_cap is not None
             and (_gpu_handle is None or not _gpu_handle.enabled)

@@ -214,6 +214,15 @@ DEFAULT_CONFIG = {
     # It never enables the GPU by itself; a user GPU OFF always wins. A non-
     # boolean explicit value is refused, never coerced.
     "zegrid_gpu_native_reductions": False,
+    # ZM-ZEGRID-MIXED-SCALES: EXPERIMENTAL relative photometric normalization,
+    # DEFAULT OFF. When ON, ZeGrid estimates a multiplicative per-channel
+    # (R,G,B) coefficient per frame from the common NON-SATURATED stars of the
+    # overlapping zones, referenced to ONE anchor, and applies it at decode
+    # time (heterogeneous linear acquisitions: raw CFA ADU + PixInsight [0,1]).
+    # OFF keeps the homogeneous pipeline bit-for-bit (the legacy mixed-scale
+    # refusal stays in force); a non-boolean explicit value is refused, never
+    # coerced.
+    "zegrid_relative_photometry": False,
     "num_processing_workers": -1,  # -1 pour auto
     "grid_workers": 0,  # 0 = auto
     "stacking_normalize_method": "linear_fit",
@@ -558,6 +567,9 @@ ZEGRID_RUN_POLICY_KEYS = (
     # ZM-GPU-05-NATIVE-REDUCTIONS: experimental guarded native-GPU reductions
     # (default OFF). Strict boolean: a non-boolean is refused, never coerced.
     "zegrid_gpu_native_reductions",
+    # ZM-ZEGRID-MIXED-SCALES: experimental relative photometric normalization
+    # (default OFF). Strict boolean: a non-boolean is refused, never coerced.
+    "zegrid_relative_photometry",
 )
 
 _ZEGRID_GAUGE_MODES = ("auto", "global", "per_cell")
@@ -719,6 +731,13 @@ def validate_zegrid_run_policy(config: Any) -> dict:
             f"{type(gpu_native_raw).__name__}={gpu_native_raw!r}"
         )
 
+    relphot_raw = _policy_value(config, "zegrid_relative_photometry")
+    if not isinstance(relphot_raw, bool):
+        raise ValueError(
+            "zegrid_relative_photometry must be a boolean, got "
+            f"{type(relphot_raw).__name__}={relphot_raw!r}"
+        )
+
     return {
         "zegrid_resource_recovery_enabled": enabled,
         "zegrid_resource_recovery_deadline_s": deadline,
@@ -731,6 +750,7 @@ def validate_zegrid_run_policy(config: Any) -> dict:
         "zegrid_gauge_counts_decoupling": counts_decoupling_raw,
         "zegrid_gpu_percell_tiles": gpu_percell_raw,
         "zegrid_gpu_native_reductions": gpu_native_raw,
+        "zegrid_relative_photometry": relphot_raw,
     }
 
 

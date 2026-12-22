@@ -97,6 +97,15 @@ class MiniTileScienceConfig:
     # helper in zemosaic_zegrid_mode), so adding it does not change the SHA of
     # an OFF run.
     gpu_native_reductions: bool = False
+    # ZM-ZEGRID-MIXED-SCALES: opt-in relative photometric normalization plan
+    # (JSON-safe dict from ``relative_photometry.RelativePhotometryPlan``, or
+    # ``None`` = extension OFF). When not None it travels with the science
+    # config to every decode context (the decode hooks apply the per-channel
+    # factors once, so the gauge and the stack measure the noise on the
+    # NORMALIZED data). Like ``gpu_native_reductions``, the field is EXCLUDED
+    # from the durable identity when it is None, so an OFF run keeps its
+    # historical identity SHA byte-for-byte.
+    relative_photometry: dict | None = None
 
 
 def build_request(

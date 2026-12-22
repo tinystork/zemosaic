@@ -146,6 +146,7 @@ from .core.zegrid import resource_envelope as renv
 from .core.zegrid import runtime_control as zrt
 from .core.zegrid import run_registry as zrr
 from .core.zegrid import run_store as zrs
+from .core.zegrid import relative_photometry as zrelph
 from .core.zegrid import run_resume as zres
 from .core.zegrid import run_artifacts as zart
 from .core.zegrid import run_publication as zpub
@@ -1841,6 +1842,12 @@ def _decode_frame_hwc(frame_desc, progress_callback):
         arr = np.repeat(arr, 3, axis=-1)
     elif arr.ndim == 3 and arr.shape[-1] != 3:
         raise ValueError(f"unexpected decoded channel count {arr.shape[-1]} (expected 3)")
+    # ZM-ZEGRID-MIXED-SCALES: opt-in per-channel factor, applied ONCE here (the
+    # section paths reproduce this exact pixel stream; OFF stays byte-identical
+    # because the armed map is ``None``).
+    coeffs = _relative_photometry_factors_for(frame_desc)
+    if coeffs is not None:
+        arr = zrelph.apply_factors(arr, coeffs)
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
@@ -2175,6 +2182,12 @@ def _decode_bayer_section_hwc(
     if crop.shape[:2] != (h, w):
         return None
     pixels_read = int((sy1 - sy0) * (sx1 - sx0))
+    # ZM-ZEGRID-MIXED-SCALES: same opt-in per-channel factor as the whole-frame
+    # decode, applied ONCE to the debayered crop (per-pixel multiplicative, so
+    # identical to scaling the whole frame then cropping).
+    coeffs = _relative_photometry_factors_for(frame_desc)
+    if coeffs is not None:
+        crop = zrelph.apply_factors(crop, coeffs)
     return (
         np.ascontiguousarray(crop, dtype=np.float32),
         int(raw.nbytes),
@@ -2249,6 +2262,12 @@ def _decode_frame_section_hwc(frame_desc, bounds, *, stats_cache=None, stats=Non
         arr = np.repeat(arr, 3, axis=-1)
     elif arr.ndim == 3 and arr.shape[-1] != 3:
         return None
+    # ZM-ZEGRID-MIXED-SCALES: identical opt-in factor as the whole-frame path
+    # (the section read reproduces ``_decode_frame_hwc`` bit-for-bit, so the
+    # scaled section equals the scaled whole frame restricted to the section).
+    coeffs = _relative_photometry_factors_for(frame_desc)
+    if coeffs is not None:
+        arr = zrelph.apply_factors(arr, coeffs)
     return np.ascontiguousarray(arr, dtype=np.float32), decoded_bytes, pixels_read
 
 
@@ -2735,6 +2754,15 @@ def _task_uses_windowed_sources(task):
     return len(task) == 9 and task[8] == _CELL_INPUT_WINDOWED
 
 
+def _relative_photometry_worker_init(factors) -> None:
+    """Minimal pmap initializer: arm the factors in a spawned cache child.
+
+    Used ONLY when the opt-in plan is armed (the OFF call shape is unchanged:
+    no initializer, no initargs, byte-identical dispatch).
+    """
+    _arm_relative_photometry_factors(factors)
+
+
 def _cell_cache_frame_worker(task):
     """Module-level (picklable) worker: decode + crop + reproject ONE (frame, cell).
 
@@ -2904,9 +2932,18 @@ def _build_one_cell_cache(
                     )
                 except Exception:  # noqa: BLE001 - observer never fatal
                     pass
+        # ZM-ZEGRID-MIXED-SCALES: when the opt-in plan is armed, the parallel
+        # cache children must also apply the decode factors (spawn-safe). The
+        # OFF call shape is unchanged (``_cache_init_kwargs == {}``).
+        _cache_init_kwargs = {}
+        if _RELATIVE_PHOTOMETRY_FACTORS:
+            _cache_init_kwargs = {
+                "initializer": _relative_photometry_worker_init,
+                "initargs": (dict(_RELATIVE_PHOTOMETRY_FACTORS),),
+            }
         results = zpar.pmap(
             _cell_cache_frame_worker, tasks, workers, meta=_pmap_meta,
-            observe=_observe,
+            observe=_observe, **_cache_init_kwargs,
         )
     except BaseException as _exc:
         # Only a VERIFIED cache-worker host allocation becomes a producer
@@ -6532,6 +6569,40 @@ def _run_cell_external(
 _STACK_DESCS = None
 _STACK_CANVAS = None
 _STACK_CONFIG = None
+
+# ZM-ZEGRID-MIXED-SCALES: armed per run (``None`` = extension OFF). The decode
+# hooks apply the per-channel factors EXACTLY ONCE per frame (whole-frame and
+# section paths), before the gauge and the stack, so the existing
+# inverse-variance weights and the kappa-sigma rejection measure the noise on
+# the NORMALIZED data. It is armed in ``_run_single`` (fresh estimation, or the
+# frozen plan on a resume) and RE-armed by every worker initializer
+# (``_init_stack_worker``, the gauge pools via ``photometric``'s initializers,
+# and the parallel cache pool), so fork AND spawn children are covered.
+_RELATIVE_PHOTOMETRY_FACTORS = None
+
+
+def _arm_relative_photometry_factors(factors) -> None:
+    """Set/clear the armed per-frame factor map (module global, worker-safe).
+
+    ``factors`` is either a ``{frame_id.logical_path: [a_r, a_g, a_b]}`` map
+    (the plan's factors, or the full plan dict) or ``None``/``{}`` to disarm.
+    """
+    global _RELATIVE_PHOTOMETRY_FACTORS
+    if not factors:
+        _RELATIVE_PHOTOMETRY_FACTORS = None
+        return
+    src = factors.get("factors") if isinstance(factors, dict) and "factors" in factors else factors
+    _RELATIVE_PHOTOMETRY_FACTORS = {
+        str(k): [float(v) for v in vals] for k, vals in dict(src).items()
+    }
+
+
+def _relative_photometry_factors_for(frame_desc):
+    """Per-channel coefficients for ONE frame id, or ``None`` (OFF/unknown)."""
+    factors = _RELATIVE_PHOTOMETRY_FACTORS
+    if not factors:
+        return None
+    return factors.get(str(frame_desc.frame_id.logical_path))
 _STACK_GAUGE = None
 _STACK_GLOBAL_FRAME_IDS = None
 _STACK_GLOBAL_REF = None
@@ -7731,6 +7802,12 @@ def _init_stack_worker(descs, canvas, science_config, global_gauge, global_frame
     _STACK_DESCS = descs
     _STACK_CANVAS = canvas
     _STACK_CONFIG = science_config
+    # ZM-ZEGRID-MIXED-SCALES: re-arm the decode factors in EVERY stack worker
+    # (the science config transports the plan, so spawn children are covered;
+    # ``None`` disarms and keeps the OFF path byte-identical).
+    _arm_relative_photometry_factors(
+        getattr(science_config, "relative_photometry", None)
+    )
     _STACK_GAUGE = global_gauge
     _STACK_GLOBAL_FRAME_IDS = global_frame_ids
     _STACK_GLOBAL_REF = global_reference_frame_id
@@ -24043,10 +24120,19 @@ def _r55_science_config_vars(science_config) -> dict:
     byte-identical by dropping the key; ON includes it (so a native run gets a
     distinct, non-resumable-against-strict identity). This is the SINGLE helper
     used at both ``_r55_digest_tree(vars(science_config))`` sites.
+
+    ZM-ZEGRID-MIXED-SCALES uses the same pattern for
+    ``relative_photometry``: ``None``/empty (extension OFF) is dropped, so an
+    OFF run keeps its historical identity byte-for-byte; ON carries the full
+    frozen plan (per-frame per-channel coefficients + anchor + links + digest)
+    into the science parameters, so a resume with a different factor is a
+    strict identity mismatch (refused).
     """
     fields = vars(science_config)
     if not bool(fields.get("gpu_native_reductions", False)):
-        return {k: v for k, v in fields.items() if k != "gpu_native_reductions"}
+        fields = {k: v for k, v in fields.items() if k != "gpu_native_reductions"}
+    if not bool(fields.get("relative_photometry")):
+        fields = {k: v for k, v in fields.items() if k != "relative_photometry"}
     return fields
 
 
@@ -24979,6 +25065,108 @@ def _discard_attempt_output_dir(output_dir) -> None:
         pass
 
 
+def _relative_photometry_enabled(zconfig) -> bool:
+    """Whether the opt-in relative photometric normalization is requested.
+
+    Strict boolean from the run-policy namespace
+    (``zegrid_relative_photometry``, DEFAULT OFF; the config validation refuses
+    any non-boolean). ``None``/missing config (direct/unit callers) reads the
+    default OFF, so no existing call can be changed by the extension.
+    """
+    if zconfig is None:
+        return False
+    try:
+        return bool(getattr(zconfig, "zegrid_relative_photometry", False))
+    except Exception:  # noqa: BLE001 - a broken config is never ON
+        return False
+
+
+def _relative_photometry_plan_for_run(
+    descs, *, resumed, resume_identity, progress_callback, log_line,
+):
+    """Build (fresh) or restore (resume) the relative-photometry plan.
+
+    FRESH run: decodes every qualified frame ONCE (raw pixels — the factors are
+    armed only AFTER the estimation), measures the non-saturated stars, builds
+    the anchored plan and refuses the run explicitly when any frame is
+    under-constrained (< 30 common stars per channel or < 10 % footprint
+    overlap, mission invariant 7). The plan then travels in the science
+    config, the durable identity, the manifest and the journal.
+
+    RESUME: the plan is taken from the FROZEN identity — never re-estimated.
+    Resuming an homogeneous (non-normalized) frozen run with the extension
+    enabled, or a normalized frozen run with it disabled, is refused; a
+    different factor is a strict identity mismatch refused by the durable-store
+    comparison, so "resume with a different factor" cannot happen silently.
+    """
+    if resumed:
+        if resume_identity is None:
+            raise RuntimeError(
+                "ZeGrid: resume refused — no frozen identity is available to "
+                "restore the relative-photometry plan."
+            )
+        params = (
+            ((resume_identity.get("science_contract") or {}).get("science") or {})
+            .get("params") or {}
+        )
+        frozen = params.get("relative_photometry")
+        if not frozen:
+            raise RuntimeError(
+                "ZeGrid: resume refused — the frozen run was NOT normalized "
+                "with relative photometry, but the current request enables "
+                "zegrid_relative_photometry. Resuming would silently change "
+                "the frozen science; start a NEW run in a NEW output folder."
+            )
+        try:
+            plan = zrelph.RelativePhotometryPlan.from_dict(frozen)
+        except zrelph.RelativePhotometryError as exc:
+            raise RuntimeError(
+                "ZeGrid: resume refused — the frozen relative-photometry plan "
+                f"is unreadable: {exc}"
+            ) from exc
+        log_line(
+            "ZeGrid: relative photometry RESTORED from the frozen identity — "
+            f"anchor={plan.anchor_frame_id}, resolved={len(plan.factors)} "
+            f"frame(s), plan_sha256={plan.sha256()[:16]}...; the plan is "
+            "never re-estimated on a resume (a different factor would be "
+            "refused by the strict identity comparison)"
+        )
+        return plan
+    measurements, failures = zrelph.measure_frames(
+        descs, lambda d: _decode_frame_hwc(d, None)
+    )
+    if failures:
+        raise RuntimeError(
+            "ZeGrid: relative photometry refused — "
+            + "; ".join(
+                f"{f['frame_id']}: {f['reason']}" for f in failures[:8]
+            )
+            + (f" (+{len(failures) - 8} more)" if len(failures) > 8 else "")
+        )
+    plan = zrelph.build_plan(measurements)
+    try:
+        plan.assert_resolved()
+    except zrelph.UnderConstrainedError as exc:
+        log_line(str(exc))
+        raise RuntimeError(
+            "ZeGrid refused before the gauge: " + str(exc)
+        ) from exc
+    link_lines = ", ".join(
+        f"{l['frame_id']}->{l['parent_frame_id']}(d{l['depth']},"
+        f"n={l['channels']['R']['n']},ov={l['overlap_fraction']:.2f})"
+        for l in plan.links[:6]
+    )
+    log_line(
+        "ZeGrid: relative photometric normalization ESTIMATED on the common "
+        "non-saturated stars of the overlapping zones — "
+        f"anchor={plan.anchor_frame_id}, resolved="
+        f"{len(plan.factors)}/{len(descs)} frame(s), "
+        f"plan_sha256={plan.sha256()[:16]}..."
+        + (f"; links: {link_lines}" if link_lines else "")
+    )
+    return plan
+
+
 def _refuse_mixed_value_scales(
     descs, output_dir, *, resumed, progress_callback, log_line,
 ) -> None:
@@ -25116,6 +25304,11 @@ def _run_single(
     # logging dropdown therefore implies deep instrumentation for that run.
     deep_telemetry: bool = False,
 ):
+    # ZM-ZEGRID-MIXED-SCALES: a long-lived process may have armed the factors
+    # for an EARLIER run in the same pid (a previous ON pass). Disarm here, then
+    # re-arm below ONLY when THIS run actually carries an opt-in plan — an OFF
+    # run can never inherit stale factors (bit-for-bit homogeneous path).
+    _arm_relative_photometry_factors(None)
     _gauge_import_option = gauge_import
     # ZM-WCS-REUSE-R7: coordinate reuse is the DEFAULT policy; the request is
     # ``None`` only when the env opt-out (or a malformed value) disabled it.
@@ -26050,12 +26243,38 @@ def _run_single(
         descs, rejected = _build_frame_descriptors(
             frames_info, input_folder, progress_callback, sip_mode=sip_mode
         )
-        _refuse_mixed_value_scales(
-            descs, output_dir,
-            resumed=_resume_boot is not None,
-            progress_callback=progress_callback,
-            log_line=_log_line,
-        )
+        # ZM-ZEGRID-MIXED-SCALES (opt-in, OFF by default): when OFF the legacy
+        # mixed-scale guard runs exactly as before (bit-for-bit homogeneous
+        # path). When ON, the guard is REPLACED by the explicit relative
+        # photometric estimation: a multiplicative per-channel (R,G,B)
+        # coefficient per frame, estimated on the common NON-SATURATED stars of
+        # the overlapping zones, referenced to ONE anchor, and applied once at
+        # decode time. Under-constrained mixes (fewer than 30 common stars per
+        # channel or less than 10 % footprint overlap) refuse the run
+        # explicitly; the legacy guard stays armed on every OFF path.
+        _relphot_plan = None
+        if _relative_photometry_enabled(zconfig):
+            _relphot_plan = _relative_photometry_plan_for_run(
+                descs,
+                resumed=_resume_boot is not None,
+                resume_identity=(
+                    _resume_boot.store.identity
+                    if _resume_boot is not None else None
+                ),
+                progress_callback=progress_callback,
+                log_line=_log_line,
+            )
+            science_config = replace(
+                science_config, relative_photometry=_relphot_plan.to_dict()
+            )
+            _arm_relative_photometry_factors(_relphot_plan.to_dict())
+        else:
+            _refuse_mixed_value_scales(
+                descs, output_dir,
+                resumed=_resume_boot is not None,
+                progress_callback=progress_callback,
+                log_line=_log_line,
+            )
         if _resume_geometry is not None:
             # REWORK-1: consume the stored canvas/WCS. The descriptors are only
             # source handles; the scientific canvas is the frozen one.
@@ -28130,6 +28349,14 @@ def _run_single(
                         pairs_budget_bytes=(
                             None if _gauge_pairs_budget <= 0
                             else _gauge_pairs_budget
+                        ),
+                        # ZM-ZEGRID-MIXED-SCALES: the gauge must weigh the SAME
+                        # normalized frames the stack will use (weights 1/sigma**2
+                        # measured on normalized data; never a mix). ``None``
+                        # keeps the historical gauge byte for byte.
+                        relative_photometry=(
+                            _relphot_plan.factors()
+                            if _relphot_plan is not None else None
                         ),
                         progress_callback=_gauge_progress,
                         emit=_emit_live,
@@ -40464,6 +40691,19 @@ def _write_outputs(
             if halo_provenance is not None else {}
         ),
         "reproducibility_note": _reproducibility_note(_effective_gauge_mode),
+        # ZM-ZEGRID-MIXED-SCALES: additive, present ONLY when the opt-in
+        # relative photometric normalization ran (OFF runs keep this exact
+        # historical manifest shape). The full frozen plan (anchor, thresholds,
+        # per-frame per-channel coefficients, links, refusals, digest) is the
+        # audit trail behind every applied factor.
+        **(
+            {
+                "relative_photometry": dict(
+                    getattr(science_config, "relative_photometry", None)
+                )
+            }
+            if getattr(science_config, "relative_photometry", None) else {}
+        ),
         # ZM-ZEGRID-ACTIVE-OOC-FALLBACK: explicit storage provenance for the
         # ACTIVE product path (legacy/observe keep the pre-existing shape). It
         # records what was REQUESTED, what actually EXECUTED, why dense was

@@ -30996,6 +30996,10 @@ _ZEGRID_POLICY_TRANSPORT_KEYS = (
     # (default OFF). Absent keeps the persisted config value; the engine ANDs it
     # with ACTIVE + GPU + A1 + global gauge + kappa_sigma + mean.
     "zegrid_gpu_native_reductions",
+    # ZM-ZEGRID-MIXED-SCALES: experimental relative photometric normalization
+    # (default OFF). Absent keeps the persisted config value; the engine only
+    # activates it when this flag is True (fresh estimate or frozen resume).
+    "zegrid_relative_photometry",
 )
 
 

@@ -132,6 +132,9 @@ except Exception:  # pragma: no cover - defensive
         # ZM-GPU-05-NATIVE-REDUCTIONS: declared run-policy key (fallback mirror
         # of ZEGRID_RUN_POLICY_KEYS, used only if the config import fails).
         "zegrid_gpu_native_reductions",
+        # ZM-ZEGRID-MIXED-SCALES: declared run-policy key (same fallback
+        # mirror contract as above, default OFF).
+        "zegrid_relative_photometry",
     )
 
 _ZEGRID_POLICY_VALID_DEFAULTS = {
@@ -153,6 +156,9 @@ _ZEGRID_POLICY_VALID_DEFAULTS = {
     "zegrid_gpu_percell_tiles": False,
     # ZM-GPU-05-NATIVE-REDUCTIONS: experimental, default OFF.
     "zegrid_gpu_native_reductions": False,
+    # ZM-ZEGRID-MIXED-SCALES: experimental relative photometric normalization,
+    # default OFF.
+    "zegrid_relative_photometry": False,
 }
 
 # ZM-GAUGE-SWAP-G2b: the two policy tokens the checkbox maps to. The engine

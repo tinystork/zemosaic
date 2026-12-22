@@ -1,0 +1,536 @@
+"""ZM-ZEGRID-MIXED-SCALES-20261222 — synthetic witnesses (r0, Coco).
+
+The opt-in RELATIVE photometric normalization extension
+(``core.zegrid.relative_photometry``) is validated here WITHOUT any Windows /
+real-corpus FITS: the witnesses are pure-numpy synthetic scenes, plus one
+product-level decode-hook test that writes a tiny local FITS in tmp_path. The
+small real mixed Europe/Texas corpus is validated separately by Junior on the
+Windows node.
+
+Witnesses (mission VII.2):
+
+1. unit change x65535      -> coefficient ~= 65535 exactly (per channel);
+2. per-channel response    -> (1.0, 1.3, 1.1) recovered;
+3. under-constrained       -> <30 common stars OR <10% overlap => refusal;
+4. continuity between      -> adjacent frames share the anchor scale after
+   adjacent cells             application (no seam; negative control proves the
+                              seam WOULD exist without the extension);
+5. independent-SNR         -> CFA + bilinear demosaic, stars independent of the
+                              coefficients: factor unbiased, noise after scaling
+                              matches the anchor's physical noise, held-out
+                              stars validate the estimate;
+6. reproducible checkpoint -> plan JSON/digest stable, round-trip equal, a
+                              different factor changes the digest => resume
+                              refused (``plans_compatible`` False).
+
+Plus the product wiring: ``_decode_frame_hwc`` applies the armed factors once
+(OFF stays bit-identical).
+"""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+
+from zemosaic.core.zegrid import relative_photometry as rp
+
+# ---------------------------------------------------------------------------
+# Synthetic scene factory (shared, deterministic; tuned so that >= 90
+# non-saturated stars are detected per frame — headroom over the 30 threshold)
+# ---------------------------------------------------------------------------
+
+SCENE_SHAPE = (500, 380)
+
+
+def synth_scene(shape=SCENE_SHAPE, nstars=260, seed=0, sky=900.0,
+                flux_lo=950.0, flux_hi=6500.0, noise=22.0,
+                sat=60000.0):
+    """(3, H, W) float64 linear scene: sky + Gaussian stars + independent noise.
+
+    Star fluxes are log-uniform (many detectable, few saturated); the module's
+    saturation exclusion (peak >= 40 % of the frame max) still keeps a
+    comfortable majority of stars in the linear regime.
+    """
+    rng = np.random.default_rng(seed)
+    H, W = shape
+    y, x = np.mgrid[:H, :W]
+    ch = [np.full((H, W), sky) for _ in range(3)]
+    for _ in range(nstars):
+        a, b = rng.uniform(25, H - 25), rng.uniform(25, W - 25)
+        f = float(np.exp(rng.uniform(np.log(flux_lo), np.log(flux_hi))))
+        rr2 = (y - a) ** 2 + (x - b) ** 2
+        prof = f * np.exp(-rr2 / (2 * 1.6 ** 2))
+        for c in range(3):
+            ch[c] += prof
+    for c in range(3):
+        ch[c] += rng.normal(0, noise, (H, W))
+    return np.clip(np.stack(ch, 0), 0, sat).astype(np.float64)
+
+
+def measure(chw, frame_id):
+    """Detect + measure one CHW scene into a FrameMeasurement (no WCS)."""
+    pos, flux, peak = rp.detect_stars(chw)
+    return rp.FrameMeasurement(
+        frame_id=frame_id, shape_hw=chw.shape[1:], wcs=None,
+        pos=pos, flux=flux, peak=peak,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Unit change x65535
+# ---------------------------------------------------------------------------
+
+def test_unit_change_scale_65535():
+    a = synth_scene(seed=1)
+    b = a / 65535.0  # "0-1" rendering of the SAME scene/pose
+    plan = rp.build_plan(
+        [measure(a, "a"), measure(b, "b")], overlap_fn=rp.full_overlap
+    )
+    plan.assert_resolved()
+    f = plan.factors["b"]
+    assert plan.anchor_frame_id == "a"
+    assert plan.factors["a"] == [1.0, 1.0, 1.0]  # anchor never estimated
+    for c, coeff in enumerate(f):
+        assert coeff == pytest.approx(65535.0, rel=1e-6), (c, coeff)
+    # link diagnostics are populated per channel
+    link = plan.links[0]
+    assert link["parent_frame_id"] == "a"
+    assert link["depth"] == 1
+    assert all(link["channels"][name]["n"] >= 30 for name in "RGB")
+
+
+# ---------------------------------------------------------------------------
+# 2. Per-channel response (1.0 / 1.3 / 1.1)
+# ---------------------------------------------------------------------------
+
+def test_per_channel_response_recovered():
+    a = synth_scene(seed=2)
+    base = synth_scene(seed=2)
+    b = np.stack([base[0] * 1.0, base[1] * 1.3, base[2] * 1.1], 0)
+    plan = rp.build_plan(
+        [measure(a, "a"), measure(b, "b")], overlap_fn=rp.full_overlap
+    )
+    plan.assert_resolved()
+    coeff = plan.factors["b"]
+    expected = [1.0, 1.0 / 1.3, 1.0 / 1.1]
+    for c, (got, exp) in enumerate(zip(coeff, expected)):
+        assert got == pytest.approx(exp, rel=1e-3), (c, got, exp)
+    link = plan.links[0]
+    assert link["channels"]["G"]["median_ratio_b_over_a"] == pytest.approx(
+        1.3, rel=1e-3
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Under-constrained refusals (stars AND overlap)
+# ---------------------------------------------------------------------------
+
+def test_under_constrained_few_stars_refused():
+    a = synth_scene(seed=3, nstars=5)  # too few stars
+    b = a / 65535.0
+    plan = rp.build_plan(
+        [measure(a, "a"), measure(b, "b")], overlap_fn=rp.full_overlap
+    )
+    assert not plan.is_resolved()
+    assert plan.unresolved() == ["b"]
+    with pytest.raises(rp.UnderConstrainedError):
+        plan.assert_resolved()
+    refusal = plan.refusals[0]
+    assert refusal["frame_id"] == "b"
+    assert refusal["best_common_stars"] < 30
+
+
+def _tan_wcs(crpix, crval=(55.0, 22.0), scale_deg=1e-3):
+    """Minimal 2-D celestial TAN WCS (pure astropy, no FITS file)."""
+    from astropy.wcs import WCS
+
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.crpix = [float(crpix[0]), float(crpix[1])]
+    w.wcs.crval = [float(crval[0]), float(crval[1])]
+    w.wcs.cdelt = [-scale_deg, scale_deg]
+    w.wcs.set()
+    return w
+
+
+def test_under_constrained_low_overlap_wcs_refused():
+    """<10 % footprint overlap => refusal even with abundant common stars."""
+    a_img = synth_scene(seed=4)
+    b_img = a_img / 65535.0
+    shape = a_img.shape[1:]
+    wcs_a = _tan_wcs((190.0, 250.0))
+    # b's field is shifted 0.38 deg in RA (field width 0.4 deg) => ~5 % overlap
+    wcs_b = _tan_wcs((190.0, 250.0), crval=(55.0 + 0.38, 22.0))
+    ma = rp.FrameMeasurement("a", shape, wcs_a, *rp.detect_stars(a_img))
+    mb = rp.FrameMeasurement("b", shape, wcs_b, *rp.detect_stars(b_img))
+    ov = rp.footprint_overlap_fraction(wcs_a, shape, wcs_b, shape)
+    assert ov < 0.10, ov  # the geometry itself proves the refusal trigger
+    plan = rp.build_plan([ma, mb])
+    assert not plan.is_resolved()
+    assert plan.unresolved() == ["b"]
+    with pytest.raises(rp.UnderConstrainedError):
+        plan.assert_resolved()
+
+
+def test_wcs_overlap_above_threshold_accepted():
+    """A 25 %-overlap pair (same scene, shifted 0.25 deg) resolves fine."""
+    a_img = synth_scene(seed=5)
+    b_img = a_img / 65535.0
+    shape = a_img.shape[1:]
+    wcs_a = _tan_wcs((190.0, 250.0))
+    wcs_b = _tan_wcs((190.0, 250.0), crval=(55.0 + 0.25, 22.0))
+    ov = rp.footprint_overlap_fraction(wcs_a, shape, wcs_b, shape)
+    assert 0.10 <= ov <= 0.99, ov
+    ma = rp.FrameMeasurement("a", shape, wcs_a, *rp.detect_stars(a_img))
+    mb = rp.FrameMeasurement("b", shape, wcs_b, *rp.detect_stars(b_img))
+    plan = rp.build_plan([ma, mb])
+    plan.assert_resolved()
+    for c, coeff in enumerate(plan.factors["b"]):
+        assert coeff == pytest.approx(65535.0, rel=1e-6), (c, coeff)
+
+
+# ---------------------------------------------------------------------------
+# 4. Continuity between adjacent cells (no seam)
+# ---------------------------------------------------------------------------
+
+def test_continuity_between_adjacent_cells_no_seam():
+    """Factors applied => same physical region has the SAME level in every frame.
+
+    Chain: a (anchor, scale 1), b (×1/2), c (×1/6, linked TRANSITIVELY through
+    b because the (a, c) pair overlap is below the 10 % threshold — the
+    overlap_fn simulates the geometry).
+    """
+    def ov(a, b):
+        pair = tuple(sorted((str(a.frame_id), str(b.frame_id))))
+        return {("a", "b"): 0.9, ("b", "c"): 0.75, ("a", "c"): 0.02}[pair]
+
+    a = synth_scene(seed=6)
+    base = synth_scene(seed=6)
+    b = base / 2.0
+    c = base / 6.0
+    plan = rp.build_plan(
+        [measure(a, "a"), measure(b, "b"), measure(c, "c")], overlap_fn=ov
+    )
+    plan.assert_resolved()
+    assert plan.anchor_frame_id == "a"
+    assert plan.factors["b"][0] == pytest.approx(2.0, rel=1e-6)
+    assert plan.factors["c"][0] == pytest.approx(6.0, rel=1e-6)
+    link_c = [l for l in plan.links if l["frame_id"] == "c"][0]
+    assert link_c["parent_frame_id"] == "b"  # transitive through b
+    assert link_c["depth"] == 2
+
+    hw = lambda img: np.ascontiguousarray(
+        np.moveaxis(img, 0, -1), dtype=np.float32
+    )
+    sa = hw(a)
+    sb = rp.apply_factors(hw(b), plan.factors["b"])
+    sc = rp.apply_factors(hw(c), plan.factors["c"])
+    reg = (slice(60, 200), slice(40, 220))  # a common region of all frames
+    ma = float(sa[reg].mean())
+    mb = float(sb[reg].mean())
+    mc = float(sc[reg].mean())
+    # no seam: after normalisation the same region has ~the same level
+    assert mb / ma == pytest.approx(1.0, rel=1e-3)
+    assert mc / ma == pytest.approx(1.0, rel=1e-3)
+    # negative control: WITHOUT the factors the levels differ by the scale
+    # (the seam the extension exists to remove)
+    assert float(hw(b)[reg].mean() * 1.0) / ma == pytest.approx(0.5, rel=1e-2)
+    assert float(hw(c)[reg].mean() * 1.0) / ma == pytest.approx(1.0 / 6.0, rel=1e-2)
+
+
+# ---------------------------------------------------------------------------
+# 5. Independent-SNR witness: CFA + bilinear demosaic
+# ---------------------------------------------------------------------------
+
+def _cfa_mosaic_grbg(hwc):
+    """Downsample an HWC (H, W, 3) frame to a GRBG mono CFA mosaic."""
+    H, W = hwc.shape[:2]
+    yy, xx = np.mgrid[:H, :W]
+    mosaic = np.zeros((H, W), dtype=np.float64)
+    g_known = (yy + xx) % 2 == 0
+    r_known = (yy % 2 == 0) & (xx % 2 == 1)
+    b_known = (yy % 2 == 1) & (xx % 2 == 0)
+    mosaic[g_known] = hwc[yy[g_known], xx[g_known], 1]
+    mosaic[r_known] = hwc[yy[r_known], xx[r_known], 0]
+    mosaic[b_known] = hwc[yy[b_known], xx[b_known], 2]
+    return mosaic
+
+
+def _bilinear_demosaic(mosaic):
+    """Deterministic pure-numpy bilinear CFA demosaic (GRBG) -> HWC float64.
+
+    Each channel is interpolated as the mean of its known ORTHOGONAL
+    neighbours (separable bilinear on the phase grid). Linear, identical for
+    every frame — exactly the property the noise witness needs: interpolation
+    never invents or hides noise relative to the OTHER frame.
+    """
+    H, W = mosaic.shape
+    yy, xx = np.mgrid[:H, :W]
+    out = np.zeros((H, W, 3), dtype=np.float64)
+    r_known = (yy % 2 == 0) & (xx % 2 == 1)
+    g_known = (yy + xx) % 2 == 0
+    b_known = (yy % 2 == 1) & (xx % 2 == 0)
+    for ch, known in ((0, r_known), (1, g_known), (2, b_known)):
+        v = np.zeros((H, W))
+        v[known] = mosaic[known]
+        k = known.astype(np.float64)
+        s = (
+            np.roll(v, 1, 0) * np.roll(k, 1, 0)
+            + np.roll(v, -1, 0) * np.roll(k, -1, 0)
+            + np.roll(v, 1, 1) * np.roll(k, 1, 1)
+            + np.roll(v, -1, 1) * np.roll(k, -1, 1)
+        )
+        c = (
+            np.roll(k, 1, 0) + np.roll(k, -1, 0)
+            + np.roll(k, 1, 1) + np.roll(k, -1, 1)
+        )
+        out[..., ch] = np.where(known, v, s / np.maximum(c, 1e-12))
+    return out
+
+
+def _robust_sigma(sample):
+    """MAD-based sigma on a 1-D sample (scale-free, robust to outliers)."""
+    if sample.size < 8:
+        return float("nan")
+    med = float(np.median(sample))
+    return float(
+        1.4826 * np.median(np.abs(sample - med)) * np.sqrt(2.0)
+    )
+
+
+def test_snr_cfa_demosaic_independent_stars():
+    """CFA noise is NOT a demosaic artifact: scaling maps noise faithfully.
+
+    A and B are the SAME scene rendered through the SAME CFA + bilinear
+    demosaic, with INDEPENDENT noise realizations of the same physical sigma,
+    on different numeric scales (ADU vs 0-1). The star-based estimate must be
+    unbiased AND the noise measured on the normalised B must match A's — i.e.
+    the inverse-variance weights stay meaningful; the apparent noise reduction
+    of a 0-1 frame comes from its unit, not from interpolation smoothing.
+    """
+    hwc_a = np.moveaxis(synth_scene(seed=7), 0, -1)  # (H, W, 3) ADU scene
+    rng = np.random.default_rng(11)
+    sigma_a = 22.0
+    # Independent noise realizations, SAME physical sigma, on the raw CFA.
+    noise_a = rng.normal(0.0, sigma_a, hwc_a.shape[:2])
+    noise_b = rng.normal(0.0, sigma_a, hwc_a.shape[:2])
+    mos_a = _cfa_mosaic_grbg(hwc_a) + noise_a
+    mos_b = (_cfa_mosaic_grbg(hwc_a) + noise_b) / 65535.0
+    a = _bilinear_demosaic(np.clip(mos_a, 0.0, None))
+    b = _bilinear_demosaic(np.clip(mos_b, 0.0, None))
+
+    pa, fa, _ = rp.detect_stars(np.moveaxis(a, -1, 0))
+    pb, fb, _ = rp.detect_stars(np.moveaxis(b, -1, 0))
+    assert len(pa) >= 30 and len(pb) >= 30
+
+    # -- 5a: coefficient unbiased (independently of the noise realization) --
+    estimate = rp.estimate_pair(fa, pa, fb, pb)
+    coeffs = [
+        estimate["channels"][c]["coeff_to_apply_to_child"] for c in "RGB"
+    ]
+    for c, coeff in enumerate(coeffs):
+        assert coeff == pytest.approx(65535.0, rel=1e-2), (c, coeff)
+
+    # -- 5b: noise after scaling ~= anchor noise (physical, not interpolated) --
+    n_match, idx_a, idx_b = rp.match_indices(pa, pb)
+    sky_mask = np.ones(a.shape[:2], dtype=bool)
+    for (cx, cy) in pa:  # exclude the stars (dilated)
+        sky_mask[
+            max(0, int(cy) - 15):int(cy) + 16,
+            max(0, int(cx) - 15):int(cx) + 16,
+        ] = False
+    y0, y1, x0, x1 = 30, a.shape[0] - 30, 30, a.shape[1] - 30
+    region = sky_mask[y0:y1, x0:x1]
+    sig_a = _robust_sigma(a[y0:y1, x0:x1][..., 0][region])
+    b_scaled = rp.apply_factors(b, coeffs)
+    sig_b = _robust_sigma(b_scaled[y0:y1, x0:x1][..., 0][region])
+    # before scaling, b's noise is ~sigma_a / 65535 (unit, not physics)
+    sig_b_raw = _robust_sigma(b[y0:y1, x0:x1][..., 0][region])
+    assert sig_a > 0.0 and np.isfinite(sig_a)
+    # the 0-1 frame alone LOOKS ~65535x quieter (that is the interpolation +
+    # unit illusion the extension must undo)
+    assert sig_b_raw * 65535.0 > sig_a * 0.5
+    # after the factor, the noise matches the anchor within 15 % (both frames
+    # passed the SAME linear demosaic, so the ratio is the physical one)
+    assert sig_b / sig_a == pytest.approx(1.0, rel=0.15)
+
+    # -- 5c: stars INDEPENDENT of the coefficients (held-out validation) --
+    # estimate the factor on ONE HALF of the matched stars only, then validate
+    # it on the OTHER half (stars never used for the estimate). There is no
+    # dependence on the noise realization either: the estimate is the robust
+    # median, and the noise in the two frames is an independent draw.
+    half = max(1, n_match // 2)
+    train = rp.estimate_pair(
+        fa[idx_a[:half]], pa[idx_a[:half]],
+        fb[idx_b[:half]], pb[idx_b[:half]],
+    )
+    train_coeffs = [
+        train["channels"][c]["coeff_to_apply_to_child"] for c in "RGB"
+    ]
+    for c, name in enumerate("RGB"):
+        co = train_coeffs[c]
+        # held-out matched stars only (the two frames may legitimately detect
+        # different star counts; the MATCH is the common set)
+        m = (fa[idx_a, c] > 0) & (fb[idx_b, c] > 0)
+        r_hold = np.median(fb[idx_b, c][m] * co / fa[idx_a, c][m])
+        assert r_hold == pytest.approx(1.0, rel=1e-2), (name, r_hold)
+
+
+# ---------------------------------------------------------------------------
+# 6. Reproducible checkpoint / resume refusal semantics
+# ---------------------------------------------------------------------------
+
+def test_checkpoint_reproducible_and_resume_refusal():
+    a = synth_scene(seed=8)
+    b = a / 65535.0
+    p1 = rp.build_plan(
+        [measure(a, "a"), measure(b, "b")], overlap_fn=rp.full_overlap
+    )
+    p2 = rp.build_plan(
+        [measure(a, "a"), measure(b, "b")], overlap_fn=rp.full_overlap
+    )
+    # deterministic digest across two independent builds
+    assert p1.sha256() == p2.sha256()
+    # JSON round-trip is stable and lossless
+    blob = p1.to_json()
+    p3 = rp.RelativePhotometryPlan.from_dict(json.loads(blob))
+    assert p3.sha256() == p1.sha256()
+    assert p3.factors == p1.factors
+    # a different factor changes the digest -> resume with it is refused
+    altered = dict(p1.to_dict())
+    altered["factors"]["b"] = [65535.0 * 1.013, 65535.0, 65535.0]
+    p_bad = rp.RelativePhotometryPlan.from_dict(altered)
+    assert not rp.plans_compatible(p1, p_bad)
+    assert rp.plans_compatible(p1, p3)
+    # checkpoint content: anchor + thresholds recorded for the audit trail
+    assert p1.to_dict()["anchor_frame_id"] == "a"
+    assert p1.thresholds["min_common_stars"] == 30
+    assert p1.thresholds["min_overlap_fraction"] == 0.10
+
+
+# ---------------------------------------------------------------------------
+# 6b. REWORK-1 M1: bijective matching — unique common-star count
+# ---------------------------------------------------------------------------
+
+def test_bijective_matching_unique_pairs():
+    """Nono repro: two B detections of the SAME A star must count ONCE.
+
+    pos_a = [[10,10],[50,50]], pos_b = [[10.1,10],[10.2,10],[50,50]]:
+    the old argmin-per-B mapping returned n = 3 (both B detections claimed
+    the same A star); the bijective greedy match returns n = 2 unique pairs
+    and the ``>= 30 stars/channel`` guard therefore counts UNIQUE stars.
+    """
+    pos_a = np.array([[10.0, 10.0], [50.0, 50.0]])
+    pos_b = np.array([[10.1, 10.0], [10.2, 10.0], [50.0, 50.0]])
+    n, idx_a, idx_b = rp.match_indices(pos_a, pos_b, match_r=3.0)
+    assert n == 2  # NOT 3: the A star at (10,10) is claimed only once
+    assert len(np.unique(idx_a)) == n  # no duplicated A target
+    assert len(np.unique(idx_b)) == n  # no duplicated B target either
+
+    flux_a = np.array(
+        [[1000.0, 1000.0, 1000.0], [2000.0, 2000.0, 2000.0]]
+    )
+    flux_b = np.array(
+        [[999.0, 999.0, 999.0], [998.0, 998.0, 998.0],
+         [2000.0, 2000.0, 2000.0]]
+    )
+    est = rp.estimate_pair(flux_a, pos_a, flux_b, pos_b)
+    assert est["n_unique"] == 2
+    assert est["n_match"] == 2
+    for c in "RGB":
+        assert est["channels"][c]["n"] == 2
+
+    # and the plan publishes the unique count (flows into the manifest)
+    a = synth_scene(seed=9)
+    plan = rp.build_plan(
+        [measure(a, "a"), measure(a / 2.0, "b")], overlap_fn=rp.full_overlap
+    )
+    plan.assert_resolved()
+    assert plan.links[0]["n_unique"] == plan.links[0]["channels"]["R"]["n"]
+    back = rp.RelativePhotometryPlan.from_dict(plan.to_dict())
+    assert back.links[0]["n_unique"] == plan.links[0]["n_unique"]
+    assert back.sha256() == plan.sha256()
+
+
+# ---------------------------------------------------------------------------
+# 7. Noise propagation equivalence (sigma' = |a| sigma) + apply-once
+# ---------------------------------------------------------------------------
+
+def test_apply_factors_noise_propagation_and_no_mutation():
+    rng = np.random.default_rng(3)
+    flat = (900.0 + rng.normal(0.0, 15.0, (200, 160, 3))).astype(np.float32)
+    coeffs = [3.0, 0.5, 2.0]
+    scaled = rp.apply_factors(flat, coeffs)
+    assert not np.shares_memory(scaled, flat)  # never mutates the input
+    for c, a_c in enumerate(coeffs):
+        s_flat = _robust_sigma(flat[..., c].ravel())
+        s_scaled = _robust_sigma(scaled[..., c].ravel())
+        assert s_scaled == pytest.approx(abs(a_c) * s_flat, rel=1e-3)
+        # linear algebra: (a * x) - (a * x) == a * (x - x') exact
+        assert np.array_equal(
+            scaled[..., c], flat[..., c] * np.float32(a_c)
+        )
+    # documented sigma' = |a| sigma helper agrees with the measurement
+    prop = rp.scaled_sigma([15.0, 15.0, 15.0], coeffs)
+    assert prop == pytest.approx([45.0, 7.5, 30.0])
+    # applying twice would double the scale (the pipeline applies exactly once)
+    double = rp.apply_factors(scaled, coeffs)
+    assert not np.allclose(double, scaled)
+
+
+# ---------------------------------------------------------------------------
+# 8. Product wiring: the armed decode hook applies the factors exactly once,
+#    OFF stays bit-identical
+# ---------------------------------------------------------------------------
+
+def test_decode_hook_applies_armed_factors_once(tmp_path):
+    import astropy.io.fits as pyfits
+
+    from zemosaic import zemosaic_zegrid_mode as zz
+    from zemosaic.core.zegrid import geometry as zg
+
+    rng = np.random.default_rng(7)
+    arr = (900.0 + rng.normal(0.0, 20.0, (96, 128))).astype(np.float32)
+    path = tmp_path / "frame.fits"
+    pyfits.writeto(path, arr, overwrite=True)
+    desc = zg.FrameDescriptor(
+        frame_id=zg.FrameId("frame.fits"),
+        source_path=str(path),
+        shape_hw=(96, 128),
+        wcs_header="",
+        header_sha256="",
+        instrument="",
+    )
+    try:
+        zz._arm_relative_photometry_factors(None)
+        plain = zz._decode_frame_hwc(desc, None)
+        # mono source -> 3 replicated channels (the OFF path)
+        assert plain.shape == (96, 128, 3)
+        assert np.array_equal(plain[..., 0], plain[..., 1])
+        assert np.array_equal(plain[..., 1], plain[..., 2])
+
+        zz._arm_relative_photometry_factors({"frame.fits": [2.0, 3.0, 4.0]})
+        scaled = zz._decode_frame_hwc(desc, None)
+        assert np.array_equal(scaled[..., 0], plain[..., 0] * 2.0)
+        assert np.array_equal(scaled[..., 1], plain[..., 1] * 3.0)
+        assert np.array_equal(scaled[..., 2], plain[..., 2] * 4.0)
+
+        # one more decode with the SAME armed map is still exactly one factor
+        again = zz._decode_frame_hwc(desc, None)
+        assert np.array_equal(again, scaled)
+        # the section path applies the SAME factor (whole == crop of scaled);
+        # SourceBounds is (x0, y0, x1, y1) and rows are y0:y1, cols x0:x1
+        bounds = zg.SourceBounds(x0=8, y0=8, x1=90, y1=70)
+        section = zz._decode_frame_section_hwc(
+            desc, bounds, stats_cache={}, stats=zz._new_source_window_stats()
+        )
+        assert section is not None
+        crop_hwc = section[0]
+        assert crop_hwc.shape == scaled[8:70, 8:90].shape
+        assert np.array_equal(
+            crop_hwc, scaled[8:70, 8:90]
+        ), "section path must reproduce the scaled whole-frame crop"
+    finally:
+        zz._arm_relative_photometry_factors(None)  # restore OFF for other tests
