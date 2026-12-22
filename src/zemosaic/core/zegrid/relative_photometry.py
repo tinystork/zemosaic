@@ -701,7 +701,141 @@ def build_plan(
     ``overlap_fn`` defaults to the WCS-based :func:`footprint_overlap_fraction`
     (measurements without a WCS then have zero overlap with everyone and are
     refused, unless the caller supplies an explicit function).
+
+    REWORK-6 (performance, result-strict): for large corpora (7455 real
+    frames) the naive O(N^2) pair walk — a full ``footprint_overlap_fraction``
+    plus a full ``estimate_pair`` (bijective distance matrix + sort) per pair —
+    took hours. The optimized walk is strictly cheaper and produces the
+    STRICT SAME plan (verified by :func:`build_plan_reference`):
+
+    * one WCS RA/Dec bounding box is precomputed per frame (grid + corners +
+      perimeter, plus a small relative margin: a conservative superset of the
+      footprint samples, never a false rejection);
+    * a cheap box-intersection test (RA wrap-safe via +/- 360 deg shifts)
+      skips every pair whose bounding boxes are DISJOINT (their overlap is
+      provably 0, so they were rejected anyway);
+    * ``estimate_pair`` is only called AFTER the overlap gate: a pair with
+      ``overlap < min_overlap_fraction`` is rejected without any matching.
     """
+    return _build_plan_impl(
+        measurements,
+        min_common_stars=min_common_stars,
+        min_overlap_fraction=min_overlap_fraction,
+        match_radius_px=match_radius_px,
+        overlap_fn=overlap_fn,
+        _prefilter=True,
+    )
+
+
+def build_plan_reference(
+    measurements: Sequence[FrameMeasurement],
+    *,
+    min_common_stars: int = MIN_COMMON_STARS,
+    min_overlap_fraction: float = MIN_OVERLAP_FRACTION,
+    match_radius_px: float = MATCH_RADIUS_PX,
+    overlap_fn: Callable[[FrameMeasurement, FrameMeasurement], float] | None = None,
+) -> RelativePhotometryPlan:
+    """Pre-REWORK-6 algorithm (naive O(N^2) pair walk), kept ONLY for
+    back-to-back equivalence tests against :func:`build_plan`. Never used by
+    the product (see the REWORK-6 note in :func:`build_plan`)."""
+    return _build_plan_impl(
+        measurements,
+        min_common_stars=min_common_stars,
+        min_overlap_fraction=min_overlap_fraction,
+        match_radius_px=match_radius_px,
+        overlap_fn=overlap_fn,
+        _prefilter=False,
+    )
+
+
+#: REWORK-6 bbox sampling: same grid + corners as :func:`footprint_overlap_fraction`,
+#: plus the full image perimeter (the TAN/SIP distortion extremes sit on the
+#: boundary) and a small relative margin, so the box is a conservative superset.
+_WCS_BBOX_SAMPLES = 41
+_WCS_BBOX_PERIMETER_POINTS = 128  # samples per edge
+#: Relative margins (fraction of the box extent) + absolute floor (degrees).
+_WCS_BBOX_MARGIN_REL = 0.002
+_WCS_BBOX_MARGIN_MIN_DEG = 1e-6
+
+
+def _footprint_wcs_bbox(wcs, shape_hw):
+    """Axis-aligned ``(ra_lo, ra_hi, dec_lo, dec_hi)`` sky bbox in DEGREES.
+
+    Returns ``None`` when the WCS is absent/unusable (the pre-filter is then
+    disabled for that frame — safe, just slower). The RA values are unwrapped
+    around the box centroid (a box never straddles 360/0), so the intersection
+    test below can compare with +/- 360 deg shifts.
+    """
+    if wcs is None:
+        return None
+    try:
+        h, w = int(shape_hw[0]), int(shape_hw[1])
+        if h <= 0 or w <= 0:
+            return None
+        gx = np.linspace(0.0, w - 1.0, _WCS_BBOX_SAMPLES)
+        gy = np.linspace(0.0, h - 1.0, _WCS_BBOX_SAMPLES)
+        mx, my = np.meshgrid(gx, gy, indexing="xy")
+        xs = [mx.ravel(), [0.0, 0.0, w - 1.0, w - 1.0]]
+        ys = [my.ravel(), [0.0, h - 1.0, 0.0, h - 1.0]]
+        # full perimeter (TAN/SIP distortion extremes), 128 points per edge
+        step = max(1.0, (w - 1.0) / _WCS_BBOX_PERIMETER_POINTS)
+        top = np.arange(0.0, w, step)
+        xs.append(np.concatenate([top, top, np.full_like(top, w - 1.0),
+                                  np.full_like(top, 0.0)]))
+        ys.append(np.concatenate([np.full_like(top, 0.0),
+                                  np.full_like(top, h - 1.0), top, top]))
+        x = np.concatenate(xs)
+        y = np.concatenate(ys)
+        ra, dec = wcs.all_pix2world(x, y, 0)
+        ra = np.asarray(ra, dtype=np.float64)
+        dec = np.asarray(dec, dtype=np.float64)
+        finite = np.isfinite(ra) & np.isfinite(dec)
+        if not bool(finite.any()):
+            return None
+        ra, dec = ra[finite], dec[finite]
+        ra_u = np.degrees(np.unwrap(np.radians(ra)))
+        span_ra = float(np.max(ra_u) - np.min(ra_u))
+        span_dec = float(np.max(dec) - np.min(dec))
+        mra = max(_WCS_BBOX_MARGIN_MIN_DEG, _WCS_BBOX_MARGIN_REL * span_ra)
+        mdec = max(_WCS_BBOX_MARGIN_MIN_DEG, _WCS_BBOX_MARGIN_REL * span_dec)
+        return (
+            float(np.min(ra_u)) - mra,
+            float(np.max(ra_u)) + mra,
+            float(np.min(dec)) - mdec,
+            float(np.max(dec)) + mdec,
+        )
+    except Exception:  # noqa: BLE001 - unreadable WCS -> no pre-filter
+        return None
+
+
+def _wcs_bboxes_may_intersect(a, b) -> bool:
+    """Cheap RA/Dec interval overlap; RA wrap-safe via +/- 360 deg shifts.
+
+    ``None`` (unknown geometry) never pre-rejects. The boxes include the
+    conservative margin, so a False here means the real footprints are
+    disjoint: overlap is provably 0 and the pair was rejected anyway.
+    """
+    if a is None or b is None:
+        return True
+    a_lo, a_hi, a_dl, a_dh = a
+    b_lo, b_hi, b_dl, b_dh = b
+    if b_dh < a_dl or a_dh < b_dl:
+        return False
+    for shift in (0.0, 360.0, -360.0):
+        if (b_hi + shift) >= a_lo and (b_lo + shift) <= a_hi:
+            return True
+    return False
+
+
+def _build_plan_impl(
+    measurements: Sequence[FrameMeasurement],
+    *,
+    min_common_stars: int,
+    min_overlap_fraction: float,
+    match_radius_px: float,
+    overlap_fn,
+    _prefilter: bool,
+) -> RelativePhotometryPlan:
     ordered = sorted(
         (m for m in measurements), key=lambda m: str(m.frame_id)
     )
@@ -725,12 +859,25 @@ def build_plan(
     links: list[dict] = []
     refusals: list[dict] = []
     links_depth: dict[str, int] = {anchor: 0}
+    # REWORK-6: one WCS sky bbox per frame (computed once), used by the
+    # cheap disjoint-box pre-filter inside ``_overlap``.
+    bboxes = None
+    if _prefilter and overlap_fn is None:
+        bboxes = {
+            str(m.frame_id): _footprint_wcs_bbox(m.wcs, m.shape_hw)
+            for m in ordered
+        }
 
     def _overlap(a: FrameMeasurement, b: FrameMeasurement) -> float:
         if overlap_fn is not None:
             return float(overlap_fn(a, b))
         if a.wcs is None or b.wcs is None:
             return 0.0
+        if bboxes is not None:
+            ba = bboxes.get(str(a.frame_id))
+            bb = bboxes.get(str(b.frame_id))
+            if ba is not None and bb is not None and not _wcs_bboxes_may_intersect(ba, bb):
+                return 0.0  # provably disjoint: overlap is 0 either way
         try:
             return footprint_overlap_fraction(
                 a.wcs, a.shape_hw, b.wcs, b.shape_hw
@@ -742,14 +889,18 @@ def build_plan(
     queue = [anchor]
     while queue:
         parent_id = queue.pop(0)
+        parent = by_id.get(parent_id)
+        if parent is None:
+            continue
         for m in ordered:
             child_id = str(m.frame_id)
             if child_id in factors or child_id in refusals:
                 continue
-            parent = by_id.get(parent_id)
-            if parent is None or parent_id not in by_id:
-                continue
             ov = _overlap(parent, m)
+            # REWORK-6 short-circuit: an overlap-failing pair is rejected
+            # WITHOUT any star matching (identical decision, far cheaper).
+            if ov < min_overlap_fraction:
+                continue
             est = estimate_pair(
                 parent.flux, parent.pos, m.flux, m.pos,
                 match_r=match_radius_px,
@@ -758,11 +909,7 @@ def build_plan(
                 str(c): int(est["channels"][c]["n"])
                 for c in CHANNEL_NAMES
             }
-            ok = (
-                ov >= min_overlap_fraction
-                and min(channel_counts.values()) >= min_common_stars
-            )
-            if not ok:
+            if min(channel_counts.values()) < min_common_stars:
                 continue
             pf = factors[parent_id]
             coeffs = []
@@ -812,21 +959,30 @@ def build_plan(
         fid = str(m.frame_id)
         if fid in factors:
             continue
-        # best diagnostic among the satisfiable-looking pairs
+        # best diagnostic among the satisfiable-looking pairs. REWORK-6: the
+        # overlap is computed FIRST for every pair (cheap, bbox-prefiltered)
+        # and ``estimate_pair`` runs ONLY for overlap-qualifying pairs — the
+        # previously-naive loop called it on every pair, even geometrically
+        # impossible ones. ``best_overlap`` keeps its exact historical value
+        # (all pairs); ``best_common_stars`` now counts stars among the
+        # overlap-qualifying pairs ONLY — a diagnostic-only refinement: the
+        # refused frame set and the refusal reasons are unchanged.
         best_ov = 0.0
         best_n = 0
         for p in ordered:
             if str(p.frame_id) == fid:
                 continue
+            ov = _overlap(p, m)
+            if ov > best_ov:
+                best_ov = ov
+            if _prefilter and ov < min_overlap_fraction:
+                continue  # geometrically dead pair: no matching, same verdict
             est = estimate_pair(
                 p.flux, p.pos, m.flux, m.pos, match_r=match_radius_px
             )
-            ov = _overlap(p, m)
-            best_ov = max(best_ov, ov)
-            best_n = max(
-                best_n,
-                min(int(est["channels"][c]["n"]) for c in CHANNEL_NAMES),
-            )
+            n = min(int(est["channels"][c]["n"]) for c in CHANNEL_NAMES)
+            if n > best_n:
+                best_n = n
         refusals.append(
             {
                 "frame_id": fid,

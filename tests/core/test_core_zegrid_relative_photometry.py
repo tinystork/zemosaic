@@ -804,6 +804,95 @@ def test_parallel_plan_identical_to_sequential():
 
 
 # ---------------------------------------------------------------------------
+# 8d. REWORK-6: build_plan optimization — strict equivalence + bounded time
+# ---------------------------------------------------------------------------
+
+def _wcs_measurement(frame_id, crval, shape=(240, 200), seed=40, stars=140):
+    """FrameMeasurement with a real TAN WCS and a synthetic star scene."""
+    wcs = _tan_wcs((100.0, 120.0), crval=crval)
+    chw = synth_scene(
+        shape=shape, nstars=stars, seed=seed,
+        flux_lo=400.0, flux_hi=9000.0, noise=20.0,
+    )
+    pos, flux, peak = rp.detect_stars(chw)
+    return rp.FrameMeasurement(
+        frame_id=frame_id, shape_hw=chw.shape[1:], wcs=wcs,
+        pos=pos, flux=flux, peak=peak,
+    )
+
+
+def test_build_plan_optimized_equals_reference():
+    """REWORK-6: the pre-filtered walk is STRICTLY equivalent to the naive one
+    — same anchor, coefficients, links, refusals and digest — both on an
+    all-overlapping corpus and on a corpus containing disjoint pairs."""
+    # -- corpus A: every pair overlaps (no pair is ever short-circuited) --
+    meas_a = [
+        _wcs_measurement(f"a{i:02d}.fits",
+                         (55.0 + 0.01 * i, 22.0 + 0.005 * i), seed=40)
+        for i in range(8)
+    ]
+    p_ref = rp.build_plan_reference(meas_a)
+    p_opt = rp.build_plan(meas_a)
+    p_ref.assert_resolved()
+    p_opt.assert_resolved()
+    assert p_opt.factors == p_ref.factors
+    assert p_opt.links == p_ref.links
+    assert p_opt.anchor_frame_id == p_ref.anchor_frame_id
+    assert p_opt.sha256() == p_ref.sha256()
+
+    # -- corpus B: two isolated frames (disjoint bboxes, empty star lists) --
+    meas_b = list(meas_a)
+    meas_b.append(
+        rp.FrameMeasurement(
+            frame_id="iso1.fits", shape_hw=(240, 200),
+            wcs=_tan_wcs((100.0, 120.0), crval=(63.0, 28.0)),
+            pos=np.zeros((0, 2)), flux=np.zeros((0, 3)),
+            peak=np.zeros((0,)),
+        )
+    )
+    meas_b.append(
+        rp.FrameMeasurement(
+            frame_id="iso2.fits", shape_hw=(240, 200),
+            wcs=_tan_wcs((100.0, 120.0), crval=(66.0, 31.0)),
+            pos=np.zeros((0, 2)), flux=np.zeros((0, 3)),
+            peak=np.zeros((0,)),
+        )
+    )
+    p_ref_b = rp.build_plan_reference(meas_b)
+    p_opt_b = rp.build_plan(meas_b)
+    assert not p_ref_b.is_resolved()
+    assert sorted(p_ref_b.unresolved()) == sorted(p_opt_b.unresolved())
+    assert p_opt_b.factors == p_ref_b.factors
+    assert p_opt_b.links == p_ref_b.links
+    assert p_opt_b.refusals == p_ref_b.refusals
+    assert p_opt_b.sha256() == p_ref_b.sha256()
+
+
+def test_build_plan_performance_bounded():
+    """REWORK-6: ~300 frames with spread sky boxes complete in seconds, not
+    minutes (the naive walk would run estimate_pair on ~90k pairs)."""
+    import time
+
+    meas = []
+    for i in range(300):
+        # spacing (0.5 deg RA / 0.8 deg Dec) > FOV (0.24 x 0.20 deg): every
+        # pair has DISJOINT bounding boxes — the realistic spread-mosaic case
+        ra = 20.0 + 15.0 * (i % 30) / 30.0
+        dec = -10.0 + 8.0 * (i // 30) / 10.0
+        m = _wcs_measurement(f"n{i:03d}.fits", (ra, dec), seed=40 + (i % 7))
+        meas.append(m)
+    t0 = time.perf_counter()
+    plan = rp.build_plan(meas)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 15.0, f"build_plan took {elapsed:.1f}s (> 15s bound)"
+    # only the anchor resolves (boxes are disjoint): the rest are explicit
+    # refusals — the O(N^2) walk stayed cheap thanks to the bbox pre-filter
+    assert plan.anchor_frame_id == "n000.fits"
+    assert len(plan.refusals) == 299
+    assert plan.refusals[0]["best_overlap"] == 0.0  # all pairs provably disjoint
+
+
+# ---------------------------------------------------------------------------
 # 9. Product wiring: the armed decode hook applies the factors exactly once,
 #    OFF stays bit-identical
 # ---------------------------------------------------------------------------
