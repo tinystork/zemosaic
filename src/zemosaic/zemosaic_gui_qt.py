@@ -638,6 +638,83 @@ class _WorkerQueueListener(QObject):
             self.finished.emit()
 
 
+def _snapshot_process_descendants(pid: int | None) -> list[Any]:
+    """Best-effort recursive snapshot of ``pid``'s child processes (fail-open)."""
+    if pid is None:
+        return []
+    try:
+        pid_int = int(pid)
+    except Exception:
+        return []
+    if pid_int <= 0:
+        return []
+    try:
+        import psutil
+
+        return list(psutil.Process(pid_int).children(recursive=True))
+    except Exception:
+        return []
+
+
+def _terminate_process_tree(
+    pid: int | None,
+    *,
+    wait_s: float = 0.5,
+    descendants: Sequence[Any] | None = None,
+) -> None:
+    """REWORK-9: best-effort bounded cleanup of ``pid``'s descendant tree.
+
+    Accepts a pre-captured ``descendants`` snapshot (essential on Windows where
+    ``TerminateProcess`` hides children immediately) merged with any remaining
+    recursive children of ``pid``. Terminates, waits up to ``wait_s`` via
+    ``psutil.wait_procs``, then kills survivors. Never raises.
+    """
+    try:
+        import psutil
+    except Exception:
+        return
+    combined: list[Any] = []
+    seen_pids: set[int] = set()
+    try:
+        self_pid = int(pid) if pid is not None else None
+    except Exception:
+        self_pid = None
+    for candidate in list(descendants or ()) + _snapshot_process_descendants(pid):
+        try:
+            cpid = int(candidate.pid)
+        except Exception:
+            continue
+        if (self_pid is not None and cpid == self_pid) or cpid in seen_pids:
+            continue
+        seen_pids.add(cpid)
+        combined.append(candidate)
+    if not combined:
+        return
+    for child in combined:
+        try:
+            if child.is_running():
+                child.terminate()
+        except Exception:
+            pass
+    try:
+        _gone, alive = psutil.wait_procs(
+            combined, timeout=max(0.0, float(wait_s))
+        )
+    except Exception:
+        alive = list(combined)
+    for child in alive:
+        try:
+            if child.is_running():
+                child.kill()
+        except Exception:
+            pass
+    if alive:
+        try:
+            psutil.wait_procs(alive, timeout=0.5)
+        except Exception:
+            pass
+
+
 class ZeMosaicQtWorker(QObject):
     """Manage the background ZeMosaic worker process using a queue listener thread."""
 
@@ -898,19 +975,61 @@ class ZeMosaicQtWorker(QObject):
         proc = self._process
         if proc and proc.is_alive():
             try:
+                raw_pid = getattr(proc, "pid", None)
+                pid = int(raw_pid) if raw_pid else None
+            except Exception:
+                pid = None
+            try:
                 if graceful:
+                    # On Windows SIGTERM == TerminateProcess, so snapshot
+                    # descendants BEFORE signalling the parent.
+                    win_descendants = (
+                        _snapshot_process_descendants(pid)
+                        if (pid is not None and os.name == "nt")
+                        else []
+                    )
                     try:
-                        if hasattr(proc, "pid") and proc.pid:
-                            os.kill(int(proc.pid), signal.SIGTERM)
+                        if pid is not None:
+                            os.kill(pid, signal.SIGTERM)
+                        else:
+                            proc.terminate()
                     except Exception:
                         proc.terminate()
                     proc.join(timeout=max(0.5, float(wait_timeout)))
                     if proc.is_alive():
+                        descendants = _snapshot_process_descendants(pid)
+                        if win_descendants:
+                            descendants = win_descendants + descendants
                         proc.terminate()
                         proc.join(timeout=0.5)
+                        if proc.is_alive():
+                            try:
+                                proc.kill()
+                                proc.join(timeout=0.5)
+                            except Exception:
+                                pass
+                        if pid is not None:
+                            _terminate_process_tree(
+                                pid, wait_s=0.5, descendants=descendants
+                            )
+                    elif os.name == "nt" and pid is not None and win_descendants:
+                        _terminate_process_tree(
+                            pid, wait_s=0.5, descendants=win_descendants
+                        )
                 else:
+                    descendants = _snapshot_process_descendants(pid)
                     proc.terminate()
                     proc.join(timeout=0.5)
+                    if proc.is_alive():
+                        try:
+                            proc.kill()
+                            proc.join(timeout=0.5)
+                        except Exception:
+                            pass
+                    if pid is not None:
+                        _terminate_process_tree(
+                            pid, wait_s=0.5, descendants=descendants
+                        )
             except Exception:
                 pass
         # Finalization happens once the listener thread finishes and emits its signal.

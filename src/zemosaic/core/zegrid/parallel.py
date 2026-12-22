@@ -34,6 +34,7 @@ import os
 import queue
 import threading
 import time
+from collections.abc import Mapping
 
 # ZM-ZEGRID-R41: pure host-RAM contract + phase-accounting math. Imported as a
 # submodule (no psutil, no product mode) so the opt-in planner branch below can
@@ -1690,7 +1691,9 @@ def pmap_reserved(
             pool = Executor(max_workers=cap)
         else:
             _pool_kwargs = dict(
-                max_workers=cap, initializer=initializer, initargs=tuple(initargs)
+                max_workers=cap,
+                initializer=_pmap_process_worker_init,
+                initargs=(int(os.getpid()), initializer, tuple(initargs)),
             )
             if mp_context is not None:
                 # ZM-PHOTO-2B (M2): the GPU owner needs a spawn pool so the
@@ -1912,6 +1915,7 @@ def pmap_reserved(
                     time.perf_counter() - started_at
                 )
 
+    _interrupted = False
     try:
         while pending or running:
             progressed = True
@@ -2103,6 +2107,20 @@ def pmap_reserved(
         # A consumer failure keeps its ORIGINAL type for the caller (e.g. a
         # StoreCommitNotDurable). It was already fatal and never replays work.
         raise _consume_exc.original
+    except (KeyboardInterrupt, SystemExit) as _int_exc:
+        # REWORK-9: abort child processes boundedly on interrupt without
+        # triggering serial fallback or a blocking wait=True shutdown.
+        _interrupted = True
+        _fatal(_int_exc, stage="interrupt")
+        _abort_pool_on_interrupt(pool)
+        if meta is not None:
+            meta["pool_shutdown"] = {
+                "wait": False,
+                "cancel_futures": True,
+                "aborted_on_interrupt": True,
+                "completed": True,
+            }
+        raise
     except BaseException as _fatal_exc:  # noqa: BLE001 - report before the drain
         _fatal(_fatal_exc, stage="worker")
         raise
@@ -2110,10 +2128,11 @@ def pmap_reserved(
         # SINGLE shutdown owner: pending (never started) tasks are cancelled;
         # tasks the executor already STARTED were drained AND consumed above
         # (exactly once), so no committable cell is held behind the drain.
-        try:
-            pool.shutdown(wait=True, cancel_futures=True)
-        except Exception:  # noqa: BLE001 - shutdown is best-effort
-            pass
+        if not _interrupted:
+            try:
+                pool.shutdown(wait=True, cancel_futures=True)
+            except Exception:  # noqa: BLE001 - shutdown is best-effort
+                pass
     _finish(meta, total)
     return out
 
@@ -2157,6 +2176,91 @@ def _parent_is_daemonic() -> bool:
         return bool(multiprocessing.current_process().daemon)
     except Exception:  # pragma: no cover - defensive, never mis-classify as daemon
         return False
+
+
+def _pmap_process_worker_init(
+    parent_pid: int, user_init=None, user_initargs=()
+) -> None:
+    """Picklable child initializer for ``ProcessPoolExecutor`` pools.
+
+    Installs :func:`zemosaic.zemosaic_process_guard.install_parent_watchdog`
+    (best-effort / fail-open) so a worker child never outlives an abrupt
+    parent crash/kill, then invokes ``user_init(*user_initargs)`` if supplied.
+    """
+    try:
+        from zemosaic.zemosaic_process_guard import install_parent_watchdog
+
+        install_parent_watchdog(parent_pid=int(parent_pid), poll_interval=0.5)
+    except Exception:  # noqa: BLE001 - fail-open, standalone-safe
+        pass
+    if user_init is not None:
+        user_init(*tuple(user_initargs))
+
+
+def _abort_pool_on_interrupt(pool, *, terminate_timeout_s: float = 0.5) -> None:
+    """Bounded teardown of an executor on ``KeyboardInterrupt``/``SystemExit``.
+
+    Snapshots ``pool._processes`` BEFORE calling ``pool.shutdown(wait=False,
+    cancel_futures=True)`` (which clears ``_processes`` in stdlib Python 3.13),
+    terminates live worker children, waits up to ``terminate_timeout_s`` total,
+    and kills any survivors. Never raises and never blocks indefinitely.
+    """
+    procs = []
+    try:
+        raw_procs = getattr(pool, "_processes", None)
+        if isinstance(raw_procs, Mapping):
+            procs = [p for p in list(raw_procs.values()) if p is not None]
+        elif raw_procs is not None:
+            try:
+                procs = [p for p in list(raw_procs) if p is not None]
+            except TypeError:
+                procs = []
+    except Exception:  # noqa: BLE001 - defensive
+        procs = []
+
+    try:
+        pool.shutdown(wait=False, cancel_futures=True)
+    except TypeError:  # pragma: no cover - older Python without cancel_futures
+        try:
+            pool.shutdown(wait=False)
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+
+    for proc in procs:
+        try:
+            if proc.is_alive():
+                proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+
+    deadline = time.monotonic() + max(0.0, float(terminate_timeout_s))
+    for proc in procs:
+        try:
+            if not proc.is_alive():
+                continue
+            proc.join(timeout=max(0.0, deadline - time.monotonic()))
+        except Exception:  # noqa: BLE001
+            pass
+
+    survivors = []
+    for proc in procs:
+        try:
+            if proc.is_alive():
+                survivors.append(proc)
+        except Exception:  # noqa: BLE001
+            pass
+    for proc in survivors:
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+    for proc in survivors:
+        try:
+            proc.join(timeout=0.5)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class _HeartbeatMonitor:
@@ -2580,6 +2684,7 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
         progress = {"collected": 0}
         last_call = None
         futures = []
+        future_to_index: dict = {}
         # Explicit, fail-closed consumption policy. Enabled while the store is
         # healthy; switched OFF for good after a consumer (durable-commit)
         # failure, because the store contract refuses every later intake anyway
@@ -2677,6 +2782,7 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
             """
             index = int(index)
             recorded.add(index)
+            future_to_index.pop(future, None)
             # ZM-CELL-LIVE-COMMIT R1 (payload lifetime): the Future OWNS its
             # result (``Future._result``). ``futures`` is the list this map keeps
             # for the whole batch, so the slot MUST stop pinning a collected
@@ -2748,8 +2854,11 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
         def _cancel_pending():
             """Cancel ONLY futures that truly never started (never a replay)."""
             cancelled = []
-            for _index, pending_future in enumerate(futures):
+            for _index, pending_future in sorted(
+                (idx, fut) for fut, idx in list(future_to_index.items())
+            ):
                 if pending_future is None or _index in recorded:
+                    future_to_index.pop(pending_future, None)
                     continue
                 try:
                     if pending_future.done():
@@ -2757,6 +2866,7 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
                     if pending_future.cancel():
                         recorded.add(int(_index))
                         futures[_index] = None
+                        future_to_index.pop(pending_future, None)
                         cancelled.append(int(_index))
                         _state(
                             {
@@ -2786,32 +2896,25 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
                 meta["drain"]["started"] = True
             started_at = time.perf_counter()
             try:
-                while True:
-                    pending_indices = [
-                        i
-                        for i, fut in enumerate(futures)
-                        if fut is not None and i not in recorded
-                    ]
-                    if not pending_indices:
-                        return
+                while future_to_index:
                     timeout = None
                     if heartbeat is not None:
                         timeout = max(
                             0.0, interval_s - (time.monotonic() - last_call)
                         )
                     done, _ = concurrent.futures.wait(
-                        [futures[i] for i in pending_indices],
+                        list(future_to_index.keys()),
                         timeout=timeout,
                         return_when=concurrent.futures.FIRST_COMPLETED,
                     )
-                    for index in sorted(
-                        i
-                        for i in pending_indices
-                        if futures[i] is not None and futures[i] in done
-                    ):
-                        outcome = _collect(
-                            index, futures[index], during_drain=True
-                        )
+                    done_indices = sorted(
+                        future_to_index[f] for f in done if f in future_to_index
+                    )
+                    for index in done_indices:
+                        fut = futures[index]
+                        if fut is None:
+                            continue
+                        outcome = _collect(index, fut, during_drain=True)
                         if outcome is None:
                             if consume is not None:
                                 progress["collected"] += 1
@@ -2829,6 +2932,7 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
                     # R1: never keep a just-collected Future (and its payload)
                     # alive across the next wait on a slow peer.
                     done = None
+                    fut = None
                     if heartbeat is not None:
                         now = time.monotonic()
                         if now - last_call >= interval_s:
@@ -2945,10 +3049,12 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
         submit_failure = None
         for _i, _task in enumerate(tasks):
             try:
-                futures[_i] = pool.submit(worker, _task)
+                _fut = pool.submit(worker, _task)
             except Exception as exc:  # noqa: BLE001 - partial submission
                 submit_failure = (int(_i), exc)
                 break
+            futures[_i] = _fut
+            future_to_index[_fut] = int(_i)
             _state(
                 {
                     "event": "submitted",
@@ -2981,8 +3087,12 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
                     return_when=concurrent.futures.FIRST_COMPLETED,
                 )
             failure = None
-            for index, future in enumerate(futures):
-                if index in recorded or future is None or future not in done:
+            done_indices = sorted(
+                future_to_index[f] for f in done if f in future_to_index
+            )
+            for index in done_indices:
+                future = futures[index]
+                if index in recorded or future is None:
                     continue
                 outcome = _collect(index, future)
                 if outcome is not None:
@@ -3013,14 +3123,17 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
                 now = time.monotonic()
                 if now - last_call >= interval_s:
                     _call_heartbeat(now)
-        for index, future in enumerate(futures):
+        for index in sorted(future_to_index.values()):
+            future = futures[index]
             if index not in recorded and future is not None:
                 outcome = _collect(index, future)
+                future = None
                 if outcome is not None:
                     _raise_collect_failure((index, outcome), tasks)
                 progress["collected"] += 1
                 if consume is not None:
                     _report(min(total, progress["collected"]))
+        future = None
         if consume is None:
             while reported < total and reported in recorded:
                 reported += 1
@@ -3038,8 +3151,8 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
         else:
             _pool_kwargs = dict(
                 max_workers=workers,
-                initializer=initializer,
-                initargs=tuple(initargs),
+                initializer=_pmap_process_worker_init,
+                initargs=(int(os.getpid()), initializer, tuple(initargs)),
             )
             if mp_context is not None:
                 _pool_kwargs["mp_context"] = mp_context
@@ -3143,6 +3256,21 @@ def pmap(worker, tasks, workers: int, progress_callback=None, initializer=None, 
         raise ParallelPoolError(
             f"executor failed after dispatch ({type(exc).__name__}: {exc})"
         ) from exc
+    except BaseException as exc:
+        # REWORK-9: KeyboardInterrupt / SystemExit / GeneratorExit — abort child
+        # processes boundedly (never block wait=True, never replay serially).
+        _fatal(exc, stage="interrupt")
+        _abort_pool_on_interrupt(pool)
+        if meta is not None:
+            meta["fallback"] = False
+            meta["fallback_reason"] = f"{type(exc).__name__}: {exc}"
+            meta["pool_shutdown"] = {
+                "wait": False,
+                "cancel_futures": True,
+                "aborted_on_interrupt": True,
+                "completed": True,
+            }
+        raise
     else:
         _shutdown_pool(wait=True)
         _finish(meta, t0, total)
