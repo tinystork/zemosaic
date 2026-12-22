@@ -539,6 +539,87 @@ def test_gui_relative_photometry_checkbox(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# 8b. REWORK-3: measure_frames / _relative_photometry_plan_for_run emit
+#     per-frame progress (the GUI never goes silent during estimation)
+# ---------------------------------------------------------------------------
+
+def test_measure_frames_emits_progress_per_frame():
+    from zemosaic.core.zegrid import geometry as zg
+
+    rng = np.random.default_rng(4)
+    calls: list = []
+
+    def decode_fn(desc):
+        return (900.0 + rng.normal(0.0, 25.0, (64, 64, 3))).astype(np.float32)
+
+    descs = [
+        zg.FrameDescriptor(
+            frame_id=zg.FrameId("f0.fits"), source_path="",
+            shape_hw=(64, 64), wcs_header="", header_sha256="",
+            instrument="",
+        ),
+        zg.FrameDescriptor(
+            frame_id=zg.FrameId("f1.fits"), source_path="",
+            shape_hw=(64, 64), wcs_header="", header_sha256="",
+            instrument="",
+        ),
+    ]
+    measurements, failures = rp.measure_frames(
+        descs, decode_fn,
+        progress_callback=lambda *a: calls.append(a),
+    )
+    assert len(measurements) == 2 and not failures
+    # one call per frame, engine call shape (message, None, level-upper)
+    assert len(calls) == 2
+    msg0 = calls[0][0]
+    assert msg0.startswith("[ZEGRID] ZeGrid: estimating relative photometric ")
+    assert "frame 1/2" in msg0
+    assert calls[0][1] is None
+    assert calls[0][2] == "INFO"
+    assert "frame 2/2" in calls[1][0]
+
+
+def test_plan_for_run_transmits_progress_callback(tmp_path):
+    """The product wiring passes the real progress_callback into the estimate
+    and journals the phase start (the setup phase is never silent again)."""
+    import astropy.io.fits as pyfits
+
+    from zemosaic import zemosaic_zegrid_mode as zz
+    from zemosaic.core.zegrid import geometry as zg
+
+    rng = np.random.default_rng(5)
+    calls: list = []
+    rec = lambda *a: calls.append(a)  # progress_callback AND log_line recorder
+    descs = []
+    for name in ("g0.fits", "g1.fits"):
+        arr = (900.0 + rng.normal(0.0, 20.0, (96, 128))).astype(np.float32)
+        path = tmp_path / name
+        pyfits.writeto(path, arr, overwrite=True)
+        descs.append(
+            zg.FrameDescriptor(
+                frame_id=zg.FrameId(name), source_path=str(path),
+                shape_hw=(96, 128), wcs_header="", header_sha256="",
+                instrument="",
+            )
+        )
+    # pure-noise frames carry too few stars -> explicit under-constrained
+    # refusal is expected; the progress must be emitted BEFORE it
+    with pytest.raises(RuntimeError, match="refused before the gauge"):
+        zz._relative_photometry_plan_for_run(
+            descs, resumed=False, resume_identity=None,
+            progress_callback=rec, log_line=rec,
+        )
+    assert len(calls) >= 3  # 2 progress + >=1 journal line
+    progress = [c for c in calls if len(c) == 3 and c[2] == "INFO"]
+    assert len(progress) == 2
+    assert "frame 1/2" in progress[0][0]
+    assert "frame 2/2" in progress[1][0]
+    journaled = [c[0] for c in calls if "estimating relative photometric "
+                 "normalization on 2 frame(s)" in c[0]]
+    assert journaled, "the phase start must be journaled"
+
+
+# ---------------------------------------------------------------------------
 # 9. Product wiring: the armed decode hook applies the factors exactly once,
 #    OFF stays bit-identical
 # ---------------------------------------------------------------------------

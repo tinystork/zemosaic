@@ -848,11 +848,30 @@ def measure_frames(descs, decode_fn,
     ``(measurements, failures)`` where ``failures`` is a list of
     ``{frame_id, reason}`` for frames whose WCS/pixels could not be measured;
     failures become refusals in the plan.
+
+    ``progress_callback`` (REWORK-3): when provided, one call is emitted per
+    decoded frame with the EXACT engine call shape ``(message, None, level)``
+    used by ``zemosaic_zegrid_mode._emit`` (message tagged ``[ZEGRID]``, level
+    an uppercase string). This keeps the GUI progress bar alive during the
+    extra decode pass on large corpora (5019 frames on the real corpus) — the
+    estimation phase is never silent again. A failing callback is swallowed
+    exactly like the engine does (progress must never fail the run).
     """
     measurements: list[FrameMeasurement] = []
     failures: list[dict] = []
-    for d in descs:
+    total = len(descs)
+    for index, d in enumerate(descs):
         fid = str(d.frame_id.logical_path)
+        if progress_callback is not None:
+            try:
+                progress_callback(
+                    f"[ZEGRID] ZeGrid: estimating relative photometric "
+                    f"normalization — frame {index + 1}/{total} ({fid})",
+                    None,
+                    "INFO",
+                )
+            except Exception:  # noqa: BLE001 - progress never fatal
+                pass
         try:
             hwc = np.asarray(decode_fn(d), dtype=np.float32)
             pos, flux, peak = detect_stars(hwc)

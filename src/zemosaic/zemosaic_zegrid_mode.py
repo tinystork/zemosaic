@@ -25132,8 +25132,17 @@ def _relative_photometry_plan_for_run(
             "refused by the strict identity comparison)"
         )
         return plan
+    # REWORK-3: the GUI must stay alive during the extra decode pass — the
+    # start is journaled and measure_frames emits one progress call per frame
+    # through the SAME progress_callback the setup phase uses.
+    log_line(
+        "ZeGrid: estimating relative photometric normalization on "
+        f"{len(descs)} frame(s) (one extra decode per frame; the legacy "
+        "mixed-scale refusal is replaced by the photometric constraints)"
+    )
     measurements, failures = zrelph.measure_frames(
-        descs, lambda d: _decode_frame_hwc(d, None)
+        descs, lambda d: _decode_frame_hwc(d, None),
+        progress_callback=progress_callback,
     )
     if failures:
         raise RuntimeError(
