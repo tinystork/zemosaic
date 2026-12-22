@@ -103,6 +103,12 @@ MAX_STARS = 250
 STAR_MARGIN_PX = 15
 #: Decimal places kept on the coefficients (deterministic identity values).
 COEFF_DECIMALS = 6
+#: Maximum number of unresolved frames that receive an exhaustive pairwise
+#: refusal diagnostic (best_overlap / best_common_stars); beyond this cap,
+#: remaining unresolved frames are still explicitly refused (fail-closed) with
+#: a bounded summary note. Applies identically to build_plan and
+#: build_plan_reference.
+_MAX_DETAILED_REFUSALS = 64
 #: Aperture photometry radii, as qualified in the prototype.
 APERTURE_R = 5.0
 APERTURE_SKY_R = 10.0
@@ -370,40 +376,114 @@ def full_overlap(a: FrameMeasurement, b: FrameMeasurement) -> float:
     return 1.0
 
 
-def estimate_pair(flux_a, pos_a, flux_b, pos_b,
-                  match_r: float = MATCH_RADIUS_PX) -> dict:
-    """Estimate B relative to A: per-channel ratio ``B/A`` and its inverse.
+def _sky_unit_vectors_from_radec(ra_deg: np.ndarray,
+                                 dec_deg: np.ndarray) -> np.ndarray:
+    """Convert 1-D arrays of (RA, Dec) in degrees to ``(N, 3)`` unit vectors."""
+    ra_r = np.radians(np.asarray(ra_deg, dtype=np.float64))
+    dec_r = np.radians(np.asarray(dec_deg, dtype=np.float64))
+    cos_d = np.cos(dec_r)
+    return np.column_stack((
+        cos_d * np.cos(ra_r),
+        cos_d * np.sin(ra_r),
+        np.sin(dec_r),
+    ))
 
-    Returns a dict with:
-      * ``n_unique`` — number of UNIQUE common star pairs (bijective matching,
-        REWORK-1 M1: several detections of the same star never over-count);
-      * ``n_match`` — the same value (alias for backward clarity);
-      * ``channels`` — per channel ``c``:
-        ``n`` (UNIQUE common stars with positive flux in BOTH frames),
-        ``median_ratio_b_over_a``, ``coeff_to_apply_to_child`` (the median of
-        ``A/B``, i.e. the factor that brings B to A's scale),
-        ``mad_ratio`` (robust dispersion of the ratio).
-    ``None`` replaces the median when a channel has no usable star.
+
+def match_sky_indices(sky_u_a: np.ndarray, sky_u_b: np.ndarray,
+                      match_rad: float):
+    """BIJECTIVE nearest-neighbour cross-match on the 3-D celestial unit sphere.
+
+    Uses squared chord distance ``d2 = ||u_b - u_a||^2 <= (2*sin(match_rad/2))^2``
+    (exact geodesic equivalence, invariant to rotations, RA=0/360 wrap, and
+    celestial poles). Greedy ascending-distance acceptance guarantees strict
+    1-to-1 injectivity (A->B and B->A), with deterministic tie-breaking by
+    ``(idx_a, idx_b)`` identical to :func:`match_indices`.
+
+    Returns ``(n_unique, idx_a, idx_b)``.
     """
-    n_match, idx_a, idx_b = match_indices(pos_a, pos_b, match_r)
+    ua = np.asarray(sky_u_a, dtype=np.float64)
+    ub = np.asarray(sky_u_b, dtype=np.float64)
+    n_a = int(ua.shape[0]) if ua.ndim == 2 else 0
+    n_b = int(ub.shape[0]) if ub.ndim == 2 else 0
+    if (
+        n_a == 0
+        or n_b == 0
+        or not math.isfinite(float(match_rad))
+        or float(match_rad) < 0.0
+    ):
+        return 0, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    ang = min(math.pi, float(match_rad))
+    chord = 2.0 * math.sin(0.5 * ang)
+    chord2_max = chord * chord
+    diff = ub[:, None, :] - ua[None, :, :]
+    d2 = (
+        diff[:, :, 0] * diff[:, :, 0]
+        + diff[:, :, 1] * diff[:, :, 1]
+        + diff[:, :, 2] * diff[:, :, 2]
+    )
+    hit = d2 <= chord2_max
+    if not bool(hit.any()):
+        return 0, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    idx_b_row, idx_a_col = np.nonzero(hit)
+    dist = d2[idx_b_row, idx_a_col]
+    order = np.lexsort((idx_a_col, idx_b_row, dist))
+    taken_a = np.zeros(n_a, dtype=bool)
+    taken_b = np.zeros(n_b, dtype=bool)
+    out_a: list[int] = []
+    out_b: list[int] = []
+    for k in order:
+        a = int(idx_a_col[k])
+        b = int(idx_b_row[k])
+        if taken_a[a] or taken_b[b]:
+            continue
+        taken_a[a] = True
+        taken_b[b] = True
+        out_a.append(a)
+        out_b.append(b)
+    return (
+        len(out_a),
+        np.asarray(out_a, dtype=np.int64),
+        np.asarray(out_b, dtype=np.int64),
+    )
+
+
+def _estimate_from_matched_flux(flux_a, flux_b, idx_a, idx_b,
+                                *, min_n_required: int = 0) -> dict:
+    """Shared per-channel flux-ratio / MAD / median estimator on matched pairs.
+
+    ``min_n_required`` (optional fast-reject): when > 0, skips computing the
+    9 ``np.median`` / MAD reductions whenever any channel has fewer than
+    ``min_n_required`` positive-flux pairs (the pair is rejected by BFS).
+    """
+    n_match = int(len(idx_a))
     out = {
-        "n_match": int(n_match),
-        "n_unique": int(n_match),
+        "n_match": n_match,
+        "n_unique": n_match,
         "channels": {},
     }
-    if n_match == 0:
+    if n_match == 0 or (min_n_required > 0 and n_match < min_n_required):
         for c in range(3):
             out["channels"][CHANNEL_NAMES[c]] = {
-                "n": 0,
+                "n": 0 if n_match == 0 else n_match,
                 "median_ratio_b_over_a": None,
                 "coeff_to_apply_to_child": None,
                 "mad_ratio": None,
             }
         return out
-    fa = flux_a[idx_a]
-    fb = flux_b[idx_b]
+    fa = np.asarray(flux_a, dtype=np.float64)[idx_a]
+    fb = np.asarray(flux_b, dtype=np.float64)[idx_b]
+    pos_all = (fa > 0.0) & (fb > 0.0)
+    if min_n_required > 0 and int(pos_all.sum(axis=0).min()) < min_n_required:
+        for c in range(3):
+            out["channels"][CHANNEL_NAMES[c]] = {
+                "n": int(pos_all[:, c].sum()),
+                "median_ratio_b_over_a": None,
+                "coeff_to_apply_to_child": None,
+                "mad_ratio": None,
+            }
+        return out
     for c in range(3):
-        posmask = (fa[:, c] > 0.0) & (fb[:, c] > 0.0)
+        posmask = pos_all[:, c]
         r = fb[posmask, c] / fa[posmask, c]
         q = fa[posmask, c] / fb[posmask, c]
         n = int(r.size)
@@ -427,6 +507,211 @@ def estimate_pair(flux_a, pos_a, flux_b, pos_b,
             )
         out["channels"][CHANNEL_NAMES[c]] = entry
     return out
+
+
+def _estimate_wcs_scale_rad_px(wcs, shape_hw=None) -> float | None:
+    """Robust pixel angular scale in radians/pixel at the frame centre."""
+    if wcs is None:
+        return None
+    try:
+        if shape_hw is not None and len(shape_hw) >= 2:
+            h, w = int(shape_hw[0]), int(shape_hw[1])
+            cx, cy = (0.5 * w, 0.5 * h) if (h > 0 and w > 0) else (0.0, 0.0)
+        else:
+            ps = getattr(wcs, "pixel_shape", None)
+            if ps is not None and len(ps) >= 2 and ps[0] and ps[1]:
+                cx, cy = 0.5 * float(ps[0]), 0.5 * float(ps[1])
+            else:
+                crpix = getattr(getattr(wcs, "wcs", None), "crpix", None)
+                if crpix is not None and len(crpix) >= 2:
+                    cx, cy = float(crpix[0]) - 1.0, float(crpix[1]) - 1.0
+                else:
+                    cx, cy = 0.0, 0.0
+        px = np.array([cx, cx + 1.0, cx], dtype=np.float64)
+        py = np.array([cy, cy, cy + 1.0], dtype=np.float64)
+        if _is_standard_celestial_wcs(wcs):
+            ra, dec = wcs.all_pix2world(px, py, 0)
+        else:
+            inner = getattr(wcs, "wcs", None)
+            lng = int(getattr(inner, "lng", -1)) if inner is not None else -1
+            lat = int(getattr(inner, "lat", -1)) if inner is not None else -1
+            cunit = getattr(inner, "cunit", None) if inner is not None else None
+            deg_ok = (
+                cunit is not None
+                and len(cunit) >= 2
+                and all(
+                    str(u).strip().lower() in ("deg", "degree", "degrees", "")
+                    for u in (cunit[0], cunit[1])
+                )
+            )
+            if (
+                int(getattr(wcs, "pixel_n_dim", 0)) == 2
+                and int(getattr(wcs, "world_n_dim", 0)) == 2
+                and bool(getattr(wcs, "has_celestial", False))
+                and lng in (0, 1)
+                and lat in (0, 1)
+                and lng != lat
+                and deg_ok
+            ):
+                world = wcs.all_pix2world(px, py, 0)
+                ra, dec = world[lng], world[lat]
+            else:
+                sc = wcs.pixel_to_world(px, py)
+                ra = np.asarray(sc.spherical.lon.deg, dtype=np.float64)
+                dec = np.asarray(sc.spherical.lat.deg, dtype=np.float64)
+        ra = np.asarray(ra, dtype=np.float64)
+        dec = np.asarray(dec, dtype=np.float64)
+        if not bool((np.isfinite(ra) & np.isfinite(dec)).all()):
+            return None
+        u = _sky_unit_vectors_from_radec(ra, dec)
+        steps = []
+        for k in (1, 2):
+            du = float(np.linalg.norm(u[k] - u[0]))
+            if math.isfinite(du) and du > 0.0:
+                ang = 2.0 * math.asin(min(1.0, 0.5 * du))
+                if ang > 0.0 and math.isfinite(ang):
+                    steps.append(ang)
+        if not steps:
+            return None
+        if len(steps) == 2:
+            return math.sqrt(steps[0] * steps[1])
+        return float(steps[0])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _project_stars_to_icrs_vectors(
+    pos, wcs, *, cel_frame=None, std_ok: bool | None = None
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Project star pixel positions ``(N, 2)`` to 3-D ICRS unit vectors.
+
+    Returns ``(None, None)`` when ``wcs`` is non-standard (caller falls back to
+    ``pixel_to_pixel``), or ``(u (K, 3), orig_idx (K,))`` for standard WCS.
+    """
+    pos_arr = np.asarray(pos, dtype=np.float64)
+    if pos_arr.ndim != 2 or pos_arr.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float64), np.zeros((0,), dtype=np.int64)
+    if wcs is None:
+        return None, None
+    try:
+        from astropy.coordinates import ICRS, SkyCoord
+        from astropy.wcs.utils import wcs_to_celestial_frame
+    except Exception:  # noqa: BLE001
+        return None, None
+    if std_ok is None:
+        std_ok = _is_standard_celestial_wcs(wcs)
+    if not std_ok:
+        return None, None
+    if cel_frame is None:
+        try:
+            cel_frame = wcs_to_celestial_frame(wcs)
+        except Exception:  # noqa: BLE001
+            cel_frame = None
+    if cel_frame is None:
+        return None, None
+    try:
+        lon_s, lat_s = wcs.all_pix2world(pos_arr[:, 0], pos_arr[:, 1], 0)
+        lon_s = np.asarray(lon_s, dtype=np.float64)
+        lat_s = np.asarray(lat_s, dtype=np.float64)
+        finite = np.isfinite(lon_s) & np.isfinite(lat_s)
+        if not bool(finite.any()):
+            return np.zeros((0, 3), dtype=np.float64), np.zeros((0,), dtype=np.int64)
+        orig_idx = np.nonzero(finite)[0].astype(np.int64)
+        if isinstance(cel_frame, ICRS):
+            ra_s, dec_s = lon_s[finite], lat_s[finite]
+        else:
+            sc = SkyCoord(
+                lon_s[finite], lat_s[finite], unit="deg", frame=cel_frame
+            ).transform_to(ICRS())
+            ra_s = np.asarray(sc.ra.deg, dtype=np.float64)
+            dec_s = np.asarray(sc.dec.deg, dtype=np.float64)
+        return _sky_unit_vectors_from_radec(ra_s, dec_s), orig_idx
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
+def estimate_pair(flux_a, pos_a, flux_b, pos_b,
+                  match_r: float = MATCH_RADIUS_PX) -> dict:
+    """Estimate B relative to A: per-channel ratio ``B/A`` and its inverse.
+
+    Returns a dict with:
+      * ``n_unique`` — number of UNIQUE common star pairs (bijective matching,
+        REWORK-1 M1: several detections of the same star never over-count);
+      * ``n_match`` — the same value (alias for backward clarity);
+      * ``channels`` — per channel ``c``:
+        ``n`` (UNIQUE common stars with positive flux in BOTH frames),
+        ``median_ratio_b_over_a``, ``coeff_to_apply_to_child`` (the median of
+        ``A/B``, i.e. the factor that brings B to A's scale),
+        ``mad_ratio`` (robust dispersion of the ratio).
+    ``None`` replaces the median when a channel has no usable star.
+    """
+    _n_match, idx_a, idx_b = match_indices(pos_a, pos_b, match_r)
+    return _estimate_from_matched_flux(flux_a, flux_b, idx_a, idx_b)
+
+
+def estimate_pair_wcs(
+    flux_a, pos_a, wcs_a,
+    flux_b, pos_b, wcs_b,
+    match_r: float = MATCH_RADIUS_PX,
+    *,
+    shape_a=None,
+    shape_b=None,
+) -> dict:
+    """WCS-aware bijective star matching & per-channel flux-ratio estimation.
+
+    Matches stars on the celestial sphere using ``match_r * max(scale_a,
+    scale_b)`` radians (or ``pixel_to_pixel`` projection when either WCS is
+    non-standard, e.g. swapped axes). Falls back to pixel :func:`estimate_pair`
+    when either WCS is ``None`` (WCS-less synthetic tests).
+    """
+    if wcs_a is None or wcs_b is None:
+        return estimate_pair(flux_a, pos_a, flux_b, pos_b, match_r=match_r)
+    pa = np.asarray(pos_a, dtype=np.float64)
+    pb = np.asarray(pos_b, dtype=np.float64)
+    if pa.ndim != 2 or pa.shape[0] == 0 or pb.ndim != 2 or pb.shape[0] == 0:
+        empty = np.zeros((0,), dtype=np.int64)
+        return _estimate_from_matched_flux(flux_a, flux_b, empty, empty)
+
+    sa = _estimate_wcs_scale_rad_px(wcs_a, shape_a)
+    sb = _estimate_wcs_scale_rad_px(wcs_b, shape_b)
+    ua, orig_a = _project_stars_to_icrs_vectors(pa, wcs_a)
+    ub, orig_b = _project_stars_to_icrs_vectors(pb, wcs_b)
+    if (
+        ua is not None
+        and ub is not None
+        and sa is not None
+        and sb is not None
+    ):
+        match_rad = float(match_r) * max(sa, sb)
+        _n, ma, mb = match_sky_indices(ua, ub, match_rad)
+        return _estimate_from_matched_flux(
+            flux_a, flux_b, orig_a[ma], orig_b[mb]
+        )
+
+    # Non-standard WCS fallback: project B's stars into A's pixel space
+    try:
+        from astropy.wcs.utils import pixel_to_pixel
+
+        bx_a, by_a = pixel_to_pixel(wcs_b, wcs_a, pb[:, 0], pb[:, 1])
+        bx_a = np.asarray(bx_a, dtype=np.float64)
+        by_a = np.asarray(by_a, dtype=np.float64)
+        finite = np.isfinite(bx_a) & np.isfinite(by_a)
+        if not bool(finite.any()):
+            empty = np.zeros((0,), dtype=np.int64)
+            return _estimate_from_matched_flux(flux_a, flux_b, empty, empty)
+        orig_b_fin = np.nonzero(finite)[0].astype(np.int64)
+        pb_in_a = np.column_stack((bx_a[finite], by_a[finite]))
+        if sa is not None and sb is not None and sa > 0.0:
+            match_r_eff = float(match_r) * max(sa, sb) / sa
+        else:
+            match_r_eff = float(match_r)
+        _n, idx_a, mb_fin = match_indices(pa, pb_in_a, match_r=match_r_eff)
+        return _estimate_from_matched_flux(
+            flux_a, flux_b, idx_a, orig_b_fin[mb_fin]
+        )
+    except Exception:  # noqa: BLE001 - unprojectable pair -> 0 matches
+        empty = np.zeros((0,), dtype=np.int64)
+        return _estimate_from_matched_flux(flux_a, flux_b, empty, empty)
 
 
 # ---------------------------------------------------------------------------
@@ -1077,8 +1362,15 @@ def _build_plan_impl(
     bbox_valid = np.zeros(n_frames, dtype=bool)
     frame_group = np.full(n_frames, -1, dtype=np.int64)
     grids_41: list[tuple[np.ndarray, np.ndarray] | None] = [None] * n_frames
+    # REWORK-10: per-frame ICRS star unit vectors + angular scale (rad/px)
+    # precomputed 1x per frame for BOTH build_plan and build_plan_reference.
+    star_u: list[np.ndarray | None] = [None] * n_frames
+    star_orig_idx: list[np.ndarray | None] = [None] * n_frames
+    scale_rad: list[float | None] = [None] * n_frames
 
-    if _prefilter and overlap_fn is None:
+    need_overlap_geom = bool(_prefilter and overlap_fn is None)
+    need_any_wcs = any(w is not None for w in wcs_list)
+    if need_any_wcs:
         try:
             from astropy.coordinates import ICRS, SkyCoord
             from astropy.wcs.utils import wcs_to_celestial_frame
@@ -1093,15 +1385,9 @@ def _build_plan_impl(
         for i in range(n_frames):
             wcs = wcs_list[i]
             h, w = shape_list[i]
-            if wcs is not None and h > 0 and w > 0:
+            m = ordered[i]
+            if wcs is not None:
                 try:
-                    x_all, y_all, n_41 = _sample_template_for_shape(
-                        h, w, shape_templates
-                    )
-                    lon_all, lat_all = wcs.all_pix2world(x_all, y_all, 0)
-                    lon_all = np.asarray(lon_all, dtype=np.float64)
-                    lat_all = np.asarray(lat_all, dtype=np.float64)
-
                     std_ok = _is_standard_celestial_wcs(wcs)
                     cel_frame = None
                     if wcs_to_celestial_frame is not None:
@@ -1110,52 +1396,153 @@ def _build_plan_impl(
                         except Exception:  # noqa: BLE001
                             cel_frame = None
 
-                    if std_ok and cel_frame is not None:
-                        grids_41[i] = (lon_all[:n_41], lat_all[:n_41])
-                        grp = -1
-                        for g_idx, rep in enumerate(unique_frames):
-                            if type(cel_frame) is type(rep):
-                                try:
-                                    if cel_frame.is_equivalent_frame(rep):
-                                        grp = g_idx
-                                        break
-                                except Exception:  # noqa: BLE001
-                                    pass
-                        if grp < 0:
-                            grp = len(unique_frames)
-                            unique_frames.append(cel_frame)
-                        frame_group[i] = grp
+                    pos_arr = (
+                        np.asarray(m.pos, dtype=np.float64)
+                        if m.pos is not None
+                        else np.zeros((0, 2), dtype=np.float64)
+                    )
+                    n_stars_i = int(pos_arr.shape[0]) if pos_arr.ndim == 2 else 0
 
-                    # Normalize sky coordinates to ICRS for bbox + 3D disk
-                    # so frames with different celestial systems can still be
-                    # compared safely without false rejections.
-                    ra_sky = None
-                    dec_sky = None
-                    if std_ok and ICRS is not None and isinstance(cel_frame, ICRS):
-                        ra_sky, dec_sky = lon_all, lat_all
-                    elif cel_frame is not None and std_ok and SkyCoord is not None and ICRS is not None:
-                        try:
-                            finite = np.isfinite(lon_all) & np.isfinite(lat_all)
-                            if bool(finite.any()):
-                                sc = SkyCoord(
-                                    lon_all[finite], lat_all[finite],
-                                    unit="deg", frame=cel_frame,
-                                ).transform_to(ICRS())
-                                ra_sky = np.asarray(sc.ra.deg, dtype=np.float64)
-                                dec_sky = np.asarray(sc.dec.deg, dtype=np.float64)
-                        except Exception:  # noqa: BLE001
+                    if std_ok and cel_frame is not None:
+                        cx = 0.5 * w if (h > 0 and w > 0) else 0.0
+                        cy = 0.5 * h if (h > 0 and w > 0) else 0.0
+                        sx = np.array([cx, cx + 1.0, cx], dtype=np.float64)
+                        sy = np.array([cy, cy, cy + 1.0], dtype=np.float64)
+                        if need_overlap_geom and h > 0 and w > 0:
+                            x_all, y_all, n_41 = _sample_template_for_shape(
+                                h, w, shape_templates
+                            )
+                            x_comb = (
+                                np.concatenate([x_all, pos_arr[:, 0], sx])
+                                if n_stars_i > 0
+                                else np.concatenate([x_all, sx])
+                            )
+                            y_comb = (
+                                np.concatenate([y_all, pos_arr[:, 1], sy])
+                                if n_stars_i > 0
+                                else np.concatenate([y_all, sy])
+                            )
+                            lon_comb, lat_comb = wcs.all_pix2world(x_comb, y_comb, 0)
+                            lon_comb = np.asarray(lon_comb, dtype=np.float64)
+                            lat_comb = np.asarray(lat_comb, dtype=np.float64)
+                            lon_all, lat_all = lon_comb[:n_41], lat_comb[:n_41]
+                            lon_geom, lat_geom = (
+                                lon_comb[:len(x_all)],
+                                lat_comb[:len(x_all)],
+                            )
+                            lon_stars = lon_comb[len(x_all):len(x_all) + n_stars_i]
+                            lat_stars = lat_comb[len(x_all):len(x_all) + n_stars_i]
+                            lon_sc = lon_comb[-3:]
+                            lat_sc = lat_comb[-3:]
+
+                            grids_41[i] = (lon_all, lat_all)
+                            grp = -1
+                            for g_idx, rep in enumerate(unique_frames):
+                                if type(cel_frame) is type(rep):
+                                    try:
+                                        if cel_frame.is_equivalent_frame(rep):
+                                            grp = g_idx
+                                            break
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                            if grp < 0:
+                                grp = len(unique_frames)
+                                unique_frames.append(cel_frame)
+                            frame_group[i] = grp
+
                             ra_sky = None
-                    if ra_sky is not None and dec_sky is not None:
-                        bbox, disk = _wcs_bbox_and_disk_from_sky(ra_sky, dec_sky)
-                        if bbox is not None:
-                            ra_lo[i], ra_hi[i], dc_lo[i], dc_hi[i] = bbox
-                            bbox_valid[i] = True
-                        if disk is not None:
-                            ux[i], uy[i], uz[i], r_rad[i] = disk
-                            disk_valid[i] = True
-                except Exception:  # noqa: BLE001 - unusable WCS -> no pre-filter
+                            dec_sky = None
+                            if ICRS is not None and isinstance(cel_frame, ICRS):
+                                ra_sky, dec_sky = lon_geom, lat_geom
+                            elif SkyCoord is not None and ICRS is not None:
+                                try:
+                                    finite_g = np.isfinite(lon_geom) & np.isfinite(lat_geom)
+                                    if bool(finite_g.any()):
+                                        sc_g = SkyCoord(
+                                            lon_geom[finite_g], lat_geom[finite_g],
+                                            unit="deg", frame=cel_frame,
+                                        ).transform_to(ICRS())
+                                        ra_sky = np.asarray(sc_g.ra.deg, dtype=np.float64)
+                                        dec_sky = np.asarray(sc_g.dec.deg, dtype=np.float64)
+                                except Exception:  # noqa: BLE001
+                                    ra_sky = None
+                            if ra_sky is not None and dec_sky is not None:
+                                bbox, disk = _wcs_bbox_and_disk_from_sky(ra_sky, dec_sky)
+                                if bbox is not None:
+                                    ra_lo[i], ra_hi[i], dc_lo[i], dc_hi[i] = bbox
+                                    bbox_valid[i] = True
+                                if disk is not None:
+                                    ux[i], uy[i], uz[i], r_rad[i] = disk
+                                    disk_valid[i] = True
+                        else:
+                            x_comb = (
+                                np.concatenate([pos_arr[:, 0], sx])
+                                if n_stars_i > 0
+                                else sx
+                            )
+                            y_comb = (
+                                np.concatenate([pos_arr[:, 1], sy])
+                                if n_stars_i > 0
+                                else sy
+                            )
+                            lon_comb, lat_comb = wcs.all_pix2world(x_comb, y_comb, 0)
+                            lon_comb = np.asarray(lon_comb, dtype=np.float64)
+                            lat_comb = np.asarray(lat_comb, dtype=np.float64)
+                            lon_stars = lon_comb[:n_stars_i]
+                            lat_stars = lat_comb[:n_stars_i]
+                            lon_sc = lon_comb[-3:]
+                            lat_sc = lat_comb[-3:]
+
+                        # Scale from the 3 central pixels
+                        if bool((np.isfinite(lon_sc) & np.isfinite(lat_sc)).all()):
+                            u_sc = _sky_unit_vectors_from_radec(lon_sc, lat_sc)
+                            steps = []
+                            for k in (1, 2):
+                                du = float(np.linalg.norm(u_sc[k] - u_sc[0]))
+                                if math.isfinite(du) and du > 0.0:
+                                    ang = 2.0 * math.asin(min(1.0, 0.5 * du))
+                                    if ang > 0.0 and math.isfinite(ang):
+                                        steps.append(ang)
+                            if len(steps) == 2:
+                                scale_rad[i] = math.sqrt(steps[0] * steps[1])
+                            elif len(steps) == 1:
+                                scale_rad[i] = float(steps[0])
+
+                        # Star sky unit vectors (ICRS)
+                        if n_stars_i == 0:
+                            star_u[i] = np.zeros((0, 3), dtype=np.float64)
+                            star_orig_idx[i] = np.zeros((0,), dtype=np.int64)
+                        else:
+                            fin_s = np.isfinite(lon_stars) & np.isfinite(lat_stars)
+                            if not bool(fin_s.any()):
+                                star_u[i] = np.zeros((0, 3), dtype=np.float64)
+                                star_orig_idx[i] = np.zeros((0,), dtype=np.int64)
+                            else:
+                                orig_s = np.nonzero(fin_s)[0].astype(np.int64)
+                                if ICRS is not None and isinstance(cel_frame, ICRS):
+                                    ra_s, dec_s = lon_stars[fin_s], lat_stars[fin_s]
+                                elif SkyCoord is not None and ICRS is not None:
+                                    sc_s = SkyCoord(
+                                        lon_stars[fin_s], lat_stars[fin_s],
+                                        unit="deg", frame=cel_frame,
+                                    ).transform_to(ICRS())
+                                    ra_s = np.asarray(sc_s.ra.deg, dtype=np.float64)
+                                    dec_s = np.asarray(sc_s.dec.deg, dtype=np.float64)
+                                else:
+                                    ra_s = None
+                                    dec_s = None
+                                if ra_s is not None and dec_s is not None:
+                                    star_u[i] = _sky_unit_vectors_from_radec(ra_s, dec_s)
+                                    star_orig_idx[i] = orig_s
+                    else:
+                        # Non-standard WCS (e.g. swapped axes): keep prefilter
+                        # disabled (bbox_valid=False, disk_valid=False) and use
+                        # scale + pixel_to_pixel fallback in star matching.
+                        scale_rad[i] = _estimate_wcs_scale_rad_px(wcs, (h, w))
+                except Exception:  # noqa: BLE001 - unusable WCS -> fallback/no pre-filter
                     pass
-            _geom_progress(i + 1, n_frames)
+            if need_overlap_geom:
+                _geom_progress(i + 1, n_frames)
 
     # Exact symmetric & directed overlap caches (lazy on-demand)
     exact_pair_ov: dict[tuple[int, int], float] = {}
@@ -1317,16 +1704,83 @@ def _build_plan_impl(
                 idx = idx[keep_box]
         return idx
 
+    def _estimate_pair_indices(a_i: int, b_i: int, *, min_n_required: int = 0) -> dict:
+        if wcs_list[a_i] is None or wcs_list[b_i] is None:
+            return estimate_pair(
+                ordered[a_i].flux, ordered[a_i].pos,
+                ordered[b_i].flux, ordered[b_i].pos,
+                match_r=match_radius_px,
+            )
+        ua = star_u[a_i]
+        ub = star_u[b_i]
+        sa = scale_rad[a_i]
+        sb = scale_rad[b_i]
+        if ua is not None and ub is not None and sa is not None and sb is not None:
+            match_rad = float(match_radius_px) * max(sa, sb)
+            orig_a = star_orig_idx[a_i]
+            orig_b = star_orig_idx[b_i]
+            # Exact unit-sphere disk filter: any star in A matching any star in B
+            # within match_rad MUST lie within (r_rad[B] + match_rad) of u_B.
+            if bool(disk_valid[b_i]) and ua.shape[0] > 0:
+                cos_b = math.cos(min(math.pi, r_rad[b_i] + match_rad)) - 1e-12
+                keep_a = (ua @ np.array([ux[b_i], uy[b_i], uz[b_i]])) >= cos_b
+                if min_n_required > 0 and int(keep_a.sum()) < min_n_required:
+                    empty = np.zeros((0,), dtype=np.int64)
+                    return _estimate_from_matched_flux(
+                        ordered[a_i].flux, ordered[b_i].flux, empty, empty,
+                        min_n_required=min_n_required,
+                    )
+                ua = ua[keep_a]
+                orig_a = orig_a[keep_a]
+            if bool(disk_valid[a_i]) and ub.shape[0] > 0:
+                cos_a = math.cos(min(math.pi, r_rad[a_i] + match_rad)) - 1e-12
+                keep_b = (ub @ np.array([ux[a_i], uy[a_i], uz[a_i]])) >= cos_a
+                if min_n_required > 0 and int(keep_b.sum()) < min_n_required:
+                    empty = np.zeros((0,), dtype=np.int64)
+                    return _estimate_from_matched_flux(
+                        ordered[a_i].flux, ordered[b_i].flux, empty, empty,
+                        min_n_required=min_n_required,
+                    )
+                ub = ub[keep_b]
+                orig_b = orig_b[keep_b]
+            _n, ma, mb = match_sky_indices(ua, ub, match_rad)
+            return _estimate_from_matched_flux(
+                ordered[a_i].flux, ordered[b_i].flux,
+                orig_a[ma], orig_b[mb],
+                min_n_required=min_n_required,
+            )
+        return estimate_pair_wcs(
+            ordered[a_i].flux, ordered[a_i].pos, wcs_list[a_i],
+            ordered[b_i].flux, ordered[b_i].pos, wcs_list[b_i],
+            match_r=match_radius_px,
+            shape_a=shape_list[a_i], shape_b=shape_list[b_i],
+        )
+
     resolved_mask = np.zeros(n_frames, dtype=bool)
     resolved_mask[0] = True
     resolved_count = 1  # the anchor is resolved by construction
     queue: deque[int] = deque([0])
     all_indices = np.arange(n_frames, dtype=np.int64)
+    _scan_state = [time.monotonic()]
+    _popped_parents = 0
 
     while queue:
         parent_idx = queue.popleft()
+        _popped_parents += 1
+        if progress_callback is not None:
+            _now = time.monotonic()
+            if (_now - _scan_state[0]) >= 1.0:
+                _scan_state[0] = _now
+                try:
+                    progress_callback(
+                        f"[ZEGRID] ZeGrid: building relative photometric plan — "
+                        f"resolved {int(resolved_count)}/{int(n_frames)} "
+                        f"(frontier {int(_popped_parents)}/{int(resolved_count)})",
+                        None, "INFO",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
         parent_id = id_list[parent_idx]
-        parent = ordered[parent_idx]
         if _prefilter and int(pos_counts[parent_idx]) < min_common_stars:
             continue
         unresolved = np.nonzero(~resolved_mask)[0]
@@ -1343,10 +1797,8 @@ def _build_plan_impl(
             ov = _pair_overlap_bfs(parent_idx, child_idx)
             if ov < min_overlap_fraction:
                 continue
-            child = ordered[child_idx]
-            est = estimate_pair(
-                parent.flux, parent.pos, child.flux, child.pos,
-                match_r=match_radius_px,
+            est = _estimate_pair_indices(
+                parent_idx, child_idx, min_n_required=min_common_stars
             )
             channel_counts = {
                 str(c): int(est["channels"][c]["n"])
@@ -1405,9 +1857,41 @@ def _build_plan_impl(
     # Every measurement that got no coefficient is an explicit refusal.
     if not bool(resolved_mask.all()):
         unresolved_final = np.nonzero(~resolved_mask)[0]
-        for m_idx in unresolved_final.tolist():
-            m = ordered[m_idx]
+        n_refused = int(unresolved_final.size)
+        _ref_state = [0.0]
+
+        def _refusal_progress(done: int, *, force: bool = False) -> None:
+            if progress_callback is None:
+                return
+            now = time.monotonic()
+            if not force and (now - _ref_state[0]) < 0.5 and done < n_refused:
+                return
+            _ref_state[0] = now
+            try:
+                progress_callback(
+                    f"[ZEGRID] ZeGrid: building relative photometric plan — "
+                    f"diagnosing refusals {int(done)}/{int(n_refused)}",
+                    None, "INFO",
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        for k_ref, m_idx in enumerate(unresolved_final.tolist()):
             fid = id_list[m_idx]
+            if k_ref >= _MAX_DETAILED_REFUSALS:
+                refusals.append(
+                    {
+                        "frame_id": fid,
+                        "reason": (
+                            f"insufficient photometric constraint (detailed pair "
+                            f"diagnostic capped at first {_MAX_DETAILED_REFUSALS} "
+                            f"of {n_refused} unresolved frame(s))"
+                        ),
+                        "best_overlap": None,
+                        "best_common_stars": None,
+                    }
+                )
+                continue
             best_ov = 0.0
             best_n = 0
             others = all_indices[all_indices != m_idx]
@@ -1420,10 +1904,7 @@ def _build_plan_impl(
                     continue
                 if _prefilter and min(int(pos_counts[p_idx]), int(pos_counts[m_idx])) <= best_n:
                     continue
-                p = ordered[p_idx]
-                est = estimate_pair(
-                    p.flux, p.pos, m.flux, m.pos, match_r=match_radius_px
-                )
+                est = _estimate_pair_indices(p_idx, m_idx)
                 n = min(int(est["channels"][c]["n"]) for c in CHANNEL_NAMES)
                 if n > best_n:
                     best_n = n
@@ -1439,6 +1920,8 @@ def _build_plan_impl(
                     "best_common_stars": int(best_n),
                 }
             )
+            _refusal_progress(k_ref + 1)
+        _refusal_progress(n_refused, force=True)
     _plan_progress(n_frames, n_frames, force=True)  # always signal completion
     return RelativePhotometryPlan(
         anchor_frame_id=anchor,

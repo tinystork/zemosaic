@@ -175,20 +175,47 @@ def test_under_constrained_low_overlap_wcs_refused():
 
 
 def test_wcs_overlap_above_threshold_accepted():
-    """A 25 %-overlap pair (same scene, shifted 0.25 deg) resolves fine."""
-    a_img = synth_scene(seed=5)
-    b_img = a_img / 65535.0
-    shape = a_img.shape[1:]
+    """A 25 %-overlap pair (sky-coherent scene shifted 0.25 deg) resolves fine."""
+    shape = (500, 380)
     wcs_a = _tan_wcs((190.0, 250.0))
     wcs_b = _tan_wcs((190.0, 250.0), crval=(55.0 + 0.25, 22.0))
     ov = rp.footprint_overlap_fraction(wcs_a, shape, wcs_b, shape)
     assert 0.10 <= ov <= 0.99, ov
+
+    # Render BOTH images from the SAME celestial star catalog projected into
+    # each frame's own WCS so stars on the 37.5% overlap strip have shifted
+    # pixel coordinates (raw pixel match ~0) but identical sky positions!
+    rng_cat = np.random.default_rng(5)
+    n_cat = 480
+    sky_ra = rng_cat.uniform(54.75, 55.55, n_cat)
+    sky_dec = rng_cat.uniform(21.72, 22.28, n_cat)
+    sky_flux = rng_cat.uniform(450.0, 1100.0, n_cat)
+    # One bright star per frame to fix gmax ~ 10200 (saturation floor ~4080 > 1100)
+    sky_ra = np.append(sky_ra, [55.0, 55.25])
+    sky_dec = np.append(sky_dec, [22.0, 22.0])
+    sky_flux = np.append(sky_flux, [10000.0, 10000.0])
+
+    def _render_from_sky(wcs, noise_seed):
+        H, W = shape
+        y, x = np.mgrid[:H, :W]
+        px, py = wcs.all_world2pix(sky_ra, sky_dec, 0)
+        keep = (px >= 12.0) & (px <= W - 12.0) & (py >= 12.0) & (py <= H - 12.0)
+        img2d = np.full((H, W), 200.0, dtype=np.float64)
+        for sx, sy, fl in zip(px[keep], py[keep], sky_flux[keep]):
+            img2d += fl * np.exp(-((y - sy) ** 2 + (x - sx) ** 2) / (2 * 1.6 ** 2))
+        rng_n = np.random.default_rng(noise_seed)
+        ch = [img2d + rng_n.normal(0, 4.0, (H, W)) for _ in range(3)]
+        return np.clip(np.stack(ch, 0), 0.0, 60000.0).astype(np.float64)
+
+    a_img = _render_from_sky(wcs_a, noise_seed=501)
+    b_img = _render_from_sky(wcs_b, noise_seed=502) / 65535.0
     ma = rp.FrameMeasurement("a", shape, wcs_a, *rp.detect_stars(a_img))
     mb = rp.FrameMeasurement("b", shape, wcs_b, *rp.detect_stars(b_img))
+    assert rp.match_indices(ma.pos, mb.pos)[0] < 10  # pixel coords differ!
     plan = rp.build_plan([ma, mb])
     plan.assert_resolved()
     for c, coeff in enumerate(plan.factors["b"]):
-        assert coeff == pytest.approx(65535.0, rel=1e-6), (c, coeff)
+        assert coeff == pytest.approx(65535.0, rel=1e-2), (c, coeff)
 
 
 # ---------------------------------------------------------------------------
@@ -820,18 +847,78 @@ def test_parallel_plan_identical_to_sequential():
 # 8d. REWORK-6: build_plan optimization — strict equivalence + bounded time
 # ---------------------------------------------------------------------------
 
-def _wcs_measurement(frame_id, crval, shape=(240, 200), seed=40, stars=140):
-    """FrameMeasurement with a real TAN WCS and a synthetic star scene."""
-    wcs = _tan_wcs((100.0, 120.0), crval=crval)
-    chw = synth_scene(
-        shape=shape, nstars=stars, seed=seed,
-        flux_lo=400.0, flux_hi=9000.0, noise=20.0,
+_SKY_CATALOG_CACHE: dict = {}
+
+
+def _get_sky_catalog(ra_c=55.0, dec_c=22.0, half_ra=0.8, half_dec=0.8,
+                     n_stars=600, seed=40):
+    """Deterministic celestial ICRS star catalog ``(ra, dec, flux, peak)``."""
+    key = (float(ra_c), float(dec_c), float(half_ra), float(half_dec), int(n_stars), int(seed))
+    if key in _SKY_CATALOG_CACHE:
+        return _SKY_CATALOG_CACHE[key]
+    rng = np.random.default_rng(seed)
+    ra = rng.uniform(ra_c - half_ra, ra_c + half_ra, n_stars)
+    dec = rng.uniform(dec_c - half_dec, dec_c + half_dec, n_stars)
+    flux = np.column_stack([
+        rng.uniform(1000.0, 12000.0, n_stars) for _ in range(3)
+    ])
+    peak = np.full(n_stars, 4000.0, dtype=np.float64)
+    res = (ra, dec, flux, peak)
+    _SKY_CATALOG_CACHE[key] = res
+    return res
+
+
+def _project_catalog_to_meas(frame_id, wcs, shape, catalog, *,
+                             scale_flux=1.0, margin=16.0, max_stars=220):
+    """Project an ICRS sky catalog into ``wcs`` to build a sky-coherent
+    FrameMeasurement (supports any orientation, scale, or celestial frame)."""
+    from astropy.coordinates import ICRS, SkyCoord
+
+    ra, dec, flux, peak = catalog
+    h, w = int(shape[0]), int(shape[1])
+    if rp._is_standard_celestial_wcs(wcs):
+        from astropy.wcs.utils import wcs_to_celestial_frame
+
+        cf = wcs_to_celestial_frame(wcs)
+        if isinstance(cf, ICRS):
+            px, py = wcs.all_world2pix(ra, dec, 0)
+        else:
+            sc = SkyCoord(ra, dec, unit="deg", frame="icrs")
+            px, py = wcs.world_to_pixel(sc)
+    else:
+        sc = SkyCoord(ra, dec, unit="deg", frame="icrs")
+        px, py = wcs.world_to_pixel(sc)
+    px = np.asarray(px, dtype=np.float64)
+    py = np.asarray(py, dtype=np.float64)
+    keep = (
+        np.isfinite(px) & np.isfinite(py)
+        & (px >= margin) & (px <= w - margin)
+        & (py >= margin) & (py <= h - margin)
     )
-    pos, flux, peak = rp.detect_stars(chw)
+    if max_stars is not None and int(keep.sum()) > int(max_stars):
+        idxs = np.nonzero(keep)[0][:int(max_stars)]
+    else:
+        idxs = np.nonzero(keep)[0]
+    pos = np.column_stack((px[idxs], py[idxs]))
+    sf = np.asarray(scale_flux, dtype=np.float64)
+    fl = flux[idxs] * sf
+    pk = peak[idxs] * (float(sf) if sf.ndim == 0 else float(np.max(sf)))
     return rp.FrameMeasurement(
-        frame_id=frame_id, shape_hw=chw.shape[1:], wcs=wcs,
-        pos=pos, flux=flux, peak=peak,
+        frame_id=frame_id, shape_hw=(h, w), wcs=wcs,
+        pos=pos, flux=fl, peak=pk,
     )
+
+
+def _wcs_measurement(frame_id, crval, shape=(240, 200), seed=40, stars=140):
+    """FrameMeasurement with a real TAN WCS and sky-coherent star positions."""
+    wcs = _tan_wcs((shape[1] / 2.0, shape[0] / 2.0), crval=crval)
+    if abs(crval[0] - 55.0) < 2.0 and abs(crval[1] - 22.0) < 2.0:
+        cat = _get_sky_catalog(55.0, 22.0, half_ra=0.35, half_dec=0.35,
+                               n_stars=max(900, int(stars) * 6), seed=seed)
+    else:
+        cat = _get_sky_catalog(crval[0], crval[1], half_ra=0.15, half_dec=0.15,
+                               n_stars=60, seed=seed)
+    return _project_catalog_to_meas(frame_id, wcs, shape, cat, margin=10.0)
 
 
 def test_build_plan_optimized_equals_reference():
@@ -992,16 +1079,16 @@ def _make_advanced_wcs(ra, dec, shape=(1080, 1920), rot=0.0, scale=1e-3,
     return wcs
 
 
-def _star_meas(frame_id, wcs, shape=(1080, 1920), seed=101, scale_flux=1.0):
-    """Lightweight FrameMeasurement with >= 45 positive stars."""
-    rng = np.random.default_rng(seed)
-    n = 45
-    pos = rng.uniform(40.0, min(shape) - 40.0, (n, 2))
-    flux = rng.uniform(1000.0, 12000.0, (n, 3)) * float(scale_flux)
-    peak = np.full(n, 4000.0 * float(scale_flux), dtype=np.float64)
-    return rp.FrameMeasurement(
-        frame_id=frame_id, shape_hw=shape, wcs=wcs,
-        pos=pos, flux=flux, peak=peak,
+def _star_meas(frame_id, wcs, shape=(1080, 1920), seed=101, scale_flux=1.0,
+               catalog=None):
+    """Sky-coherent FrameMeasurement projected from an ICRS sky catalog."""
+    if catalog is None:
+        catalog = _get_sky_catalog(
+            55.0, 22.0, half_ra=1.2, half_dec=1.2, n_stars=360, seed=seed
+        )
+    return _project_catalog_to_meas(
+        frame_id, wcs, shape, catalog, scale_flux=scale_flux, margin=15.0,
+        max_stars=None,
     )
 
 
@@ -1027,13 +1114,15 @@ def test_rework8_direct_projection_parity_and_frame_fallback():
     sc_fk5_50 = SkyCoord(55.0, 22.0, unit="deg", frame="icrs").transform_to(
         FK5(equinox="J1950")
     )
+    cat_m45 = _get_sky_catalog(55.0, 22.0, half_ra=0.8, half_dec=0.8, n_stars=180, seed=11)
+    cat_wrap = _get_sky_catalog(0.0, 12.0, half_ra=0.4, half_dec=0.4, n_stars=20, seed=12)
     meas = [
-        _star_meas("f0_icrs.fits", _make_advanced_wcs(55.0, 22.0, rot=10.0, sip=True), seed=11, scale_flux=1.0),
-        _star_meas("f1_icrs_wrap_a.fits", _make_advanced_wcs(55.2, 22.1, rot=40.0, sip=False), seed=11, scale_flux=1.5),
-        _star_meas("f2_fk5_1950.fits", _make_advanced_wcs(sc_fk5_50.ra.deg, sc_fk5_50.dec.deg, rot=25.0, radesys="FK5", equinox=1950.0), seed=11, scale_flux=2.0),
-        _star_meas("f3_galactic.fits", _make_advanced_wcs(sc_gal.l.deg, sc_gal.b.deg, rot=5.0, radesys=None, ctype=["GLON-TAN", "GLAT-TAN"]), seed=11, scale_flux=0.8),
-        _star_meas("f4_far_wrap.fits", w_wrap_a, seed=11, scale_flux=1.2),
-        _star_meas("f5_far_wrap2.fits", w_wrap_b, seed=11, scale_flux=1.2),
+        _star_meas("f0_icrs.fits", _make_advanced_wcs(55.0, 22.0, rot=10.0, sip=True), catalog=cat_m45, scale_flux=1.0),
+        _star_meas("f1_icrs_wrap_a.fits", _make_advanced_wcs(55.2, 22.1, rot=40.0, sip=False), catalog=cat_m45, scale_flux=1.5),
+        _star_meas("f2_fk5_1950.fits", _make_advanced_wcs(sc_fk5_50.ra.deg, sc_fk5_50.dec.deg, rot=25.0, radesys="FK5", equinox=1950.0), catalog=cat_m45, scale_flux=2.0),
+        _star_meas("f3_galactic.fits", _make_advanced_wcs(sc_gal.l.deg, sc_gal.b.deg, rot=5.0, radesys=None, ctype=["GLON-TAN", "GLAT-TAN"]), catalog=cat_m45, scale_flux=0.8),
+        _star_meas("f4_far_wrap.fits", w_wrap_a, catalog=cat_wrap, scale_flux=1.2),
+        _star_meas("f5_far_wrap2.fits", w_wrap_b, catalog=cat_wrap, scale_flux=1.2),
     ]
     p_ref = rp.build_plan_reference(meas)
     p_opt = rp.build_plan(meas)
@@ -1052,8 +1141,22 @@ def test_rework8_borderline_oblique_corner_equals_reference():
     match build_plan_reference strictly (factors, links, refusals, sha256)."""
     shape = (1000, 1000)  # 1.0 x 1.0 deg at 1e-3 deg/px
     w_anchor = _make_advanced_wcs(55.0, 22.0, shape=shape, rot=0.0, sip=True)
-    # Place oblique frames (rot=45 deg) across the corner boundary (~0.07..0.15)
-    meas = [_star_meas("b00.fits", w_anchor, shape=shape, seed=31)]
+    # Dense sky catalog covering the corner overlap region (55.3..55.55, 22.3..22.55)
+    # plus surrounding field so any >= 0.10 corner pair gets >= 35 common stars
+    rng_c = np.random.default_rng(31)
+    ra_corner = rng_c.uniform(55.15, 55.65, 160)
+    dec_corner = rng_c.uniform(22.15, 22.65, 160)
+    ra_bg = rng_c.uniform(54.4, 56.2, 200)
+    dec_bg = rng_c.uniform(21.4, 23.2, 200)
+    n_tot = 360
+    cat_corner = (
+        np.concatenate([ra_corner, ra_bg]),
+        np.concatenate([dec_corner, dec_bg]),
+        np.column_stack([rng_c.uniform(1000.0, 12000.0, n_tot) for _ in range(3)]),
+        np.full(n_tot, 4000.0, dtype=np.float64),
+    )
+
+    meas = [_star_meas("b00.fits", w_anchor, shape=shape, catalog=cat_corner)]
     ovs = []
     for k, delta in enumerate((0.58, 0.62, 0.65, 0.67, 0.70, 0.75)):
         w_k = _make_advanced_wcs(
@@ -1061,8 +1164,8 @@ def test_rework8_borderline_oblique_corner_equals_reference():
         )
         ovs.append(rp.footprint_overlap_fraction(w_anchor, shape, w_k, shape))
         meas.append(
-            _star_meas(f"b{k + 1:02d}.fits", w_k, shape=shape, seed=31,
-                       scale_flux=1.0 + 0.1 * k)
+            _star_meas(f"b{k + 1:02d}.fits", w_k, shape=shape,
+                       catalog=cat_corner, scale_flux=1.0 + 0.1 * k)
         )
     # Confirm we actually straddle the 0.10 threshold on oblique corners
     assert any(0.05 < o < 0.10 for o in ovs) and any(0.10 <= o < 0.25 for o in ovs), ovs
@@ -1193,10 +1296,11 @@ def test_rework8_swapped_axes_wcs_equals_reference():
     # Multi-turn RA representation (e.g. 55.0 + 360.0 = 415.0 deg, or -0.05 vs 359.95)
     w_turn = _make_advanced_wcs(415.01, 22.01, shape=shape, rot=10.0)
 
+    cat_swap = _get_sky_catalog(55.0, 22.0, half_ra=0.25, half_dec=0.25, n_stars=150, seed=91)
     meas = [
-        _star_meas("a_std.fits", w_std, shape=shape, seed=91, scale_flux=1.0),
-        _star_meas("b_swapped.fits", w_swap, shape=shape, seed=91, scale_flux=1.4),
-        _star_meas("c_multiturn.fits", w_turn, shape=shape, seed=91, scale_flux=0.7),
+        _star_meas("a_std.fits", w_std, shape=shape, catalog=cat_swap, scale_flux=1.0),
+        _star_meas("b_swapped.fits", w_swap, shape=shape, catalog=cat_swap, scale_flux=1.4),
+        _star_meas("c_multiturn.fits", w_turn, shape=shape, catalog=cat_swap, scale_flux=0.7),
     ]
     p_ref = rp.build_plan_reference(meas)
     p_opt = rp.build_plan(meas)
@@ -1206,6 +1310,209 @@ def test_rework8_swapped_axes_wcs_equals_reference():
     assert p_opt.links == p_ref.links
     assert p_opt.refusals == p_ref.refusals
     assert p_opt.sha256() == p_ref.sha256()
+
+
+# ---------------------------------------------------------------------------
+# 8f. REWORK-10: WCS sky-space star matching + massive refusal guard
+# ---------------------------------------------------------------------------
+
+def test_rework10_wcs_shifted_and_rotated_mosaic_matches_via_sky():
+    """REWORK-10 decisive regression: shifted (+200 px) and rotated (35 deg)
+    TAN-SIP frames with 0 raw pixel matches resolve via WCS sky matching and
+    recover exact per-channel factors on a 0-1 + (1.0, 1.3, 1.1) frame."""
+    shape = (600, 600)  # 0.6 x 0.6 deg at 1e-3 deg/px
+    w0 = _make_advanced_wcs(55.0, 22.0, shape=shape, rot=0.0, sip=True)
+    # Shifted +200 px RA, +100 px Dec and rotated 35 deg (~40% real overlap)
+    w1 = _make_advanced_wcs(55.20, 22.10, shape=shape, rot=35.0, sip=True)
+    # Shifted -120 px RA, -80 px Dec and rotated -20 deg, [0,1] + color response
+    w2 = _make_advanced_wcs(54.88, 21.92, shape=shape, rot=-20.0, sip=True)
+
+    ov01 = rp.footprint_overlap_fraction(w0, shape, w1, shape)
+    ov02 = rp.footprint_overlap_fraction(w0, shape, w2, shape)
+    assert ov01 >= 0.30 and ov02 >= 0.30
+
+    # Shared celestial sky catalog rendered into real pixel images
+    rng = np.random.default_rng(1010)
+    n_cat = 420
+    sky_ra = rng.uniform(54.45, 55.65, n_cat)
+    sky_dec = rng.uniform(21.55, 22.55, n_cat)
+    sky_flux = rng.uniform(450.0, 1100.0, n_cat)
+    # Ensure a couple of bright saturated stars so gmax sets sat floor ~4000
+    sky_ra = np.append(sky_ra, [55.0, 55.15, 54.90])
+    sky_dec = np.append(sky_dec, [22.0, 22.05, 21.95])
+    sky_flux = np.append(sky_flux, [10000.0, 10000.0, 10000.0])
+
+    def _render(wcs, ch_scale, n_seed):
+        H, W = shape
+        y, x = np.mgrid[:H, :W]
+        px, py = wcs.all_world2pix(sky_ra, sky_dec, 0)
+        keep = (px >= 10.0) & (px <= W - 10.0) & (py >= 10.0) & (py <= H - 10.0)
+        img2d = np.full((H, W), 200.0, dtype=np.float64)
+        for sx, sy, fl in zip(px[keep], py[keep], sky_flux[keep]):
+            img2d += fl * np.exp(-((y - sy) ** 2 + (x - sx) ** 2) / (2 * 1.6 ** 2))
+        rng_n = np.random.default_rng(n_seed)
+        ch = [
+            (img2d + rng_n.normal(0.0, 4.0, (H, W))) * float(ch_scale[c])
+            for c in range(3)
+        ]
+        return np.clip(np.stack(ch, 0), 0.0, None).astype(np.float64)
+
+    img0 = _render(w0, (1.0, 1.0, 1.0), 1)
+    img1 = _render(w1, (1.0, 1.0, 1.0), 2)
+    img2 = _render(w2, (1.0 / 65535.0, 1.3 / 65535.0, 1.1 / 65535.0), 3)
+
+    m0 = rp.FrameMeasurement("f0_anchor.fits", shape, w0, *rp.detect_stars(img0))
+    m1 = rp.FrameMeasurement("f1_rot35.fits", shape, w1, *rp.detect_stars(img1))
+    m2 = rp.FrameMeasurement("f2_01_rgb.fits", shape, w2, *rp.detect_stars(img2))
+
+    # Confirm the old raw-pixel bug would have failed completely (near 0 raw matches)
+    raw_n01, _, _ = rp.match_indices(m0.pos, m1.pos)
+    assert raw_n01 < 5, f"expected raw pixel match ~0, got {raw_n01}"
+
+    p_ref = rp.build_plan_reference([m0, m1, m2])
+    p_opt = rp.build_plan([m0, m1, m2])
+    p_ref.assert_resolved()
+    p_opt.assert_resolved()
+    assert p_opt.factors == p_ref.factors
+    assert p_opt.links == p_ref.links
+    assert p_opt.sha256() == p_ref.sha256()
+
+    for link in p_opt.links:
+        assert link["n_unique"] >= 30
+    assert p_opt.factors["f1_rot35.fits"] == pytest.approx([1.0, 1.0, 1.0], rel=5e-3)
+    expected_f2 = [65535.0, 65535.0 / 1.3, 65535.0 / 1.1]
+    assert p_opt.factors["f2_01_rgb.fits"] == pytest.approx(expected_f2, rel=5e-3)
+
+
+def test_rework10_wcs_same_pixels_different_sky_refused():
+    """REWORK-10 negative control: two frames sharing identical raw pixel (x, y)
+    coordinates whose WCS pointings differ by 50 px on the sky MUST NOT match
+    (n_unique == 0, explicit refusal)."""
+    shape = (500, 500)
+    w_a = _make_advanced_wcs(55.0, 22.0, shape=shape, rot=0.0)
+    # 50 px = 0.05 deg shift on sky -> ov ~ 0.90 >= 0.10, but same pixel coords
+    # correspond to completely different celestial stars!
+    w_b = _make_advanced_wcs(55.05, 22.05, shape=shape, rot=0.0)
+
+    # Spaced 8x8 lattice (step 45 px; 50 px sky shift => minimum distance
+    # >= 5*sqrt(2) = 7.07 px > 3.0 px match radius -> exact 0 sky coincidences!)
+    gx, gy = np.meshgrid(np.linspace(40.0, 355.0, 8), np.linspace(40.0, 355.0, 8))
+    pos = np.column_stack((gx.ravel(), gy.ravel()))
+    rng = np.random.default_rng(1020)
+    flux = rng.uniform(1000.0, 8000.0, (len(pos), 3))
+    peak = np.full(len(pos), 4000.0, dtype=np.float64)
+
+    ma = rp.FrameMeasurement("same_px_a.fits", shape, w_a, pos.copy(), flux.copy(), peak.copy())
+    mb = rp.FrameMeasurement("same_px_b.fits", shape, w_b, pos.copy(), flux.copy(), peak.copy())
+
+    p_ref = rp.build_plan_reference([ma, mb])
+    p_opt = rp.build_plan([ma, mb])
+    assert not p_opt.is_resolved()
+    assert p_opt.unresolved() == ["same_px_b.fits"]
+    assert p_opt.refusals[0]["best_common_stars"] == 0
+    assert p_opt.factors == p_ref.factors
+    assert p_opt.refusals == p_ref.refusals
+    assert p_opt.sha256() == p_ref.sha256()
+
+
+def test_rework10_wcs_different_pixel_scales_and_frames():
+    """REWORK-10: mixed pixel scales (2.4\"/px vs 1.2\"/px) and mixed frames
+    (ICRS vs FK5 J1950 swapped axes) match stars on the sky cleanly."""
+    from astropy.coordinates import FK5, SkyCoord
+    from astropy.wcs import WCS
+
+    sc_fk5 = SkyCoord(55.05, 22.02, unit="deg", frame="icrs").transform_to(
+        FK5(equinox="J1950")
+    )
+    # Instrument A: 2.4"/px ICRS, (500, 500) -> 0.333 x 0.333 deg
+    w_a = _make_advanced_wcs(
+        55.0, 22.0, shape=(500, 500), rot=0.0, scale=2.4 / 3600.0
+    )
+    # Instrument B: 1.2"/px ICRS, (900, 900) -> 0.30 x 0.30 deg, rotated 28 deg
+    w_b = _make_advanced_wcs(
+        55.03, 22.01, shape=(900, 900), rot=28.0, scale=1.2 / 3600.0, sip=True
+    )
+    # Instrument C: 1.8"/px FK5 J1950 with SWAPPED axes (DEC--TAN, RA---TAN)
+    w_c = WCS(naxis=2)
+    w_c.wcs.ctype = ["DEC--TAN", "RA---TAN"]
+    w_c.wcs.crpix = [300.0, 300.0]
+    w_c.wcs.crval = [sc_fk5.dec.deg, sc_fk5.ra.deg]
+    sc_c = 1.8 / 3600.0
+    w_c.wcs.cdelt = [sc_c, -sc_c]
+    w_c.wcs.radesys = "FK5"
+    w_c.wcs.equinox = 1950.0
+    w_c.wcs.set()
+
+    cat = _get_sky_catalog(55.0, 22.0, half_ra=0.25, half_dec=0.25, n_stars=140, seed=1030)
+    ma = _project_catalog_to_meas("inst_a.fits", w_a, (500, 500), cat, scale_flux=1.0, margin=15.0)
+    mb = _project_catalog_to_meas("inst_b_fine.fits", w_b, (900, 900), cat, scale_flux=(1.0, 1.25, 0.9), margin=15.0)
+    mc = _project_catalog_to_meas("inst_c_fk5_swap.fits", w_c, (600, 600), cat, scale_flux=0.5, margin=15.0)
+
+    p_ref = rp.build_plan_reference([ma, mb, mc])
+    p_opt = rp.build_plan([ma, mb, mc])
+    p_ref.assert_resolved()
+    p_opt.assert_resolved()
+    assert p_opt.factors == p_ref.factors
+    assert p_opt.links == p_ref.links
+    assert p_opt.sha256() == p_ref.sha256()
+    assert p_opt.factors["inst_b_fine.fits"] == pytest.approx(
+        [1.0, 1.0 / 1.25, 1.0 / 0.9], rel=1e-4
+    )
+    assert p_opt.factors["inst_c_fk5_swap.fits"] == pytest.approx(
+        [2.0, 2.0, 2.0], rel=1e-4
+    )
+
+
+def test_rework10_massive_refusal_bounded_and_progress():
+    """REWORK-10: massive refusal (> _MAX_DETAILED_REFUSALS = 64) finishes in
+    < 5s, emits 'diagnosing refusals' progress, keeps all 299 unresolved
+    frames fail-closed, and matches build_plan_reference identically."""
+    import time
+
+    meas = []
+    # 300 frames across 30 spread sky pointings (10 frames per pointing, each
+    # with < 10 stars -> all 299 non-anchors fail the >= 30 stars guard;
+    # detailed diagnostic is capped at 64 so both opt & ref stay fast)
+    for i in range(300):
+        c = i // 10
+        w_i = _make_advanced_wcs(
+            20.0 + 1.0 * (c % 10) + 0.001 * (i % 10),
+            -10.0 + 1.0 * (c // 10) + 0.001 * (i % 5),
+            shape=(400, 400), rot=float(i % 15),
+        )
+        rng_i = np.random.default_rng(2000 + i)
+        pos = rng_i.uniform(40.0, 360.0, (8, 2))
+        flux = rng_i.uniform(1000.0, 5000.0, (8, 3))
+        peak = np.full(8, 3000.0, dtype=np.float64)
+        meas.append(rp.FrameMeasurement(f"m{i:03d}.fits", (400, 400), w_i, pos, flux, peak))
+
+    calls: list = []
+    t0 = time.perf_counter()
+    p_opt = rp.build_plan(
+        meas, progress_callback=lambda *a: calls.append(a)
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 5.0, f"massive refusal took {elapsed:.2f}s (> 5s)"
+
+    p_ref = rp.build_plan_reference(meas)
+    assert not p_opt.is_resolved()
+    assert len(p_opt.refusals) == 299
+    assert len(p_opt.unresolved()) == 299
+    assert p_opt.factors == p_ref.factors
+    assert p_opt.refusals == p_ref.refusals
+    assert p_opt.sha256() == p_ref.sha256()
+
+    # First _MAX_DETAILED_REFUSALS have numeric best_overlap/best_common_stars;
+    # remaining ones have None (bounded summary), still fail-closed
+    for k, rec in enumerate(p_opt.refusals):
+        if k < rp._MAX_DETAILED_REFUSALS:
+            assert rec["best_overlap"] is not None
+            assert rec["best_common_stars"] is not None
+        else:
+            assert rec["best_overlap"] is None
+            assert rec["best_common_stars"] is None
+
+    assert any("diagnosing refusals" in str(c[0]) for c in calls)
 
 
 # ---------------------------------------------------------------------------
