@@ -17637,6 +17637,100 @@ def _r55_cap_post_auto_cpu_decision(decision, ceiling):
     )
 
 
+def _r55_assert_post_auto_gpu_reprice(
+    previous: zsched.Candidate,
+    candidate: zsched.Candidate,
+    *,
+    effective_mode: str,
+    old_percell=None,
+    new_percell=None,
+    new_ref_cell_id: str | None = None,
+) -> None:
+    """Enforce no execution/VRAM/disk growth across post-auto GPU repricing.
+
+    When ``cell_gauge_mode='auto'`` freezes after the global gauge:
+
+    * ``auto -> global`` adds no per-cell gauge worker workspace, so no host,
+      device or disk byte dimension may grow either;
+    * ``auto -> per_cell`` reprices ``concurrent_producer_bytes`` from
+      cache-only to ``max(cache_owner, per_cell_norm_workspace)`` under the
+      admitted 90 % host budget and 15 % margin. At identical execution knobs
+      (``prefetch_units >= 1``, same tile/workers), ``host_peak_bytes``
+      legitimately reflects that newly priced producer workspace, exactly like
+      the CPU post-auto branch (:func:`_r55_cap_post_auto_cpu_decision`).
+
+    Execution knobs (backend, working-set class, tile, units_in_flight,
+    prefetch_units, workers_per_unit) are ALWAYS shrink-only. For per-Cell GPU
+    plans, the reference Cell may legitimately shift once per-Cell owners are
+    repriced, so tile and device-workspace non-growth are enforced per Cell on
+    every Cell entry, while the reference candidate's ``tile_px`` is bounded by
+    that reference Cell's own preflight tile.
+    """
+    resolved = zphot.resolve_cell_gauge_mode(effective_mode)
+    if old_percell is not None or new_percell is not None:
+        if old_percell is None or new_percell is None:
+            raise zsched.GrowthRejected(
+                "post-auto per-Cell GPU plan presence changed across repricing"
+            )
+        old_entries = {str(e.cell_id): e for e in old_percell.entries}
+        new_entries = {str(e.cell_id): e for e in new_percell.entries}
+        if set(old_entries) != set(new_entries):
+            raise zsched.GrowthRejected(
+                "post-auto per-Cell GPU active cell set changed across repricing"
+            )
+        for cid, entry in new_entries.items():
+            old_entry = old_entries[cid]
+            if int(entry.tile_px) > int(old_entry.tile_px):
+                raise zsched.GrowthRejected(
+                    f"post-auto per-Cell GPU tile grew for {cid}: "
+                    f"{old_entry.tile_px} -> {entry.tile_px}"
+                )
+            if int(entry.device_peak_bytes) > int(old_entry.device_peak_bytes):
+                raise zsched.GrowthRejected(
+                    f"post-auto per-Cell GPU device_peak_bytes grew for {cid}: "
+                    f"{old_entry.device_peak_bytes} -> {entry.device_peak_bytes}"
+                )
+        if new_ref_cell_id is not None and str(new_ref_cell_id) in old_entries:
+            ref_old_tile = int(old_entries[str(new_ref_cell_id)].tile_px)
+        else:
+            # When no explicit reference cell id is passed, every Cell's tile
+            # is already verified <= its own old tile above; bound the
+            # scheduler candidate's tile by the preflight per-Cell maximum.
+            ref_old_tile = max(int(e.tile_px) for e in old_entries.values())
+        knob_ceiling = replace(previous, tile_px=ref_old_tile)
+        zsched.assert_shrink_only(knob_ceiling, candidate)
+        if resolved != zphot.CELL_GAUGE_MODE_PER_CELL:
+            for cid, entry in new_entries.items():
+                old_entry = old_entries[cid]
+                if int(entry.host_aggregate_bytes) > int(
+                    old_entry.host_aggregate_bytes
+                ):
+                    raise zsched.GrowthRejected(
+                        "post-auto per-Cell GPU host_aggregate_bytes grew for "
+                        f"{cid} in mode {resolved!r}: "
+                        f"{old_entry.host_aggregate_bytes} -> "
+                        f"{entry.host_aggregate_bytes}"
+                    )
+        return
+
+    if resolved != zphot.CELL_GAUGE_MODE_PER_CELL:
+        zsched.assert_joint_shrink_only(previous, candidate)
+        return
+
+    zsched.assert_shrink_only(previous, candidate)
+    problems: list[str] = []
+    if int(candidate.device_peak_bytes) > int(previous.device_peak_bytes):
+        problems.append(
+            "device_peak_bytes increased "
+            f"{previous.device_peak_bytes} -> {candidate.device_peak_bytes}"
+        )
+    if int(candidate.disk_bytes) > int(previous.disk_bytes):
+        problems.append(
+            f"disk_bytes increased {previous.disk_bytes} -> {candidate.disk_bytes}"
+        )
+    if problems:
+        raise zsched.GrowthRejected("; ".join(problems))
+
 
 
 # ---------------------------------------------------------------------------
@@ -18887,6 +18981,7 @@ def _r55_active_gpu_decide(
     restored_gauge_resident_bytes=None,
     percell_enabled=False,
     percell_frozen=None,
+    percell_tile_caps=None,
     cell_gauge_mode=None,
     facts_override=None,
     execution_ceiling=None,
@@ -19016,6 +19111,18 @@ def _r55_active_gpu_decide(
     )
 
     def _single_for(cell):
+        cell_max_tile = max_gpu_tile
+        if (
+            percell_tile_caps is not None
+            and str(cell.cell_id) in percell_tile_caps
+            and percell_tile_caps[str(cell.cell_id)] is not None
+        ):
+            cap_val = int(percell_tile_caps[str(cell.cell_id)])
+            cell_max_tile = (
+                cap_val
+                if cell_max_tile is None
+                else min(int(cell_max_tile), cap_val)
+            )
         ctx = _r55_percell_reference_ctx(cell_ctxs, cell.cell_id)
         ref_bundle = replace(
             bundle,
@@ -19041,10 +19148,11 @@ def _r55_active_gpu_decide(
             frame_ids=frame_ids,
             gpu_probe=gpu_probe,
             readiness=readiness,
-            max_gpu_tile=max_gpu_tile,
+            max_gpu_tile=cell_max_tile,
             gauge_restored=gauge_restored,
             restored_gauge_resident_bytes=restored_gauge_resident_bytes,
             cell_gauge_mode=cell_gauge_mode,
+            facts_override=facts_override,
             execution_ceiling=execution_ceiling,
         )
 
@@ -19116,6 +19224,7 @@ def _r55_active_gpu_decide(
                 selection_budget_bytes=int(single.gpu_selection_budget_bytes),
                 storage_profile=_profile,
                 max_gpu_tile=max_gpu_tile,
+                max_gpu_tile_by_cell=percell_tile_caps,
                 margin_num=int(
                     single.facts.get("margin_num", renv.DEFAULT_MARGIN_NUM)
                 ),
@@ -28727,6 +28836,14 @@ def _run_single(
                 _post_auto_old_percell = getattr(
                     _post_auto_old_decision, "percell_plan", None
                 )
+                _post_auto_percell_caps = (
+                    None
+                    if _post_auto_old_percell is None
+                    else {
+                        str(entry.cell_id): int(entry.tile_px)
+                        for entry in _post_auto_old_percell.entries
+                    }
+                )
                 _post_auto_decision = _r55_active_gpu_decide(
                     bundle=_r55_active_bundle,
                     cell_ctxs=_r55_active_bundle.cell_ctxs,
@@ -28739,8 +28856,13 @@ def _run_single(
                     readiness=_r55_readiness,
                     # The post-gauge authority may only shrink the tile that
                     # survived preflight; recovered VRAM cannot buy growth.
-                    max_gpu_tile=int(
-                        _post_auto_old_mapping["gpu_streaming_tile"]
+                    # In per-Cell GPU mode each Cell has its own preflight tile
+                    # ceiling, so edge Cells are capped at their own tile
+                    # rather than collapsed to the deepest reference Cell's.
+                    max_gpu_tile=(
+                        None
+                        if _post_auto_old_percell is not None
+                        else int(_post_auto_old_mapping["gpu_streaming_tile"])
                     ),
                     gauge_restored=_resume_gauge_restored,
                     restored_gauge_resident_bytes=(
@@ -28748,17 +28870,9 @@ def _run_single(
                     ),
                     percell_enabled=bool(_post_auto_old_percell is not None),
                     percell_frozen=None,
+                    percell_tile_caps=_post_auto_percell_caps,
                     cell_gauge_mode=_post_auto_mode,
-                    # Whole-run GPU decisions can preserve the already-paid
-                    # global-gauge/credit facts while rebuilding every
-                    # post-gauge context.  Experimental per-Cell GPU plans must
-                    # be rebuilt from their real Cells because their owner map
-                    # itself changes with the effective mode.
-                    facts_override=(
-                        None
-                        if _post_auto_old_percell is not None
-                        else _post_auto_old_decision.facts
-                    ),
+                    facts_override=_post_auto_old_decision.facts,
                     execution_ceiling=_post_auto_old_candidate,
                 )
                 (
@@ -28771,21 +28885,24 @@ def _run_single(
                     initial_bundle=_r55_active_bundle,
                     decision=_post_auto_decision,
                 )
-                zsched.assert_joint_shrink_only(
-                    _post_auto_old_candidate, _post_auto_candidate
+                _post_auto_active_cells = (
+                    (_post_auto_decision.facts or {}).get("active") or ()
                 )
-                if _post_auto_old_percell is not None:
-                    _old_tiles = {
-                        str(entry.cell_id): int(entry.tile_px)
-                        for entry in _post_auto_old_percell.entries
-                    }
-                    for _entry in _post_auto_decision.percell_plan.entries:
-                        if int(_entry.tile_px) > int(_old_tiles[_entry.cell_id]):
-                            raise zsched.GrowthRejected(
-                                "post-auto per-Cell GPU tile grew for "
-                                f"{_entry.cell_id}: {_old_tiles[_entry.cell_id]} "
-                                f"-> {_entry.tile_px}"
-                            )
+                _post_auto_ref_cid = (
+                    str(_post_auto_active_cells[0][0].cell_id)
+                    if len(_post_auto_active_cells) == 1
+                    else None
+                )
+                _r55_assert_post_auto_gpu_reprice(
+                    _post_auto_old_candidate,
+                    _post_auto_candidate,
+                    effective_mode=_post_auto_mode,
+                    old_percell=_post_auto_old_percell,
+                    new_percell=getattr(
+                        _post_auto_decision, "percell_plan", None
+                    ),
+                    new_ref_cell_id=_post_auto_ref_cid,
+                )
                 _r55_active_gpu_decision = _post_auto_decision
             else:
                 _post_auto_old_decision = _r55_active_decision
@@ -41958,6 +42075,13 @@ def run_zegrid_mode(
             # admitted budget/margin/reservation snapshot.
             try:
                 _clear_shadow_run_context()
+            except Exception:
+                pass
+            # Disarm run-scoped relative-photometry decode factors on EVERY
+            # outcome so no later direct decode helper in the same process
+            # inherits factors from a completed/aborted run.
+            try:
+                _arm_relative_photometry_factors(None)
             except Exception:
                 pass
 

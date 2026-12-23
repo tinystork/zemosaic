@@ -63,3 +63,5 @@ def _isolate_zegrid_storage_profile():
     finally:
         if saved is not None:
             _zz._STACK_STORAGE_PROFILE = saved
+        if hasattr(_zz, "_arm_relative_photometry_factors"):
+            _zz._arm_relative_photometry_factors(None)

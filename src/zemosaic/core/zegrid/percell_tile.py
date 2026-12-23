@@ -629,6 +629,7 @@ def build_percell_plan(
     storage_profile: str,
     observations: Sequence[Any] = (),
     max_gpu_tile: int | None = None,
+    max_gpu_tile_by_cell: Mapping[str, Any] | None = None,
     margin_num: int = int(renv.DEFAULT_MARGIN_NUM),
     margin_den: int = int(renv.DEFAULT_MARGIN_DEN),
 ) -> PerCellPlan:
@@ -671,14 +672,30 @@ def build_percell_plan(
                 f"({device_budget} B); the GPU cannot cover this Cell"
             )
         full_ladder = active_gpu_tile_ladder(int(max_tile))
-        if max_gpu_tile is not None:
+        cell_tile_cap = max_gpu_tile
+        if (
+            max_gpu_tile_by_cell is not None
+            and str(facts.cell_id) in max_gpu_tile_by_cell
+            and max_gpu_tile_by_cell[str(facts.cell_id)] is not None
+        ):
+            per_cell_cap = _as_plain_int(
+                max_gpu_tile_by_cell[str(facts.cell_id)],
+                f"max_gpu_tile_by_cell[{facts.cell_id!r}]",
+                minimum=1,
+            )
+            cell_tile_cap = (
+                per_cell_cap
+                if cell_tile_cap is None
+                else min(int(cell_tile_cap), int(per_cell_cap))
+            )
+        if cell_tile_cap is not None:
             full_ladder = tuple(
-                t for t in full_ladder if int(t) <= int(max_gpu_tile)
+                t for t in full_ladder if int(t) <= int(cell_tile_cap)
             )
         if not full_ladder:
             raise ValueError(
                 f"Cell {facts.cell_id!r} has no GPU rung at or below the frozen "
-                f"tile ceiling {max_gpu_tile}"
+                f"tile ceiling {cell_tile_cap}"
             )
         device_by_tile = {
             int(t): _device_peak(n, int(t)) for t in full_ladder
