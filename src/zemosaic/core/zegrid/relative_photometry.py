@@ -103,6 +103,14 @@ MAX_STARS = 250
 STAR_MARGIN_PX = 15
 #: Decimal places kept on the coefficients (deterministic identity values).
 COEFF_DECIMALS = 6
+#: Maximum fraction of unresolved frames accepted as an explicit, bounded
+#: exclusion in product mode (REWORK-11: <= 10 % allowed; > 10 % refuses
+#: fail-closed to protect against split mosaic islands).
+MAX_EXCLUDED_FRACTION = 0.10
+#: Maximum BFS parent expansions per spatial sky bin on large corpora
+#: (n_frames > _SPATIAL_BIN_CAP_MIN_FRAMES) — 1 primary + up to 4 backups.
+_MAX_PARENTS_PER_SKY_BIN = 5
+_SPATIAL_BIN_CAP_MIN_FRAMES = 128
 #: Maximum number of unresolved frames that receive an exhaustive pairwise
 #: refusal diagnostic (best_overlap / best_common_stars); beyond this cap,
 #: remaining unresolved frames are still explicitly refused (fail-closed) with
@@ -857,6 +865,47 @@ class RelativePhotometryPlan:
             )
         raise UnderConstrainedError("\n".join(lines))
 
+    def assert_acceptable(
+        self, max_excluded_fraction: float = MAX_EXCLUDED_FRACTION
+    ) -> None:
+        """Fail-closed bounded-exclusion gate (REWORK-11, default <= 10 %).
+
+        Allows up to ``max_excluded_fraction`` of unlinked frames to be
+        explicitly excluded when a connected majority component can still be
+        normalized around the anchor. Strictly refuses (raises
+        :class:`UnderConstrainedError`) above ``max_excluded_fraction`` or when
+        fewer than 2 frames remain resolved on a multi-frame corpus.
+        """
+        if self.is_resolved():
+            return
+        unresolved = self.unresolved()
+        n_res = int(len(self._factors))
+        n_exc = int(len(unresolved))
+        total = n_res + n_exc
+        if total <= 0 or n_res == 0 or (total >= 2 and n_res < 2):
+            raise UnderConstrainedError(
+                f"relative photometric normalization REFUSED: "
+                f"{n_res}/{total} frame(s) resolved, {n_exc} excluded "
+                f"(cannot form a photometric network around anchor "
+                f"{self._anchor_frame_id!r})"
+            )
+        frac = float(n_exc) / float(total)
+        limit = float(max_excluded_fraction)
+        if frac > limit:
+            pct = 100.0 * frac
+            lim_pct = 100.0 * limit
+            lines = [
+                f"relative photometric normalization REFUSED: "
+                f"{n_exc}/{total} frame(s) ({pct:.2f}%) could not be linked to "
+                f"anchor {self._anchor_frame_id!r}, exceeding "
+                f"max_excluded_fraction={limit:.2f} ({lim_pct:.1f}%)"
+            ]
+            for r in self._refusals[:12]:
+                lines.append(f"  - {r['frame_id']}: {r['reason']}")
+            if len(self._refusals) > 12:
+                lines.append(f"  ... (+{len(self._refusals) - 12} more)")
+            raise UnderConstrainedError("\n".join(lines))
+
     # -- serialization -------------------------------------------------------
     def to_dict(self) -> dict:
         return {
@@ -1367,6 +1416,11 @@ def _build_plan_impl(
     star_u: list[np.ndarray | None] = [None] * n_frames
     star_orig_idx: list[np.ndarray | None] = [None] * n_frames
     scale_rad: list[float | None] = [None] * n_frames
+    # REWORK-11: identical 5-point ICRS center + diagonal FOV for spatial
+    # diversity binning (computed identically for _prefilter=True and False).
+    center_ra: list[float | None] = [None] * n_frames
+    center_dec: list[float | None] = [None] * n_frames
+    fov_deg_list: list[float | None] = [None] * n_frames
 
     need_overlap_geom = bool(_prefilter and overlap_fn is None)
     need_any_wcs = any(w is not None for w in wcs_list)
@@ -1434,6 +1488,9 @@ def _build_plan_impl(
                             lat_stars = lat_comb[len(x_all):len(x_all) + n_stars_i]
                             lon_sc = lon_comb[-3:]
                             lat_sc = lat_comb[-3:]
+                            # 4 corners sit at [n_41 - 4 : n_41] + center at sx[0]
+                            lon_5 = np.concatenate([lon_sc[:1], lon_all[n_41 - 4:n_41]])
+                            lat_5 = np.concatenate([lat_sc[:1], lat_all[n_41 - 4:n_41]])
 
                             grids_41[i] = (lon_all, lat_all)
                             grp = -1
@@ -1475,16 +1532,30 @@ def _build_plan_impl(
                                     ux[i], uy[i], uz[i], r_rad[i] = disk
                                     disk_valid[i] = True
                         else:
-                            x_comb = (
-                                np.concatenate([pos_arr[:, 0], sx])
-                                if n_stars_i > 0
-                                else sx
-                            )
-                            y_comb = (
-                                np.concatenate([pos_arr[:, 1], sy])
-                                if n_stars_i > 0
-                                else sy
-                            )
+                            if h > 0 and w > 0:
+                                cx4 = np.array([0.0, 0.0, float(w - 1), float(w - 1)], dtype=np.float64)
+                                cy4 = np.array([0.0, float(h - 1), 0.0, float(h - 1)], dtype=np.float64)
+                                x_comb = (
+                                    np.concatenate([pos_arr[:, 0], cx4, sx])
+                                    if n_stars_i > 0
+                                    else np.concatenate([cx4, sx])
+                                )
+                                y_comb = (
+                                    np.concatenate([pos_arr[:, 1], cy4, sy])
+                                    if n_stars_i > 0
+                                    else np.concatenate([cy4, sy])
+                                )
+                            else:
+                                x_comb = (
+                                    np.concatenate([pos_arr[:, 0], sx])
+                                    if n_stars_i > 0
+                                    else sx
+                                )
+                                y_comb = (
+                                    np.concatenate([pos_arr[:, 1], sy])
+                                    if n_stars_i > 0
+                                    else sy
+                                )
                             lon_comb, lat_comb = wcs.all_pix2world(x_comb, y_comb, 0)
                             lon_comb = np.asarray(lon_comb, dtype=np.float64)
                             lat_comb = np.asarray(lat_comb, dtype=np.float64)
@@ -1492,6 +1563,34 @@ def _build_plan_impl(
                             lat_stars = lat_comb[:n_stars_i]
                             lon_sc = lon_comb[-3:]
                             lat_sc = lat_comb[-3:]
+                            if h > 0 and w > 0:
+                                lon_5 = np.concatenate([lon_sc[:1], lon_comb[-7:-3]])
+                                lat_5 = np.concatenate([lat_sc[:1], lat_comb[-7:-3]])
+                            else:
+                                lon_5 = None
+                                lat_5 = None
+
+                        # Identical 5-point ICRS center + diagonal FOV for binning
+                        if lon_5 is not None and bool((np.isfinite(lon_5) & np.isfinite(lat_5)).all()):
+                            if ICRS is not None and isinstance(cel_frame, ICRS):
+                                ra_5, dec_5 = lon_5, lat_5
+                            elif SkyCoord is not None and ICRS is not None:
+                                sc_5 = SkyCoord(
+                                    lon_5, lat_5, unit="deg", frame=cel_frame
+                                ).transform_to(ICRS())
+                                ra_5 = np.asarray(sc_5.ra.deg, dtype=np.float64)
+                                dec_5 = np.asarray(sc_5.dec.deg, dtype=np.float64)
+                            else:
+                                ra_5, dec_5 = None, None
+                            if ra_5 is not None and dec_5 is not None:
+                                u5 = _sky_unit_vectors_from_radec(ra_5, dec_5)
+                                max_half = max(
+                                    2.0 * math.asin(min(1.0, 0.5 * float(np.linalg.norm(u5[k] - u5[0]))))
+                                    for k in range(1, 5)
+                                )
+                                center_ra[i] = float(ra_5[0])
+                                center_dec[i] = float(dec_5[0])
+                                fov_deg_list[i] = float(2.0 * math.degrees(max_half))
 
                         # Scale from the 3 central pixels
                         if bool((np.isfinite(lon_sc) & np.isfinite(lat_sc)).all()):
@@ -1544,6 +1643,23 @@ def _build_plan_impl(
             if need_overlap_geom:
                 _geom_progress(i + 1, n_frames)
 
+    # REWORK-11: assign deterministic spatial bins (identical for _prefilter=True/False)
+    bin_keys: list[Any] = [None] * n_frames
+    if overlap_fn is None:
+        valid_fovs = [f for f in fov_deg_list if f is not None and f > 0.0 and math.isfinite(f)]
+        if valid_fovs:
+            median_fov_deg = float(np.median(np.asarray(valid_fovs, dtype=np.float64)))
+            bin_deg = max(0.05, 0.25 * median_fov_deg)
+            for i in range(n_frames):
+                ra_c = center_ra[i]
+                dec_c = center_dec[i]
+                if ra_c is not None and dec_c is not None and math.isfinite(ra_c) and math.isfinite(dec_c):
+                    dec_clamped = max(-90.0, min(90.0, float(dec_c)))
+                    dec_bin = int(round(dec_clamped / bin_deg))
+                    ra_step = bin_deg / max(0.1, math.cos(math.radians(dec_clamped)))
+                    ra_bin = int(math.floor((float(ra_c) % 360.0) / ra_step))
+                    bin_keys[i] = (dec_bin, ra_bin)
+
     # Exact symmetric & directed overlap caches (lazy on-demand)
     exact_pair_ov: dict[tuple[int, int], float] = {}
     dir_ov: dict[tuple[int, int], float] = {}
@@ -1589,7 +1705,19 @@ def _build_plan_impl(
                 f = 0.0
             else:
                 try:
-                    tx, ty = wt.all_world2pix(ra_from, dec_from, 0)
+                    if (
+                        not wt.has_distortion
+                        and wt.sip is None
+                        and getattr(wt, "wcs", None) is not None
+                        and int(wt.wcs.naxis) == 2
+                    ):
+                        pix = wt.wcs.s2p(
+                            np.column_stack((ra_from, dec_from)), 0
+                        )["pixcrd"]
+                        tx = pix[:, 0]
+                        ty = pix[:, 1]
+                    else:
+                        tx, ty = wt.all_world2pix(ra_from, dec_from, 0)
                     finite = np.isfinite(tx) & np.isfinite(ty)
                     if not bool(finite.any()):
                         f = 0.0
@@ -1756,103 +1884,219 @@ def _build_plan_impl(
             shape_a=shape_list[a_i], shape_b=shape_list[b_i],
         )
 
-    resolved_mask = np.zeros(n_frames, dtype=bool)
-    resolved_mask[0] = True
-    resolved_count = 1  # the anchor is resolved by construction
-    queue: deque[int] = deque([0])
     all_indices = np.arange(n_frames, dtype=np.int64)
     _scan_state = [time.monotonic()]
-    _popped_parents = 0
+    _popped_parents = [0]
+    _cap_parents_per_bin = (n_frames > _SPATIAL_BIN_CAP_MIN_FRAMES)
 
-    while queue:
-        parent_idx = queue.popleft()
-        _popped_parents += 1
-        if progress_callback is not None:
-            _now = time.monotonic()
-            if (_now - _scan_state[0]) >= 1.0:
-                _scan_state[0] = _now
-                try:
-                    progress_callback(
-                        f"[ZEGRID] ZeGrid: building relative photometric plan — "
-                        f"resolved {int(resolved_count)}/{int(n_frames)} "
-                        f"(frontier {int(_popped_parents)}/{int(resolved_count)})",
-                        None, "INFO",
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-        parent_id = id_list[parent_idx]
-        if _prefilter and int(pos_counts[parent_idx]) < min_common_stars:
-            continue
-        unresolved = np.nonzero(~resolved_mask)[0]
-        if unresolved.size == 0:
-            break
-        if _prefilter:
+    def _explore_component(start_idx: int, already_assigned: np.ndarray):
+        """Run two-level spatial-diversity BFS starting from ``start_idx``."""
+        comp_resolved = np.zeros(n_frames, dtype=bool)
+        comp_resolved[start_idx] = True
+        comp_anchor = id_list[start_idx]
+        comp_factors: dict[str, list[float]] = {
+            comp_anchor: [1.0, 1.0, 1.0]
+        }
+        comp_links: list[dict] = []
+        comp_depth: dict[str, int] = {comp_anchor: 0}
+        comp_count = 1
+
+        primary_q: deque[int] = deque([start_idx])
+        secondary_q: deque[int] = deque()
+        seen_bins: set = set()
+        bin_order: list = []
+        bin_expansions: dict[Any, int] = {}
+        bin_secondary: dict[Any, list[int]] = {}
+        start_bk = bin_keys[start_idx]
+        if start_bk is not None:
+            seen_bins.add(start_bk)
+            bin_order.append(start_bk)
+
+        def _refill_secondary_queue() -> None:
+            per_bin: list[list[int]] = []
+            for bk in bin_order:
+                cands = bin_secondary.pop(bk, None)
+                if not cands:
+                    continue
+                used = bin_expansions.get(bk, 0)
+                budget = (
+                    max(0, _MAX_PARENTS_PER_SKY_BIN - used)
+                    if _cap_parents_per_bin
+                    else len(cands)
+                )
+                if budget <= 0:
+                    continue
+                cands.sort(key=lambda idx: (-int(pos_counts[idx]), int(idx)))
+                per_bin.append(cands[:budget])
+            if not per_bin:
+                return
+            max_len = max(len(t) for t in per_bin)
+            for tier in range(max_len):
+                for t in per_bin:
+                    if tier < len(t):
+                        secondary_q.append(t[tier])
+
+        while True:
+            if primary_q:
+                parent_idx = primary_q.popleft()
+            else:
+                if not secondary_q:
+                    _refill_secondary_queue()
+                if not secondary_q:
+                    break
+                parent_idx = secondary_q.popleft()
+
+            bk = bin_keys[parent_idx]
+            if bk is not None:
+                used = bin_expansions.get(bk, 0)
+                if _cap_parents_per_bin and used >= _MAX_PARENTS_PER_SKY_BIN:
+                    continue
+                bin_expansions[bk] = used + 1
+
+            _popped_parents[0] += 1
+            if progress_callback is not None:
+                _now = time.monotonic()
+                if (_now - _scan_state[0]) >= 1.0:
+                    _scan_state[0] = _now
+                    try:
+                        progress_callback(
+                            f"[ZEGRID] ZeGrid: building relative photometric plan — "
+                            f"resolved {int(comp_count)}/{int(n_frames)} "
+                            f"(frontier {int(_popped_parents[0])}/{int(comp_count)})",
+                            None, "INFO",
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            if int(pos_counts[parent_idx]) < min_common_stars:
+                continue
+            blocked = comp_resolved | already_assigned
+            unresolved = np.nonzero(~blocked)[0]
+            if unresolved.size == 0:
+                break
             unresolved = unresolved[pos_counts[unresolved] >= min_common_stars]
             if unresolved.size == 0:
                 continue
-        candidates = _filter_candidates_for(parent_idx, unresolved)
-        for child_idx in candidates.tolist():
-            if resolved_mask[child_idx]:
-                continue
-            ov = _pair_overlap_bfs(parent_idx, child_idx)
-            if ov < min_overlap_fraction:
-                continue
-            est = _estimate_pair_indices(
-                parent_idx, child_idx, min_n_required=min_common_stars
-            )
-            channel_counts = {
-                str(c): int(est["channels"][c]["n"])
-                for c in CHANNEL_NAMES
-            }
-            if min(channel_counts.values()) < min_common_stars:
-                continue
-            child_id = id_list[child_idx]
-            pf = factors[parent_id]
-            coeffs = []
-            for c in range(3):
-                q = est["channels"][CHANNEL_NAMES[c]]["coeff_to_apply_to_child"]
-                # ``q`` IS the factor to apply to the child to bring it to the
-                # parent's scale (median of parent/child flux). Applying the
-                # parent's own anchor factor afterwards gives the child's
-                # anchor factor: factor(child) = factor(parent) * q.
-                coeffs.append(_round_coeff(pf[c] * q))
-            child_links = {}
-            for c in CHANNEL_NAMES:
-                e = est["channels"][c]
-                child_links[str(c)] = {
-                    "n": int(e["n"]),
-                    "median_ratio_b_over_a": (
-                        float(e["median_ratio_b_over_a"])
-                        if e["median_ratio_b_over_a"] is not None else None
-                    ),
-                    "coeff_to_apply_to_child": (
-                        float(e["coeff_to_apply_to_child"])
-                        if e["coeff_to_apply_to_child"] is not None else None
-                    ),
-                    "mad_ratio": (
-                        float(e["mad_ratio"])
-                        if e["mad_ratio"] is not None else None
-                    ),
+            parent_id = id_list[parent_idx]
+            candidates = _filter_candidates_for(parent_idx, unresolved)
+            for child_idx in candidates.tolist():
+                if comp_resolved[child_idx] or already_assigned[child_idx]:
+                    continue
+                ov = _pair_overlap_bfs(parent_idx, child_idx)
+                if ov < min_overlap_fraction:
+                    continue
+                est = _estimate_pair_indices(
+                    parent_idx, child_idx, min_n_required=min_common_stars
+                )
+                channel_counts = {
+                    str(c): int(est["channels"][c]["n"])
+                    for c in CHANNEL_NAMES
                 }
-            depth = int(links_depth[parent_id]) + 1 if parent_id in links_depth else 1
-            factors[child_id] = coeffs
-            links.append(
-                {
-                    "frame_id": child_id,
-                    "parent_frame_id": parent_id,
-                    "depth": depth,
-                    "overlap_fraction": float(ov),
-                    # REWORK-1 M1: UNIQUE common-star count (bijective match),
-                    # published in the plan and therefore in the manifest.
-                    "n_unique": int(est["n_unique"]),
-                    "channels": child_links,
-                }
-            )
-            links_depth[child_id] = depth
-            resolved_mask[child_idx] = True
-            queue.append(child_idx)
-            resolved_count += 1
-            _plan_progress(resolved_count, n_frames)
+                if min(channel_counts.values()) < min_common_stars:
+                    continue
+                child_id = id_list[child_idx]
+                pf = comp_factors[parent_id]
+                coeffs = []
+                for c in range(3):
+                    q = est["channels"][CHANNEL_NAMES[c]]["coeff_to_apply_to_child"]
+                    # ``q`` IS the factor to apply to the child to bring it to the
+                    # parent's scale (median of parent/child flux). Applying the
+                    # parent's own anchor factor afterwards gives the child's
+                    # anchor factor: factor(child) = factor(parent) * q.
+                    coeffs.append(_round_coeff(pf[c] * q))
+                child_links = {}
+                for c in CHANNEL_NAMES:
+                    e = est["channels"][c]
+                    child_links[str(c)] = {
+                        "n": int(e["n"]),
+                        "median_ratio_b_over_a": (
+                            float(e["median_ratio_b_over_a"])
+                            if e["median_ratio_b_over_a"] is not None else None
+                        ),
+                        "coeff_to_apply_to_child": (
+                            float(e["coeff_to_apply_to_child"])
+                            if e["coeff_to_apply_to_child"] is not None else None
+                        ),
+                        "mad_ratio": (
+                            float(e["mad_ratio"])
+                            if e["mad_ratio"] is not None else None
+                        ),
+                    }
+                depth = int(comp_depth[parent_id]) + 1 if parent_id in comp_depth else 1
+                comp_factors[child_id] = coeffs
+                comp_links.append(
+                    {
+                        "frame_id": child_id,
+                        "parent_frame_id": parent_id,
+                        "depth": depth,
+                        "overlap_fraction": float(ov),
+                        # REWORK-1 M1: UNIQUE common-star count (bijective match),
+                        # published in the plan and therefore in the manifest.
+                        "n_unique": int(est["n_unique"]),
+                        "channels": child_links,
+                    }
+                )
+                comp_depth[child_id] = depth
+                comp_resolved[child_idx] = True
+                comp_count += 1
+                cbk = bin_keys[child_idx]
+                if cbk is None:
+                    primary_q.append(child_idx)
+                elif cbk not in seen_bins:
+                    seen_bins.add(cbk)
+                    bin_order.append(cbk)
+                    primary_q.append(child_idx)
+                else:
+                    bin_secondary.setdefault(cbk, []).append(child_idx)
+                _plan_progress(comp_count, n_frames)
+        return comp_anchor, comp_factors, comp_links, comp_resolved
+
+    # REWORK-11: robust majority connected-component anchor selection.
+    # Fast-path: if ordered[0] resolves >= ceil(n_frames / 2), stop immediately!
+    global_visited = np.zeros(n_frames, dtype=bool)
+    best_anchor = anchor
+    best_factors: dict[str, list[float]] = {anchor: [1.0, 1.0, 1.0]}
+    best_links: list[dict] = []
+    best_resolved = np.zeros(n_frames, dtype=bool)
+    best_count = 0
+
+    for seed_idx in range(n_frames):
+        if global_visited[seed_idx]:
+            continue
+        remaining_unvisited = int((~global_visited).sum())
+        if remaining_unvisited <= best_count:
+            break
+        if int(pos_counts[seed_idx]) < min_common_stars:
+            global_visited[seed_idx] = True
+            if best_count == 0:
+                best_anchor = id_list[seed_idx]
+                best_factors = {best_anchor: [1.0, 1.0, 1.0]}
+                best_links = []
+                best_resolved = np.zeros(n_frames, dtype=bool)
+                best_resolved[seed_idx] = True
+                best_count = 1
+            if best_count * 2 >= n_frames:
+                break
+            continue
+        c_anchor, c_factors, c_links, c_resolved = _explore_component(
+            seed_idx, global_visited
+        )
+        c_count = int(len(c_factors))
+        global_visited |= c_resolved
+        if c_count > best_count:
+            best_anchor = c_anchor
+            best_factors = c_factors
+            best_links = c_links
+            best_resolved = c_resolved
+            best_count = c_count
+        # Fast-path: strict/ceil majority cannot be beaten by any remaining set
+        if best_count * 2 >= n_frames:
+            break
+
+    anchor = best_anchor
+    factors = best_factors
+    links = best_links
+    resolved_mask = best_resolved
 
     # Every measurement that got no coefficient is an explicit refusal.
     if not bool(resolved_mask.all()):
@@ -1896,6 +2140,30 @@ def _build_plan_impl(
             best_n = 0
             others = all_indices[all_indices != m_idx]
             cand_p = _filter_candidates_for(m_idx, others)
+            if _cap_parents_per_bin and cand_p.size > _MAX_PARENTS_PER_SKY_BIN:
+                by_bin: dict[Any, list[int]] = {}
+                none_bin: list[int] = []
+                for p_idx in cand_p.tolist():
+                    pbk = bin_keys[p_idx]
+                    if pbk is None:
+                        none_bin.append(p_idx)
+                    else:
+                        by_bin.setdefault(pbk, []).append(p_idx)
+                kept: list[int] = list(none_bin)
+                for pbk in sorted(by_bin.keys()):
+                    grp = by_bin[pbk]
+                    if len(grp) > _MAX_PARENTS_PER_SKY_BIN:
+                        grp.sort(
+                            key=lambda idx: (
+                                -int(resolved_mask[idx]),
+                                -int(pos_counts[idx]),
+                                int(idx),
+                            )
+                        )
+                        grp = grp[:_MAX_PARENTS_PER_SKY_BIN]
+                    kept.extend(grp)
+                kept.sort()
+                cand_p = np.asarray(kept, dtype=np.int64)
             for p_idx in cand_p.tolist():
                 ov = _pair_overlap_refusal(p_idx, m_idx, best_ov)
                 if ov > best_ov:
@@ -1908,14 +2176,34 @@ def _build_plan_impl(
                 n = min(int(est["channels"][c]["n"]) for c in CHANNEL_NAMES)
                 if n > best_n:
                     best_n = n
+            if best_ov < min_overlap_fraction and best_n < min_common_stars:
+                reason = (
+                    f"insufficient photometric constraint: best pair overlap "
+                    f"{best_ov:.3f} (< {min_overlap_fraction}) and best common "
+                    f"stars per channel {best_n} (< {min_common_stars})"
+                )
+            elif best_ov >= min_overlap_fraction and best_n < min_common_stars:
+                reason = (
+                    f"insufficient photometric constraint: best pair overlap "
+                    f"{best_ov:.3f} (>= {min_overlap_fraction}, OK) but best "
+                    f"common stars per channel {best_n} (< {min_common_stars})"
+                )
+            elif best_ov >= min_overlap_fraction and best_n >= min_common_stars:
+                reason = (
+                    f"disconnected from anchor component (best pair overlap "
+                    f"{best_ov:.3f} >= {min_overlap_fraction}, best common "
+                    f"stars per channel {best_n} >= {min_common_stars})"
+                )
+            else:
+                reason = (
+                    f"insufficient photometric constraint: best pair overlap "
+                    f"{best_ov:.3f} (< {min_overlap_fraction}) (best common "
+                    f"stars per channel {best_n} >= {min_common_stars})"
+                )
             refusals.append(
                 {
                     "frame_id": fid,
-                    "reason": (
-                        f"insufficient photometric constraint: best pair overlap "
-                        f"{best_ov:.3f} (< {min_overlap_fraction}) and/or best "
-                        f"common stars per channel {best_n} (< {min_common_stars})"
-                    ),
+                    "reason": reason,
                     "best_overlap": float(best_ov),
                     "best_common_stars": int(best_n),
                 }

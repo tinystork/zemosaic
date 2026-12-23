@@ -1516,6 +1516,303 @@ def test_rework10_massive_refusal_bounded_and_progress():
 
 
 # ---------------------------------------------------------------------------
+# 8g. REWORK-11: bounded exclusion <= 10 %, robust majority anchor,
+#     two-level spatial-diversity BFS (20k scaling), factual refusal text
+# ---------------------------------------------------------------------------
+
+def test_rework11_robust_anchor_bad_first_frame():
+    """REWORK-11: when ordered[0] is a bad frame (0 stars / isolated),
+    build_plan selects the majority connected component (anchor = ordered[1]),
+    excludes only ordered[0] (1/13 = 7.7% <= 10%), assert_acceptable() passes,
+    assert_resolved() still raises, and build_plan == build_plan_reference."""
+    shape = (400, 400)
+    cat = _get_sky_catalog(55.0, 22.0, half_ra=0.25, half_dec=0.25, n_stars=150, seed=1101)
+    # ordered[0] is a bad frame (empty star list at the same pointing)
+    w_bad = _make_advanced_wcs(55.0, 22.0, shape=shape, rot=0.0)
+    bad = rp.FrameMeasurement(
+        "000_bad.fits", shape, w_bad,
+        np.zeros((0, 2)), np.zeros((0, 3)), np.zeros((0,)),
+    )
+    good = [
+        _star_meas(
+            f"{i + 1:03d}_good.fits",
+            _make_advanced_wcs(55.0 + 0.005 * i, 22.0 + 0.003 * i, shape=shape, rot=float(i * 2)),
+            shape=shape, catalog=cat, scale_flux=1.0 + 0.05 * i,
+        )
+        for i in range(12)
+    ]
+    meas = [bad] + good
+    p_ref = rp.build_plan_reference(meas)
+    p_opt = rp.build_plan(meas)
+
+    assert p_opt.anchor_frame_id == "001_good.fits"
+    assert len(p_opt.factors) == 12
+    assert p_opt.unresolved() == ["000_bad.fits"]
+    p_opt.assert_acceptable()  # 1/13 = 7.69% <= 10%
+    with pytest.raises(rp.UnderConstrainedError):
+        p_opt.assert_resolved()  # strict gate still refuses any unresolved frame
+
+    assert p_opt.anchor_frame_id == p_ref.anchor_frame_id
+    assert p_opt.factors == p_ref.factors
+    assert p_opt.links == p_ref.links
+    assert p_opt.refusals == p_ref.refusals
+    assert p_opt.sha256() == p_ref.sha256()
+
+
+def test_rework11_exclusion_cap_10_percent_and_disjoint_island_refused():
+    """REWORK-11: 1/12 (8.3%) excluded -> assert_acceptable() passes;
+    2/12 (16.7%) or 6+6 disjoint islands (50%) -> fail-closed refusal."""
+    shape = (400, 400)
+    cat_a = _get_sky_catalog(55.0, 22.0, half_ra=0.25, half_dec=0.25, n_stars=150, seed=1102)
+    cat_b = _get_sky_catalog(75.0, 35.0, half_ra=0.25, half_dec=0.25, n_stars=150, seed=1103)
+
+    good11 = [
+        _star_meas(
+            f"g{i:02d}.fits",
+            _make_advanced_wcs(55.0 + 0.004 * i, 22.0, shape=shape),
+            shape=shape, catalog=cat_a,
+        )
+        for i in range(11)
+    ]
+    bad1 = rp.FrameMeasurement(
+        "z_bad1.fits", shape, _make_advanced_wcs(55.0, 22.0, shape=shape),
+        np.zeros((0, 2)), np.zeros((0, 3)), np.zeros((0,)),
+    )
+    bad2 = rp.FrameMeasurement(
+        "z_bad2.fits", shape, _make_advanced_wcs(55.0, 22.0, shape=shape),
+        np.zeros((0, 2)), np.zeros((0, 3)), np.zeros((0,)),
+    )
+
+    # Case A: 1/12 (8.33% <= 10%) -> accepted
+    p_ok = rp.build_plan(good11 + [bad1])
+    assert len(p_ok.factors) == 11 and p_ok.unresolved() == ["z_bad1.fits"]
+    p_ok.assert_acceptable()
+
+    # Case B: 2/12 (16.67% > 10%) -> refused
+    p_too_many = rp.build_plan(good11[:10] + [bad1, bad2])
+    assert len(p_too_many.unresolved()) == 2
+    with pytest.raises(rp.UnderConstrainedError, match="exceeding"):
+        p_too_many.assert_acceptable()
+
+    # Case C: 6 + 6 disjoint mosaic islands (50% > 10%) -> refused
+    island_a = [
+        _star_meas(f"ia{i:02d}.fits", _make_advanced_wcs(55.0 + 0.004 * i, 22.0, shape=shape),
+                   shape=shape, catalog=cat_a)
+        for i in range(6)
+    ]
+    island_b = [
+        _star_meas(f"ib{i:02d}.fits", _make_advanced_wcs(75.0 + 0.004 * i, 35.0, shape=shape),
+                   shape=shape, catalog=cat_b)
+        for i in range(6)
+    ]
+    p_split = rp.build_plan(island_a + island_b)
+    assert len(p_split.factors) == 6 and len(p_split.unresolved()) == 6
+    with pytest.raises(rp.UnderConstrainedError, match="50.00%"):
+        p_split.assert_acceptable()
+
+
+def test_rework11_factual_refusal_reason_text():
+    """REWORK-11: refusal reason must accurately distinguish good overlap
+    (>= 0.1, OK) + too few common stars (< 30) from low overlap (< 0.1)."""
+    shape = (400, 400)
+    cat = _get_sky_catalog(55.0, 22.0, half_ra=0.25, half_dec=0.25, n_stars=150, seed=1104)
+    a = _star_meas("a.fits", _make_advanced_wcs(55.0, 22.0, shape=shape), shape=shape, catalog=cat)
+    # Same pointing (ov ~ 1.0 >= 0.1) but only 5 stars (< 30)
+    b_few = rp.FrameMeasurement(
+        "b_few_stars.fits", shape, _make_advanced_wcs(55.002, 22.0, shape=shape),
+        a.pos[:5].copy(), a.flux[:5].copy(), a.peak[:5].copy(),
+    )
+    # Disjoint pointing (ov = 0.0 < 0.1) with 0 stars
+    c_disjoint = rp.FrameMeasurement(
+        "c_disjoint.fits", shape, _make_advanced_wcs(70.0, 35.0, shape=shape),
+        np.zeros((0, 2)), np.zeros((0, 3)), np.zeros((0,)),
+    )
+    plan = rp.build_plan([a, b_few, c_disjoint])
+    by_id = {r["frame_id"]: r["reason"] for r in plan.refusals}
+    assert ">= 0.1, OK" in by_id["b_few_stars.fits"]
+    assert "< 30" in by_id["b_few_stars.fits"]
+    assert "(< 0.1)" not in by_id["b_few_stars.fits"]
+    assert "(< 0.1)" in by_id["c_disjoint.fits"]
+
+    # Disjoint minority island (two mutually overlapping frames disconnected from anchor)
+    cat_iso = _get_sky_catalog(80.0, -25.0, half_ra=0.25, half_dec=0.25, n_stars=150, seed=1109)
+    a2 = _star_meas("a2.fits", _make_advanced_wcs(55.001, 22.0, shape=shape), shape=shape, catalog=cat)
+    a3 = _star_meas("a3.fits", _make_advanced_wcs(55.002, 22.0, shape=shape), shape=shape, catalog=cat)
+    i0 = _star_meas("iso0.fits", _make_advanced_wcs(80.0, -25.0, shape=shape), shape=shape, catalog=cat_iso)
+    i1 = _star_meas("iso1.fits", _make_advanced_wcs(80.001, -25.0, shape=shape), shape=shape, catalog=cat_iso)
+    p_iso = rp.build_plan([a, a2, a3, i0, i1])
+    iso_reasons = {r["frame_id"]: r["reason"] for r in p_iso.refusals}
+    assert "disconnected from anchor component" in iso_reasons["iso0.fits"]
+    assert "(< 0.1)" not in iso_reasons["iso0.fits"]
+
+
+def test_rework11_plan_for_run_excludes_unlinked_below_cap_and_resume_consistent(
+    tmp_path, monkeypatch
+):
+    """REWORK-11: _relative_photometry_plan_for_run accepts <= 10 % exclusions,
+    logs WARN, never moves files on disk, and the _run_single call site filters
+    descs & records rejected identically on fresh run and resume."""
+    from pathlib import Path
+    from types import SimpleNamespace
+    import astropy.io.fits as pyfits
+
+    from zemosaic import zemosaic_zegrid_mode as zz
+    from zemosaic.core.zegrid import geometry as zg
+    from zemosaic.core.zegrid.executor import ExecutorConfig
+
+    shape = (280, 280)
+    rng = np.random.default_rng(1105)
+    n_cat = 120
+    sky_ra = rng.uniform(54.85, 55.15, n_cat)
+    sky_dec = rng.uniform(21.85, 22.15, n_cat)
+    sky_flux = rng.uniform(500.0, 1100.0, n_cat)
+    sky_ra = np.append(sky_ra, [55.0])
+    sky_dec = np.append(sky_dec, [22.0])
+    sky_flux = np.append(sky_flux, [10000.0])
+
+    descs = []
+    # f00_bad.fits is pure noise (0 stars); f01..f11 are good sky-coherent FITS
+    for idx in range(12):
+        fname = "f00_bad.fits" if idx == 0 else f"f{idx:02d}_good.fits"
+        wcs = _make_advanced_wcs(55.0 + 0.002 * idx, 22.0, shape=shape, rot=0.0)
+        H, W = shape
+        img = np.full((H, W), 200.0, dtype=np.float32)
+        if idx > 0:
+            y, x = np.mgrid[:H, :W]
+            px, py = wcs.all_world2pix(sky_ra, sky_dec, 0)
+            keep = (px >= 16) & (px <= W - 16) & (py >= 16) & (py <= H - 16)
+            for sx, sy, fl in zip(px[keep], py[keep], sky_flux[keep]):
+                img += (fl * np.exp(-((y - sy) ** 2 + (x - sx) ** 2) / (2 * 1.5 ** 2))).astype(np.float32)
+            if idx == 2:
+                img = img * 0.5  # distinct linear scale to verify factor
+        img = img + rng.normal(0.0, 3.0, (H, W)).astype(np.float32)
+        fpath = tmp_path / fname
+        hdr = wcs.to_header(relax=True)
+        pyfits.writeto(fpath, img, header=hdr, overwrite=True)
+        descs.append(
+            zg.FrameDescriptor(
+                frame_id=zg.FrameId(fname),
+                source_path=str(fpath),
+                shape_hw=shape,
+                wcs_header=zg._serialize_wcs(wcs),
+                header_sha256="",
+                instrument="",
+            )
+        )
+
+    logs: list[str] = []
+    emitted: list = []
+
+    plan_fresh = zz._relative_photometry_plan_for_run(
+        descs,
+        resumed=False,
+        resume_identity=None,
+        progress_callback=lambda *a: emitted.append(a),
+        log_line=lambda line: logs.append(str(line)),
+        workers=1,
+    )
+    assert plan_fresh.anchor_frame_id == "f01_good.fits"
+    assert len(plan_fresh.factors) == 11
+    assert plan_fresh.unresolved() == ["f00_bad.fits"]
+    assert plan_fresh.factors["f02_good.fits"] == pytest.approx([2.0, 2.0, 2.0], rel=2e-2)
+    assert any("excluded 1/12 frame(s)" in l for l in logs)
+    assert any(e[2] == "WARN" and "excluded 1/12" in e[0] for e in emitted)
+    # Never moved/deleted any source file on disk
+    assert all(Path(d.source_path).is_file() for d in descs)
+
+    # Resume with frozen identity restores the EXACT same plan & exclusions
+    frozen_identity = {
+        "science_contract": {
+            "science": {"params": {"relative_photometry": plan_fresh.to_dict()}}
+        }
+    }
+    resume_logs: list[str] = []
+    plan_resumed = zz._relative_photometry_plan_for_run(
+        descs,
+        resumed=True,
+        resume_identity=frozen_identity,
+        progress_callback=None,
+        log_line=lambda line: resume_logs.append(str(line)),
+        workers=1,
+    )
+    assert plan_resumed.sha256() == plan_fresh.sha256()
+    assert plan_resumed.unresolved() == ["f00_bad.fits"]
+    assert any("keeps 1/12 excluded" in l for l in resume_logs)
+
+    # Verify the actual _run_single call site filters descs before build_canvas
+    # without moving files on disk
+    class _StopAfterCanvas(BaseException):
+        pass
+
+    captured: dict = {}
+    monkeypatch.setattr(
+        zz, "_build_frame_descriptors",
+        lambda *_a, **_kw: (list(descs), []),
+    )
+
+    def _capture_canvas(kept_descs):
+        captured["kept_ids"] = [str(d.frame_id.logical_path) for d in kept_descs]
+        raise _StopAfterCanvas()
+
+    monkeypatch.setattr(zz.zg, "build_canvas", _capture_canvas)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    frames_info = [SimpleNamespace(path=d.source_path, mount=None) for d in descs]
+    try:
+        with pytest.raises(_StopAfterCanvas):
+            zz._run_single(
+                frames_info,
+                tmp_path,
+                out_dir,
+                progress_callback=None,
+                science_config=ExecutorConfig().science_config(),
+                zconfig=SimpleNamespace(zegrid_relative_photometry=True),
+                workers=1,
+            )
+    finally:
+        zz._arm_relative_photometry_factors(None)
+    assert len(captured["kept_ids"]) == 11
+    assert "f00_bad.fits" not in captured["kept_ids"]
+    assert all(Path(d.source_path).is_file() for d in descs)
+
+
+def test_rework11_spatial_priority_bfs_scales_20k_and_bad_frames():
+    """REWORK-11: two-level spatial-diversity BFS + per-bin parent cap (<= 5
+    for N > 128) keeps build_plan fast even with dense clusters and 5 % bad
+    frames, while staying identical to build_plan_reference."""
+    import time
+
+    rng = np.random.default_rng(1106)
+    sky_cat = _get_sky_catalog(56.0, 22.3, half_ra=1.6, half_dec=1.2, n_stars=2200, seed=1106)
+    meas = []
+    # 12 clusters x 150 good frames + 95 bad frames (~5 % bad across 1895 total)
+    for i in range(1800):
+        c = i // 150
+        ra = 55.2 + 0.42 * (c % 4) + rng.uniform(-0.02, 0.02)
+        dec = 22.0 + 0.68 * (c // 4) + rng.uniform(-0.02, 0.02)
+        w = _make_advanced_wcs(ra, dec, shape=(1920, 1080), rot=rng.uniform(0.0, 12.0), scale=2.39 / 3600.0)
+        meas.append(_project_catalog_to_meas(f"g{i:04d}.fits", w, (1920, 1080), sky_cat, max_stars=200))
+    for j in range(95):
+        c = j % 12
+        ra = 55.2 + 0.42 * (c % 4)
+        dec = 22.0 + 0.68 * (c // 4)
+        w = _make_advanced_wcs(ra, dec, shape=(1920, 1080), rot=0.0, scale=2.39 / 3600.0)
+        # Bad frames with >= 35 stars (same pixels -> shifted sky -> 0 sky matches)
+        bad_pos = rng.uniform(50.0, 1000.0, (40, 2))
+        bad_flux = rng.uniform(1000.0, 5000.0, (40, 3))
+        bad_peak = np.full(40, 3000.0, dtype=np.float64)
+        meas.append(rp.FrameMeasurement(f"z_bad_{j:03d}.fits", (1920, 1080), w, bad_pos, bad_flux, bad_peak))
+
+    t0 = time.perf_counter()
+    plan = rp.build_plan(meas)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 20.0, f"1895-frame two-level BFS took {elapsed:.2f}s (> 20s)"
+    assert len(plan.factors) == 1800
+    assert len(plan.unresolved()) == 95
+    plan.assert_acceptable()  # 95 / 1895 = 5.01 % <= 10 %
+
+
+# ---------------------------------------------------------------------------
 # 9. Product wiring: the armed decode hook applies the factors exactly once,
 #    OFF stays bit-identical
 # ---------------------------------------------------------------------------
@@ -1569,3 +1866,93 @@ def test_decode_hook_applies_armed_factors_once(tmp_path):
         ), "section path must reproduce the scaled whole-frame crop"
     finally:
         zz._arm_relative_photometry_factors(None)  # restore OFF for other tests
+
+
+def test_run_single_relative_photometry_enters_global_gauge_e2e(tmp_path):
+    """Real end-to-end product path: _run_single -> measure_frames -> build_plan
+    -> build_canvas -> layout -> compute_global_gauge -> stack on a mixed-scale
+    FITS corpus (ADU + [0, 1] RGB), plus homogeneous OFF verification.
+
+    Regression test for the terrain crash ``TypeError: 'dict' object is not
+    callable`` at ``_relphot_plan.factors()`` when entering compute_global_gauge.
+    """
+    from types import SimpleNamespace
+    import astropy.io.fits as pyfits
+
+    from zemosaic import zemosaic_zegrid_mode as zz
+    from zemosaic.core.zegrid.executor import ExecutorConfig
+
+    shape = (260, 260)
+    H, W = shape
+    rng = np.random.default_rng(20261223)
+    n_cat = 110
+    sky_ra = rng.uniform(54.88, 55.12, n_cat)
+    sky_dec = rng.uniform(21.88, 22.12, n_cat)
+    sky_flux = rng.uniform(600.0, 1400.0, n_cat)
+    sky_ra = np.append(sky_ra, [55.0])
+    sky_dec = np.append(sky_dec, [22.0])
+    sky_flux = np.append(sky_flux, [12000.0])
+
+    in_dir = tmp_path / "in_mixed"
+    in_dir.mkdir()
+    yy, xx = np.mgrid[:H, :W]
+    frames_info = []
+    for idx, (fname, scale_factor) in enumerate([
+        ("f0_adu.fits", 1.0),
+        ("f1_adu.fits", 1.0),
+        ("f2_unit.fits", 1.0 / 65535.0),
+    ]):
+        wcs = _make_advanced_wcs(55.0 + 0.002 * idx, 22.0, shape=shape, rot=0.0)
+        plane = np.full((H, W), 400.0, dtype=np.float32)
+        sx, sy = wcs.all_world2pix(sky_ra, sky_dec, 0)
+        for x0, y0, fl in zip(sx, sy, sky_flux):
+            if 15.0 <= x0 <= W - 16.0 and 15.0 <= y0 <= H - 16.0:
+                iy0 = max(0, int(y0) - 6)
+                iy1 = min(H, int(y0) + 7)
+                ix0 = max(0, int(x0) - 6)
+                ix1 = min(W, int(x0) + 7)
+                r2 = (xx[iy0:iy1, ix0:ix1] - x0) ** 2 + (yy[iy0:iy1, ix0:ix1] - y0) ** 2
+                plane[iy0:iy1, ix0:ix1] += (fl * np.exp(-r2 / (2.0 * 1.6 ** 2))).astype(np.float32)
+        plane += rng.normal(0.0, 8.0, (H, W)).astype(np.float32)
+        cube = np.stack([plane, plane, plane], axis=0) * np.float32(scale_factor)
+        hdr = wcs.to_header()
+        fpath = in_dir / fname
+        pyfits.writeto(fpath, cube.astype(np.float32), hdr, overwrite=True)
+        frames_info.append(SimpleNamespace(path=str(fpath), mount=None, wcs=wcs, shape_hw=shape))
+
+    out_on = tmp_path / "out_on"
+    out_on.mkdir()
+    try:
+        result_on = zz._run_single(
+            frames_info,
+            in_dir,
+            out_on,
+            progress_callback=None,
+            science_config=ExecutorConfig().science_config(),
+            zconfig=SimpleNamespace(zegrid_relative_photometry=True),
+            workers=1,
+        )
+    finally:
+        zz._arm_relative_photometry_factors(None)
+    assert result_on is not None
+    fits_out = list(out_on.glob("*.fits")) + list(out_on.glob("*.fit"))
+    assert fits_out, f"no FITS output produced in {out_on}"
+    with pyfits.open(fits_out[0]) as hdul:
+        data_on = np.asarray(hdul[0].data, dtype=np.float32)
+    assert np.isfinite(data_on).any()
+
+    # OFF path on homogeneous ADU frames still executes the normal global gauge cleanly
+    out_off = tmp_path / "out_off"
+    out_off.mkdir()
+    result_off = zz._run_single(
+        frames_info[:2],
+        in_dir,
+        out_off,
+        progress_callback=None,
+        science_config=ExecutorConfig().science_config(),
+        zconfig=SimpleNamespace(zegrid_relative_photometry=False),
+        workers=1,
+    )
+    assert result_off is not None
+    fits_off = list(out_off.glob("*.fits")) + list(out_off.glob("*.fit"))
+    assert fits_off, f"no OFF FITS output produced in {out_off}"

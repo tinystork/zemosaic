@@ -25165,6 +25165,22 @@ def _relative_photometry_plan_for_run(
                 "ZeGrid: resume refused — the frozen relative-photometry plan "
                 f"is unreadable: {exc}"
             ) from exc
+        try:
+            plan.assert_acceptable()
+        except zrelph.UnderConstrainedError as exc:
+            raise RuntimeError(
+                "ZeGrid: resume refused — frozen relative-photometry plan "
+                f"exceeds the exclusion cap: {exc}"
+            ) from exc
+        _excluded_resumed = plan.unresolved()
+        if _excluded_resumed:
+            _total_resumed = len(plan.factors) + len(_excluded_resumed)
+            _pct_resumed = 100.0 * len(_excluded_resumed) / max(1, _total_resumed)
+            log_line(
+                f"ZeGrid: relative photometry resume keeps {len(_excluded_resumed)}/"
+                f"{_total_resumed} excluded frame(s) ({_pct_resumed:.2f}%) "
+                "excluded from the frozen run (no source files moved)"
+            )
         log_line(
             "ZeGrid: relative photometry RESTORED from the frozen identity — "
             f"anchor={plan.anchor_frame_id}, resolved={len(plan.factors)} "
@@ -25246,12 +25262,34 @@ def _relative_photometry_plan_for_run(
     )
     _plan_elapsed = time.monotonic() - _plan_t0
     try:
-        plan.assert_resolved()
+        plan.assert_acceptable()
     except zrelph.UnderConstrainedError as exc:
         log_line(str(exc))
         raise RuntimeError(
             "ZeGrid refused before the gauge: " + str(exc)
         ) from exc
+    _excluded = plan.unresolved()
+    if _excluded:
+        _total_rel = len(plan.factors) + len(_excluded)
+        _pct = 100.0 * len(_excluded) / max(1, _total_rel)
+        _cap_pct = 100.0 * float(zrelph.MAX_EXCLUDED_FRACTION)
+        _warn_hdr = (
+            f"ZeGrid: relative photometry excluded {len(_excluded)}/{_total_rel} "
+            f"frame(s) ({_pct:.2f}% <= {_cap_pct:.1f}% limit) that could not "
+            f"be linked to anchor {plan.anchor_frame_id!r} (no source files "
+            "moved or modified):"
+        )
+        _emit(_warn_hdr, lvl="WARN", callback=progress_callback)
+        log_line(_warn_hdr)
+        _by_fid = {str(r["frame_id"]): str(r["reason"]) for r in plan.refusals}
+        for _fid in _excluded[:25]:
+            _detail = f"  - {_fid}: {_by_fid.get(_fid, 'unlinked')}"
+            _emit(_detail, lvl="WARN", callback=progress_callback)
+            log_line(_detail)
+        if len(_excluded) > 25:
+            _more = f"  ... (+{len(_excluded) - 25} more excluded frame(s))"
+            _emit(_more, lvl="WARN", callback=progress_callback)
+            log_line(_more)
     log_line(
         "ZeGrid: relative photometry plan built in "
         f"{_plan_elapsed:.2f}s — anchor={plan.anchor_frame_id}, "
@@ -26372,6 +26410,35 @@ def _run_single(
                 log_line=_log_line,
                 workers=workers,
             )
+            _relphot_excluded_ids = set(_relphot_plan.unresolved())
+            if _relphot_excluded_ids:
+                _relphot_reasons = {
+                    str(r["frame_id"]): str(r["reason"])
+                    for r in _relphot_plan.refusals
+                }
+                _kept_descs = []
+                for _d in descs:
+                    _fid = str(_d.frame_id.logical_path)
+                    if _fid in _relphot_excluded_ids:
+                        rejected.append(
+                            {
+                                "path": str(_d.source_path),
+                                "reason": (
+                                    "relative_photometry_unlinked: "
+                                    + _relphot_reasons.get(_fid, "unlinked")
+                                ),
+                                "quarantine_status": "not_moved",
+                                "quarantine_destination": None,
+                            }
+                        )
+                    else:
+                        _kept_descs.append(_d)
+                descs = _kept_descs
+                if not descs:
+                    raise RuntimeError(
+                        "ZeGrid: relative photometry excluded all frames; "
+                        "cannot build a mosaic"
+                    )
             science_config = replace(
                 science_config, relative_photometry=_relphot_plan.to_dict()
             )
@@ -28463,7 +28530,7 @@ def _run_single(
                         # measured on normalized data; never a mix). ``None``
                         # keeps the historical gauge byte for byte.
                         relative_photometry=(
-                            _relphot_plan.factors()
+                            _relphot_plan.factors
                             if _relphot_plan is not None else None
                         ),
                         progress_callback=_gauge_progress,
