@@ -2941,9 +2941,36 @@ def _build_one_cell_cache(
                 "initializer": _relative_photometry_worker_init,
                 "initargs": (dict(_RELATIVE_PHOTOMETRY_FACTORS),),
             }
+        # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): intra-cell cache progress. On
+        # cells with hundreds/thousands of frames the cache build can exceed
+        # the 30 s activity-stale threshold, so each completed contribution is
+        # reported as ``phase="cache", tile=(current, total)`` through the
+        # worker-side live writer (the writer's own 2 s coalescing bounds the
+        # I/O). Composed with the caller's ``progress_callback`` when both the
+        # caller AND live telemetry are active; ``None`` keeps the historical
+        # pmap call shape byte-for-byte.
+        _cache_progress = None
+        _cell_live_id = getattr(cell, "cell_id", None)
+        if _STACK_LIVE_TELEMETRY is not None and _cell_live_id:
+            def _cache_progress(done, total):
+                try:
+                    _live_progress({
+                        "cell_id": str(_cell_live_id),
+                        "phase": "cache",
+                        "tile_current": int(done),
+                        "tile_total": max(1, int(total)),
+                    })
+                except Exception:  # noqa: BLE001 - telemetry never fatal
+                    pass
+                if progress_callback is not None:
+                    try:
+                        progress_callback(int(done), int(total))
+                    except Exception:  # noqa: BLE001 - best-effort compose
+                        pass
         results = zpar.pmap(
             _cell_cache_frame_worker, tasks, workers, meta=_pmap_meta,
-            observe=_observe, **_cache_init_kwargs,
+            observe=_observe, progress_callback=_cache_progress,
+            **_cache_init_kwargs,
         )
     except BaseException as _exc:
         # Only a VERIFIED cache-worker host allocation becomes a producer
@@ -5442,10 +5469,19 @@ def _run_cell_inmem(cache_dir, patch, config, progress_callback, fixed=None, til
         storage_info["provider"] = type(inmem_provider).__name__
         storage_info["sink"] = None
     request = zstream.build_streaming_request(config, inmem_provider.n_frames)
+    # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): intra-cell per-tile reduce probe.
+    # Armed ONLY when live telemetry is present and the cell is identified;
+    # ``None`` keeps the historical call shape byte-for-byte.
+    _stream_probe = None
+    if _STACK_LIVE_TELEMETRY is not None and cell_id is not None:
+        _stream_probe = functools.partial(
+            _stream_live_probe, _cid=str(cell_id)
+        )
     result = run_canonical_stack_streaming(
         inmem_provider, request, tile_size=tile_size, fixed=fixed,
         phase_profiler=phase_profiler,
         tile_observe=_make_tile_observe(cell_id),
+        progress_probe=_stream_probe,
     )
     sres = _build_cell_sres(result, frame_ids)
     mt = za.extract_minitile(patch, sres)
@@ -5472,6 +5508,13 @@ def _run_cell_stream(cache_dir, patch, config, progress_callback, tile_size=STRE
     _deferred = False
     try:
         request = zstream.build_streaming_request(config, provider.n_frames)
+        # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): intra-cell per-tile reduce probe
+        # (see ``_run_cell_inmem``). ``None`` keeps the historical shape.
+        _stream_probe = None
+        if _STACK_LIVE_TELEMETRY is not None and cell_id is not None:
+            _stream_probe = functools.partial(
+                _stream_live_probe, _cid=str(cell_id)
+            )
         if zsp.is_bounded(_profile):
             # FRESH sink for THIS cell run: never reused across cells/retries.
             sink = zrej.BoundedCountingRejectionSink(
@@ -5487,6 +5530,7 @@ def _run_cell_stream(cache_dir, patch, config, progress_callback, tile_size=STRE
                 tile_prefetch_base_aggregate_bytes=tile_prefetch_base_aggregate_bytes,
                 tile_prefetch_host_budget_bytes=tile_prefetch_host_budget_bytes,
                 tile_observe=_make_tile_observe(cell_id),
+                progress_probe=_stream_probe,
             )
         else:
             result = run_canonical_stack_streaming(
@@ -5498,6 +5542,7 @@ def _run_cell_stream(cache_dir, patch, config, progress_callback, tile_size=STRE
                 tile_prefetch_base_aggregate_bytes=tile_prefetch_base_aggregate_bytes,
                 tile_prefetch_host_budget_bytes=tile_prefetch_host_budget_bytes,
                 tile_observe=_make_tile_observe(cell_id),
+                progress_probe=_stream_probe,
             )
         if storage_info is not None:
             _prefetch_prov = result.provenance.get("tile_prefetch")
@@ -7548,11 +7593,24 @@ _STACK_LIVE_TELEMETRY = None
 #: coalescing/rate-limit state survives the cache -> write -> reduce -> finalize
 #: phases of the same cell. Bounded by the wave's own cell count.
 _STACK_LIVE_WRITERS: dict = {}
+#: ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): guard the per-cell writer registry.
+#: The GPU pipeline's PRODUCER thread and the CONSUMER (owner) thread touch the
+#: same process-global registry concurrently (each cell has its own writer, and
+#: producer/consumer touch a given cell sequentially — producer finishes before
+#: putting the unit on the queue — but the registry map itself must not be
+#: mutated while another thread reads it).
+_STACK_LIVE_WRITERS_LOCK = threading.RLock()
 #: Optional parent-side direct structured-activity emitter. Set ONLY in the
 #: process that owns the wave execution and consumes the worker queue callback;
 #: never transported to child processes (pid-guarded at emission).
 _STACK_LIVE_ACTIVITY_EMITTER = None
 _STACK_LIVE_ACTIVITY_PID = None
+#: ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2) REWORK-1 (R2): owner-thread affinity.
+#: ``progress_callback`` (including ``ZEGRID_LIVE_ACTIVITY``) MUST only be
+#: invoked on the thread that armed the emitter. ``_STACK_LIVE_ACTIVITY_PID``
+#: alone cannot distinguish the pipeline's background producer thread (same
+#: PID, different thread), so the armed thread ident is checked at emission.
+_STACK_LIVE_ACTIVITY_THREAD_IDENT = None
 #: Global structured-activity throttle shared by direct and reporter paths.
 _LIVE_ACTIVITY_MIN_INTERVAL_S = 0.5
 _STACK_LIVE_ACTIVITY_THROTTLE = {
@@ -7562,16 +7620,21 @@ _STACK_LIVE_ACTIVITY_THROTTLE = {
     "direct_identities": {},
     "snapshot_identity": None,
 }
+#: ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): the throttle is mutated from the
+#: producer thread (worker-side ``_live_progress``) AND from the owner thread
+#: (direct emitter / reporter), so it needs its own lock.
+_STACK_LIVE_ACTIVITY_THROTTLE_LOCK = threading.Lock()
 
 
 def _reset_live_activity_throttle() -> None:
-    _STACK_LIVE_ACTIVITY_THROTTLE.update({
-        "pid": None,
-        "owner_id": None,
-        "last_ts": None,
-        "direct_identities": {},
-        "snapshot_identity": None,
-    })
+    with _STACK_LIVE_ACTIVITY_THROTTLE_LOCK:
+        _STACK_LIVE_ACTIVITY_THROTTLE.update({
+            "pid": None,
+            "owner_id": None,
+            "last_ts": None,
+            "direct_identities": {},
+            "snapshot_identity": None,
+        })
 
 
 def _activity_row_throttle_identity(row) -> tuple:
@@ -7628,87 +7691,140 @@ def _activity_row_throttle_identity(row) -> tuple:
 
 
 def _live_activity_throttle_allow(payload, *, now, owner_id) -> bool:
-    """Global activity bound: <=2/s outside true transitions."""
-    state = _STACK_LIVE_ACTIVITY_THROTTLE
-    if (
-        state.get("pid") != os.getpid()
-        or state.get("owner_id") != owner_id
-        or (
-            state.get("last_ts") is not None
-            and float(now) < float(state["last_ts"])
-        )
-    ):
-        _reset_live_activity_throttle()
-        state["pid"] = os.getpid()
-        state["owner_id"] = owner_id
-    kind = str(payload.get("kind") or "activity").lower()
-    snapshot = bool(payload.get("snapshot", True))
-    cells = payload.get("cells")
-    if not isinstance(cells, list):
-        cells = []
-    transition = False
-    if kind == "clear" or payload.get("clear") is True or not cells:
-        transition = True
-    elif snapshot:
-        identities = {}
-        for row in cells:
-            if not isinstance(row, dict):
-                continue
-            cid = str(row.get("cell_id") or "")
-            if cid:
-                identities[cid] = _activity_row_throttle_identity(row)
-        key = tuple(sorted(identities.items()))
-        previous = state.get("snapshot_identity")
-        state["snapshot_identity"] = key
-        transition = previous is None or key != previous
-    else:
-        direct = state.setdefault("direct_identities", {})
-        for row in cells:
-            if not isinstance(row, dict):
-                continue
-            cid = str(row.get("cell_id") or "")
-            if not cid:
-                continue
-            identity = _activity_row_throttle_identity(row)
-            previous = direct.get(cid)
-            if previous is None or previous != identity:
-                transition = True
-            direct[cid] = identity
-    last_ts = state.get("last_ts")
-    if (
-        transition
-        or last_ts is None
-        or (float(now) - float(last_ts)) >= _LIVE_ACTIVITY_MIN_INTERVAL_S
-    ):
-        state["last_ts"] = float(now)
-        return True
-    return False
+    """Global activity bound: <=2/s outside true transitions.
+
+    ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): the shared throttle is mutated by
+    BOTH the producer thread (worker-side ``_live_progress``) and the owner
+    thread (direct emitter / reporter), so the whole check+update is atomic
+    under ``_STACK_LIVE_ACTIVITY_THROTTLE_LOCK``. The reset branch is inlined
+    (never calls :func:`_reset_live_activity_throttle` here) so the lock is
+    acquired exactly once per call.
+    """
+    with _STACK_LIVE_ACTIVITY_THROTTLE_LOCK:
+        state = _STACK_LIVE_ACTIVITY_THROTTLE
+        if (
+            state.get("pid") != os.getpid()
+            or state.get("owner_id") != owner_id
+            or (
+                state.get("last_ts") is not None
+                and float(now) < float(state["last_ts"])
+            )
+        ):
+            state.update({
+                "pid": None,
+                "owner_id": None,
+                "last_ts": None,
+                "direct_identities": {},
+                "snapshot_identity": None,
+            })
+            state["pid"] = os.getpid()
+            state["owner_id"] = owner_id
+        kind = str(payload.get("kind") or "activity").lower()
+        snapshot = bool(payload.get("snapshot", True))
+        cells = payload.get("cells")
+        if not isinstance(cells, list):
+            cells = []
+        transition = False
+        if kind == "clear" or payload.get("clear") is True or not cells:
+            transition = True
+        elif snapshot:
+            identities = {}
+            for row in cells:
+                if not isinstance(row, dict):
+                    continue
+                cid = str(row.get("cell_id") or "")
+                if cid:
+                    identities[cid] = _activity_row_throttle_identity(row)
+            key = tuple(sorted(identities.items()))
+            previous = state.get("snapshot_identity")
+            state["snapshot_identity"] = key
+            transition = previous is None or key != previous
+        else:
+            direct = state.setdefault("direct_identities", {})
+            for row in cells:
+                if not isinstance(row, dict):
+                    continue
+                cid = str(row.get("cell_id") or "")
+                if not cid:
+                    continue
+                identity = _activity_row_throttle_identity(row)
+                previous = direct.get(cid)
+                if previous is None or previous != identity:
+                    transition = True
+                direct[cid] = identity
+        last_ts = state.get("last_ts")
+        if (
+            transition
+            or last_ts is None
+            or (float(now) - float(last_ts)) >= _LIVE_ACTIVITY_MIN_INTERVAL_S
+        ):
+            state["last_ts"] = float(now)
+            return True
+        return False
 
 
 def _live_writer_for(cell_id):
-    """The worker-side writer for ONE cell, or ``None`` when telemetry is off."""
+    """The worker-side writer for ONE cell, or ``None`` when telemetry is off.
+
+    ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): the registry is guarded by
+    ``_STACK_LIVE_WRITERS_LOCK`` because the GPU pipeline's producer thread and
+    the owner (consumer) thread share the same process-global registry.
+    """
     cfg = _STACK_LIVE_TELEMETRY
     if not cfg:
         return None
     cid = str(cell_id)
-    writer = _STACK_LIVE_WRITERS.get(cid)
-    if writer is None:
+    with _STACK_LIVE_WRITERS_LOCK:
+        writer = _STACK_LIVE_WRITERS.get(cid)
+        if writer is None:
+            try:
+                writer = zcs.LiveTelemetryWriter(
+                    zcs.live_cell_path(cfg["dir"], cid),
+                    run_id=cfg.get("run_id", "run"),
+                    generation=int(cfg.get("generation", 0) or 0),
+                    cell_id=cid,
+                    min_interval_s=float(
+                        cfg.get("interval_s", zcs.MIN_WRITE_INTERVAL_S)
+                        or zcs.MIN_WRITE_INTERVAL_S
+                    ),
+                    attempt_index=cfg.get("attempt_index"),
+                )
+            except Exception:  # noqa: BLE001 - telemetry must never fail a cell
+                return None
+            _STACK_LIVE_WRITERS[cid] = writer
+        return writer
+
+
+#: ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): OPTIONAL owner-thread live-reporter
+#: hook. Armed ONLY by the GPU pipeline while its BoundedPipeline runs, on the
+#: OWNER thread; invoked by ``_stream_live_probe`` so a concurrent
+#: ``prefetch >= 1`` PRODUCER cell is also sampled (and published) while the
+#: owner thread is inside a long GPU reduction.
+_STACK_LIVE_REPORTER_TICK = None
+
+
+def _stream_live_probe(fields, _cid=None):
+    """Intra-cell streaming probe adapter (worker OR owner thread, best-effort).
+
+    Wraps ``_live_progress`` with an optional cell_id override (the canonical
+    streaming executor has no ``cell_id`` in its probe fields) and, when the
+    GPU pipeline armed ``_STACK_LIVE_REPORTER_TICK``, samples the live
+    reporter so a concurrent producer cell is published on the owner thread.
+    Never raises, never changes the reduction.
+    """
+    try:
+        payload = dict(fields)
+        if _cid is not None:
+            payload["cell_id"] = str(_cid)
+        _live_progress(payload)
+    except Exception:  # noqa: BLE001 - telemetry must never fail a cell
+        pass
+    tick = _STACK_LIVE_REPORTER_TICK
+    if tick is not None:
         try:
-            writer = zcs.LiveTelemetryWriter(
-                zcs.live_cell_path(cfg["dir"], cid),
-                run_id=cfg.get("run_id", "run"),
-                generation=int(cfg.get("generation", 0) or 0),
-                cell_id=cid,
-                min_interval_s=float(
-                    cfg.get("interval_s", zcs.MIN_WRITE_INTERVAL_S)
-                    or zcs.MIN_WRITE_INTERVAL_S
-                ),
-                attempt_index=cfg.get("attempt_index"),
-            )
+            tick()
         except Exception:  # noqa: BLE001 - telemetry must never fail a cell
-            return None
-        _STACK_LIVE_WRITERS[cid] = writer
-    return writer
+            pass
 
 
 def _live_progress(fields) -> None:
@@ -7743,7 +7859,16 @@ def _live_progress(fields) -> None:
         )
         if wrote:
             emitter = _STACK_LIVE_ACTIVITY_EMITTER
-            if emitter is not None and _STACK_LIVE_ACTIVITY_PID == os.getpid():
+            # ZM-ZEGRID-GPU-CELL-ACTIVITY rework-1 (R2): progress_callback
+            # (including "ZEGRID_LIVE_ACTIVITY" and GUI log lines) MUST only be
+            # invoked on the OWNER thread. The BoundedPipeline producer runs in
+            # a background thread of the SAME PID, so the pid check alone is
+            # not sufficient: the armed thread ident must match the caller.
+            if (
+                emitter is not None
+                and _STACK_LIVE_ACTIVITY_PID == os.getpid()
+                and _STACK_LIVE_ACTIVITY_THREAD_IDENT == threading.get_ident()
+            ):
                 write_now = time.monotonic()
                 try:
                     write_now = float(writer._clock())
@@ -7818,7 +7943,10 @@ def _init_stack_worker(descs, canvas, science_config, global_gauge, global_frame
     _STACK_LIVE_TELEMETRY = dict(live_telemetry) if live_telemetry else None
     # A NEW dispatch generation always starts with fresh per-cell writers: the
     # previous generation's coalescing state must never leak into this one.
-    _STACK_LIVE_WRITERS.clear()
+    # (Guarded: the GPU pipeline's producer thread may still be writing while a
+    # later dispatch re-initialises the parent-side registry.)
+    with _STACK_LIVE_WRITERS_LOCK:
+        _STACK_LIVE_WRITERS.clear()
     # ZM-GUI-DEBUG-V2-WIRING: attach a spawned worker to the observed run's
     # attempt (no-op for OFF and for contexts that already hold the recorder).
     _install_worker_deep_telemetry(deep_telemetry_spec)
@@ -30188,6 +30316,23 @@ def _run_single(
     # without threading another parameter through every helper.
     _live_scope = {"reader": None, "states": None}
 
+    # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): RUN-scoped monotonic LIVE generation
+    # allocator. Every GPU attempt (including each host-recovery retry of
+    # ``_run_r55_active_gpu_units``) and every CPU wave of ``_run_r55_active_cpu_waves``
+    # draws its live telemetry generation from this single sequence, so the
+    # whole ``_run_single`` execution emits strictly increasing generations
+    # (0, 1, 2, ...). Qt's ``_on_worker_zegrid_activity`` rejects payloads with
+    # ``generation < current_generation`` and tracks ``(cell_id, generation,
+    # attempt)`` sequence numbers: without this, a host-recovery retry or a
+    # GPU -> CPU fallback wave restarting at generation 0 would be dropped as
+    # stale.
+    _live_generation_seq = {"next": 0}
+
+    def _take_live_generation() -> int:
+        gen = int(_live_generation_seq["next"])
+        _live_generation_seq["next"] = gen + 1
+        return gen
+
     def _cpu_lifecycle_line(kind, cell_id, **fields):
         try:
             if _lifecycle_log is None:
@@ -30690,6 +30835,15 @@ def _run_single(
         # re-request the GPU (and fail). Publish the batch's OWN config in the
         # parent too; parallel children are still initialised by pmap exactly as
         # before, so this changes no parallel behaviour or science.
+        # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2) REWORK-1 (F2): this parent-side
+        # call mutates ``_STACK_LIVE_TELEMETRY``/``_STACK_LIVE_WRITERS``; save
+        # both and restore them in the ``finally`` below so a serial fallback
+        # (which runs the worker in-process) cannot leak live telemetry state
+        # into later runs of the same process.
+        global _STACK_LIVE_TELEMETRY
+        _batch_prev_live_telemetry = _STACK_LIVE_TELEMETRY
+        with _STACK_LIVE_WRITERS_LOCK:
+            _batch_prev_live_writers = dict(_STACK_LIVE_WRITERS)
         _init_stack_worker(
             descs, canvas, science_cfg, global_gauge, global_frame_ids,
             global_reference_frame_id, tile_size, _cache_workers,
@@ -30844,12 +30998,17 @@ def _run_single(
 
         _hb = _heartbeat_composed if (heartbeat is not None or live_tick is not None) else None
         global _STACK_LIVE_ACTIVITY_EMITTER, _STACK_LIVE_ACTIVITY_PID
+        global _STACK_LIVE_ACTIVITY_THREAD_IDENT
         _prev_activity_emitter = _STACK_LIVE_ACTIVITY_EMITTER
         _prev_activity_pid = _STACK_LIVE_ACTIVITY_PID
+        _prev_activity_thread_ident = _STACK_LIVE_ACTIVITY_THREAD_IDENT
         if live_telemetry is not None:
             _reset_live_activity_throttle()
             _STACK_LIVE_ACTIVITY_EMITTER = _emit_live_activity
             _STACK_LIVE_ACTIVITY_PID = os.getpid()
+            # ZM-CELL-LIVE-OBS rework-1 (R2): the direct activity emitter may
+            # only fire on the thread that started the batch (owner thread).
+            _STACK_LIVE_ACTIVITY_THREAD_IDENT = threading.get_ident()
         try:
             try:
                 if _res_list is not None:
@@ -30890,6 +31049,15 @@ def _run_single(
         finally:
             _STACK_LIVE_ACTIVITY_EMITTER = _prev_activity_emitter
             _STACK_LIVE_ACTIVITY_PID = _prev_activity_pid
+            _STACK_LIVE_ACTIVITY_THREAD_IDENT = _prev_activity_thread_ident
+            # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2) REWORK-1 (F2): restore the
+            # live telemetry globals mutated by the parent-side initializer
+            # call above (always, not only when live_telemetry was passed: the
+            # call happens unconditionally and may clear writers).
+            _STACK_LIVE_TELEMETRY = _batch_prev_live_telemetry
+            with _STACK_LIVE_WRITERS_LOCK:
+                _STACK_LIVE_WRITERS.clear()
+                _STACK_LIVE_WRITERS.update(_batch_prev_live_writers)
         if _life is not None and emit_done:
             for _r in _res or ():
                 try:
@@ -31893,17 +32061,30 @@ def _run_single(
                 else 0
             )
             wave_t0 = time.perf_counter()
+            # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): the LIVE telemetry
+            # generation is the run-scoped MONOTONIC allocator, strictly
+            # increasing across GPU attempts / retries / CPU waves of the whole
+            # ``_run_single``. The registry ``wave_generation`` (durable
+            # plan generation) is deliberately untouched: it stays the
+            # authorised dispatch token for the M3 fence and the durable
+            # store, while the live files/reporter advance monotonically so
+            # Qt never drops a post-retry or post-fallback update as stale.
+            _live_wave_generation = _take_live_generation()
             # ZM-CELL-LIVE-OBS (lot 2): arm the per-wave live transport. The
             # files of THIS wave's cells are truncated by the PARENT before any
             # worker exists (so a previous wave/run can never leak in), the
-            # reader is retargeted to the dispatch-time generation, and the
+            # reader is retargeted to the wave's live generation, and the
             # worker gets the same identity through its initializer (spawn-safe).
             _live_wave_cids = [str(t[0].cell_id) for t in wave_tasks]
             if _live_enabled and _live_reader is not None:
                 try:
-                    _live_reader.retarget(generation=int(wave_generation))
+                    _live_reader.retarget(
+                        generation=int(_live_wave_generation)
+                    )
                     if _live_reporter is not None:
-                        _live_reporter.retarget(generation=int(wave_generation))
+                        _live_reporter.retarget(
+                            generation=int(_live_wave_generation)
+                        )
                     _live_reader.truncate(_live_wave_cids)
                 except Exception:  # noqa: BLE001 - telemetry is never fatal
                     pass
@@ -31911,7 +32092,7 @@ def _run_single(
                 {
                     "dir": str(_live_dir),
                     "run_id": _live_run_id,
-                    "generation": int(wave_generation),
+                    "generation": int(_live_wave_generation),
                     "attempt_index": int(wave_index),
                     "interval_s": float(_live_interval_s),
                 }
@@ -32506,12 +32687,124 @@ def _run_single(
                 f"half the free volume ({disk_budget} B < {unit_disk} B)",
             )
         gpu_cfg = replace(science_config, backend="gpu")
+        disk_root = _r55_run_disk_root(cache_root, output_dir)
+        # ------------------------------------------------------------------
+        # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): RUN-scoped live status for this
+        # GPU attempt, mirroring ``_run_r55_active_cpu_waves``. The LIVE
+        # generation is drawn from the run-scoped monotonic allocator so a
+        # host-recovery retry (which re-enters this function) and a later CPU
+        # fallback wave always emit strictly higher generations. ``_live_scope``
+        # is shared with the CPU commit helpers so the same reader/registry is
+        # the single live truth while this attempt runs.
+        # ------------------------------------------------------------------
+        _gpu_live_gen = _take_live_generation()
+        _live_run_id = None
+        if result_registry is not None:
+            _live_run_id = getattr(result_registry, "run_id", None)
+        if not _live_run_id:
+            _live_store = (
+                _store_state.get("store")
+                if isinstance(_store_state, dict) else None
+            )
+            _live_run_id = getattr(_live_store, "run_id", None)
+        _live_run_id = str(_live_run_id or f"pid{os.getpid()}")
+        _live_dir = Path(disk_root) / zcs.LIVE_DIR_NAME
+        _live_states = zcs.LiveCellStates()
+        try:
+            _live_interval_s = float(
+                getattr(zconfig, "zegrid_live_status_interval_s", None)
+                or zcs.MIN_WRITE_INTERVAL_S
+            )
+        except (TypeError, ValueError):
+            _live_interval_s = zcs.MIN_WRITE_INTERVAL_S
+        if not (0.0 < _live_interval_s <= 60.0):
+            _live_interval_s = zcs.MIN_WRITE_INTERVAL_S
+        _live_reader = None
+        _live_enabled = True
+        try:
+            _live_dir.mkdir(parents=True, exist_ok=True)
+            _live_reader = zcs.LiveTelemetryReader(
+                _live_dir, run_id=_live_run_id, generation=int(_gpu_live_gen)
+            )
+        except Exception:  # noqa: BLE001 - telemetry is never fatal
+            _live_reader = None
+            _live_enabled = False
+        _live_scope["reader"] = _live_reader
+        _live_scope["states"] = _live_states
+        try:
+            _live_heartbeat_s = zcs.heartbeat_interval(
+                getattr(zconfig, "zegrid_live_heartbeat_interval_s", None)
+            )
+        except Exception:  # noqa: BLE001 - config is never fatal
+            _live_heartbeat_s = zcs.LIVE_HEARTBEAT_INTERVAL_S
+        _live_reporter = (
+            zcs.LiveReporter(
+                _live_states,
+                _live_reader,
+                emit_line=_lifecycle_log,
+                gui_emit=_emit_live,
+                activity_emit=_emit_live_activity,
+                interval_s=_live_heartbeat_s,
+                generation=int(_gpu_live_gen),
+            )
+            if _live_enabled
+            else None
+        )
+
+        def _live_beat(*, force=False, deliver_gui=True):
+            """Sample the worker files and publish the bounded live lines."""
+            if _live_reporter is None:
+                return
+            _live_reporter.sample()
+            _live_reporter.publish(force=force, deliver_gui=deliver_gui)
+
+        def _live_owner_tick():
+            """Owner-thread heartbeat: sample + publish (GUI safe).
+
+            Called from the BoundedPipeline heartbeat, which runs on the
+            CALLING (owner) thread inside ``_consume_loop``, so GUI delivery
+            is allowed here (owner-thread affinity invariant R2).
+            """
+            _live_beat(force=False, deliver_gui=True)
+
+        # The frozen plan is the ONLY source of the live roster: every cell is
+        # QUEUED unless it was already durable when this attempt started.
+        _gpu_canonical_cids = [t[0].cell_id for t in gpu_bundle.cell_tasks]
+        _live_resumed = set()
+        if pending_cell_ids is not None:
+            _live_pending = {str(c) for c in pending_cell_ids}
+            _live_resumed = {
+                str(c) for c in _gpu_canonical_cids
+                if str(c) not in _live_pending
+            }
+        _live_states.reset(_gpu_canonical_cids, committed=_live_resumed)
+        _gpu_live_cfg = (
+            {
+                "dir": str(_live_dir),
+                "run_id": _live_run_id,
+                "generation": int(_gpu_live_gen),
+                "interval_s": float(_live_interval_s),
+                "attempt_index": int(recovery_retries),
+            }
+            if _live_enabled else None
+        )
+        # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2) REWORK-1 (F2): the parent-side
+        # ``_init_stack_worker`` mutates the PROCESS-GLOBAL live telemetry
+        # state (``_STACK_LIVE_TELEMETRY`` + the per-cell writer registry) so
+        # the producer thread can write segments. Those globals must be
+        # restored in ``finally`` below — otherwise a finished run leaks a
+        # non-None telemetry config and stale writers into the next run of the
+        # same process.
+        global _STACK_LIVE_TELEMETRY
+        _prev_live_telemetry = _STACK_LIVE_TELEMETRY
+        with _STACK_LIVE_WRITERS_LOCK:
+            _prev_live_writers = dict(_STACK_LIVE_WRITERS)
         _init_stack_worker(
             descs, canvas, gpu_cfg, global_gauge, global_frame_ids,
             global_reference_frame_id, tile, workers_effective,
             None, _STACK_PHASE_PROFILING,
+            live_telemetry=_gpu_live_cfg,
         )
-        disk_root = _r55_run_disk_root(cache_root, output_dir)
         revalidations = []
         run_checkpoints = []
         deterministic_checkpoints = []
@@ -32599,6 +32892,15 @@ def _run_single(
                             stage=str(stage),
                             error_token="cell_stack_failed",
                         )
+                    # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): the failing cell is
+                    # FAILED in the live registry (best-effort) so Qt never
+                    # keeps a stale RUNNING row for it.
+                    _fail_cid = (unit or {}).get("cell_id") if unit else None
+                    if _fail_cid:
+                        try:
+                            _live_states.update(str(_fail_cid), zcs.FAILED)
+                        except Exception:  # noqa: BLE001 - telemetry only
+                            pass
             except Exception:
                 # Diagnostics capture must NEVER interfere with the failure path.
                 pass
@@ -32752,10 +33054,23 @@ def _run_single(
                 return tile_state["bundle"]
 
         def _produce(task, unit_index=None):
+            # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): before a Cell starts, remove
+            # any stale live segment of THIS cell (a previous attempt/run must
+            # never leak into this attempt) and mark it SUBMITTED. Best-effort;
+            # the producer thread must never fail a cell on telemetry.
+            _produce_cid = getattr(task[0], "cell_id", None)
+            if _produce_cid is not None:
+                if _live_reader is not None:
+                    try:
+                        _live_reader.truncate([str(_produce_cid)])
+                    except Exception:  # noqa: BLE001 - telemetry only
+                        pass
+                try:
+                    _live_states.update(str(_produce_cid), zcs.SUBMITTED)
+                except Exception:  # noqa: BLE001 - telemetry only
+                    pass
             try:
-                _cw = _cache_workers_for_cell(
-                    getattr(task[0], "cell_id", None)
-                )
+                _cw = _cache_workers_for_cell(_produce_cid)
                 prepared = _prepare_stack_cell(
                     task,
                     cache_workers=int(_cw),
@@ -32964,8 +33279,25 @@ def _run_single(
             except BaseException as exc:
                 _capture_failure("consumer", exc, payload=payload)
                 raise
+            # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): the cell RETURNED (worker
+            # stack finished) — COMPUTED in the live registry (best-effort).
+            _result_cid = str((result or {}).get("cell_id", ""))
+            if _result_cid:
+                try:
+                    _live_states.update(_result_cid, zcs.COMPUTED)
+                except Exception:  # noqa: BLE001 - telemetry only
+                    pass
             if result_registry is None:
-                # No registry => no durable claim exists for this path.
+                # No registry => no durable claim exists for this path. The
+                # cell stays in the truthful COMPUTED state (never COMMITTING /
+                # COMMITTED — there is no durable commit), and its live segment
+                # is removed best-effort once accepted so it cannot linger as a
+                # stale RUNNING/COMPUTED row.
+                if _result_cid and _live_reader is not None:
+                    try:
+                        _live_reader.discard([_result_cid])
+                    except Exception:  # noqa: BLE001 - telemetry only
+                        pass
                 _unit_progress["done"] += 1
                 if unit_progress is not None:
                     try:
@@ -33046,20 +33378,72 @@ def _run_single(
                 and _store_state.get("publishing")
                 and _store_state.get("degraded_reason") is None
             )
+            # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2) REWORK-1 (F1): COMMITTING /
+            # COMMITTED are DURABLE-ONLY transitions, exactly like
+            # ``_run_r55_active_cpu_waves`` (``_cpu_cell_receipt``):
+            #   * durable + fresh receipt -> COMMITTING -> commit -> COMMITTED
+            #     + commit-then-delete of the live segment;
+            #   * durable + idempotent receipt (already verified durable) ->
+            #     COMMITTED + segment discard so it never lingers in COMPUTED;
+            #   * NON-durable store (or a store that refused) -> the cell keeps
+            #     the truthful COMPUTED state (computed=N, committing=0,
+            #     committed=0) and its segment is discarded best-effort once
+            #     accepted.
             committed_unit = False
-            if not receipt.idempotent:
-                committed_unit = bool(_gpu_durable_commit(
-                    _store_state,
-                    result_registry,
-                    cid,
-                    receipt,
-                    plan_generation=int(gpu_dispatch_generation),
-                    backend=str((result or {}).get("backend_used") or "gpu"),
-                ))
+            if durable_store:
+                if not receipt.idempotent:
+                    try:
+                        _live_states.update(cid, zcs.COMMITTING)
+                    except Exception:  # noqa: BLE001 - telemetry only
+                        pass
+                    committed_unit = bool(_gpu_durable_commit(
+                        _store_state,
+                        result_registry,
+                        cid,
+                        receipt,
+                        plan_generation=int(gpu_dispatch_generation),
+                        backend=str((result or {}).get("backend_used") or "gpu"),
+                    ))
+                    if committed_unit:
+                        # COMMIT-THEN-DELETE, exactly like the CPU path: the
+                        # cell's live segment is only removed after a VERIFIED
+                        # durable commit, and the registry is advanced to
+                        # COMMITTED.
+                        try:
+                            _live_states.update(cid, zcs.COMMITTED)
+                        except Exception:  # noqa: BLE001 - telemetry only
+                            pass
+                        if _live_reader is not None:
+                            try:
+                                _live_reader.discard([cid])
+                            except Exception:  # noqa: BLE001 - telemetry only
+                                pass
+                else:
+                    _store_g = _store_state.get("store")
+                    if _store_g is not None and _store_state.get("publishing"):
+                        _store_g.require_commit(cid, receipt.attempt_id)
+                    # An idempotent receipt means the payload was ALREADY
+                    # verified durable in this store; advance the live state to
+                    # COMMITTED and remove the segment so the cell never
+                    # lingers in COMPUTED.
+                    try:
+                        _live_states.update(cid, zcs.COMMITTED)
+                    except Exception:  # noqa: BLE001 - telemetry only
+                        pass
+                    if _live_reader is not None:
+                        try:
+                            _live_reader.discard([cid])
+                        except Exception:  # noqa: BLE001 - telemetry only
+                            pass
             else:
-                _store_g = _store_state.get("store")
-                if _store_g is not None and _store_state.get("publishing"):
-                    _store_g.require_commit(cid, receipt.attempt_id)
+                # NON-durable run: no COMMITTING/COMMITTED (no durable commit
+                # exists). COMPUTED is already set above; remove the segment
+                # best-effort so the accepted cell leaves the live roster.
+                if _live_reader is not None:
+                    try:
+                        _live_reader.discard([cid])
+                    except Exception:  # noqa: BLE001 - telemetry only
+                        pass
             credited = _zegrid_credit_validated_progress(
                 durable_store=durable_store,
                 committed=committed_unit,
@@ -34111,7 +34495,39 @@ def _run_single(
             # ONE other owned cell alongside the consumer. Every other class
             # keeps the historical queue-only semantics (``None``).
             inflight_guard=(int(prefetch) + 1) if _staged_credit else None,
+            # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): owner-thread heartbeat. The
+            # BoundedPipeline invokes it on the CALLING (owner) thread inside
+            # ``_consume_loop`` (queue.Empty polls and unit transitions), so
+            # the LiveReporter samples the producer's LiveTelemetryWriter
+            # segments and delivers ZEGRID_LIVE_ACTIVITY from the owner thread
+            # — even with ``prefetch_units == 0`` serial prepare.
+            heartbeat=_live_owner_tick if _live_enabled else None,
         )
+        # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): arm the OWNER-THREAD direct
+        # structured-activity emitter for the whole pipeline window. The
+        # producer thread writes its cell's segment on disk; the OWNER thread's
+        # ``_live_progress`` calls (from ``_consume``/stacking) may emit
+        # directly because the armed thread ident matches. Restored in the
+        # ``finally`` below, together with the reporter tick and the final
+        # forced beat.
+        global _STACK_LIVE_ACTIVITY_EMITTER, _STACK_LIVE_ACTIVITY_PID
+        global _STACK_LIVE_ACTIVITY_THREAD_IDENT, _STACK_LIVE_REPORTER_TICK
+        _prev_activity_emitter = _STACK_LIVE_ACTIVITY_EMITTER
+        _prev_activity_pid = _STACK_LIVE_ACTIVITY_PID
+        _prev_activity_thread_ident = _STACK_LIVE_ACTIVITY_THREAD_IDENT
+        _prev_reporter_tick = _STACK_LIVE_REPORTER_TICK
+        if _live_enabled:
+            _reset_live_activity_throttle()
+            _STACK_LIVE_ACTIVITY_EMITTER = _emit_live_activity
+            _STACK_LIVE_ACTIVITY_PID = os.getpid()
+            # ZM-CELL-LIVE-OBS rework-1 (R2): only the owner thread may emit
+            # progress_callback payloads; the producer is a background thread
+            # of the SAME PID, so the thread ident is the discriminator.
+            _STACK_LIVE_ACTIVITY_THREAD_IDENT = threading.get_ident()
+            # Owner-thread live-reporter hook: sampled by the intra-cell reduce
+            # probe so a concurrent prefetch>=1 producer cell is published
+            # during a long GPU reduction.
+            _STACK_LIVE_REPORTER_TICK = _live_owner_tick
         t0 = time.perf_counter()
         try:
             results = pipeline.run()
@@ -34596,6 +35012,52 @@ def _run_single(
                     "host_allocation_recovery": _host_recovery,
                 },
             ) from exc
+        finally:
+            # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): restore the module globals
+            # BEFORE the final forced beat (the reporter uses its own bound
+            # activity emitter, never these globals), then publish the last
+            # live state so finished/failed cells clear cleanly in Qt instead
+            # of lingering as stale RUNNING rows.
+            _STACK_LIVE_ACTIVITY_EMITTER = _prev_activity_emitter
+            _STACK_LIVE_ACTIVITY_PID = _prev_activity_pid
+            _STACK_LIVE_ACTIVITY_THREAD_IDENT = _prev_activity_thread_ident
+            _STACK_LIVE_REPORTER_TICK = _prev_reporter_tick
+            try:
+                _live_beat(force=True)
+            except Exception:  # noqa: BLE001 - telemetry is never fatal
+                pass
+            # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2) REWORK-1 (F2): process-global
+            # leak fix — the parent-side ``_init_stack_worker`` above armed
+            # ``_STACK_LIVE_TELEMETRY`` and populated ``_STACK_LIVE_WRITERS``
+            # in THIS process; restore both so a finished run leaves the module
+            # state byte-identical to before the attempt (next runs / CPU waves
+            # of the same process must not inherit a stale telemetry config or
+            # stale per-cell writers).
+            _STACK_LIVE_TELEMETRY = _prev_live_telemetry
+            with _STACK_LIVE_WRITERS_LOCK:
+                _STACK_LIVE_WRITERS.clear()
+                _STACK_LIVE_WRITERS.update(_prev_live_writers)
+            # Best-effort live-dir cleanup at run end (mirrors the CPU waves
+            # per-cell discard after verified commit; leftover segments of a
+            # failed/fallback attempt are removed here so no stale file can be
+            # read by a later attempt/wave). ``discard`` never re-creates the
+            # directory (``truncate`` mkdirs it), then rmdir the (now empty)
+            # live dir best-effort.
+            if _live_enabled:
+                try:
+                    _live_reader.discard(_gpu_canonical_cids)
+                except Exception:  # noqa: BLE001 - telemetry is never fatal
+                    pass
+                try:
+                    _live_dir.rmdir()
+                except OSError:  # noqa: BLE001 - non-empty / absent: best effort
+                    pass
+            # Drop the run-scoped live scope references to THIS attempt's
+            # reader/states (the next attempt/wave rebuilds them).
+            if _live_scope.get("reader") is _live_reader:
+                _live_scope["reader"] = None
+            if _live_scope.get("states") is _live_states:
+                _live_scope["states"] = None
         wall = time.perf_counter() - t0
         pipeline_telemetry = pipeline.telemetry()
         if result_registry is not None:

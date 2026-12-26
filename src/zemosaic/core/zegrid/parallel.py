@@ -3817,6 +3817,17 @@ class BoundedPipeline:
         # one-cell-ahead (the producer BLOCKS BEFORE ``produce`` once the cap
         # is reached, instead of after ``_put``).
         inflight_guard: int | None = None,
+        # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): OPTIONAL owner-thread heartbeat
+        # hook. When set, the pipeline invokes it on the CALLING (owner)
+        # thread while ``_consume_loop`` polls an empty queue (after each
+        # timed-out ``queue.Empty`` poll) and around every real unit
+        # transition (right after dequeue, and again after ``consume``
+        # returns). It is the single-owner liveness seam the GPU pipeline uses
+        # to sample its producer telemetry and deliver live activity from the
+        # owner thread even when ``prefetch_units == 0`` (serial prepare ->
+        # consume). Telemetry must never break pipeline accounting, so a
+        # heartbeat failure is swallowed (see :meth:`_tick_heartbeat`).
+        heartbeat=None,
     ) -> None:
         if not callable(produce) or not callable(consume) or not callable(release):
             raise PipelineError("produce/consume/release must be callables")
@@ -3830,6 +3841,7 @@ class BoundedPipeline:
             ("consume_reserve_bytes", consume_reserve_bytes),
             ("before_produce", before_produce),
             ("cleanup_task", cleanup_task),
+            ("heartbeat", heartbeat),
         ):
             if fn is not None and not callable(fn):
                 raise PipelineError(f"{name} must be callable or None")
@@ -3865,6 +3877,7 @@ class BoundedPipeline:
         self._consume_reserve_fn = consume_reserve_bytes
         self._before_produce = before_produce
         self._cleanup_task = cleanup_task
+        self._heartbeat = heartbeat
         self._disk_enabled = (
             bool(disk_budget_bytes) > 0
             if disk_enabled is None
@@ -4282,6 +4295,24 @@ class BoundedPipeline:
 
     # -- consumer (caller thread owns the GPU) ------------------------------
 
+    def _tick_heartbeat(self) -> None:
+        """Invoke the optional owner-thread heartbeat (never breaks the run).
+
+        ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): the heartbeat is called from
+        :meth:`_consume_loop` ONLY, which runs on the CALLING (owner) thread,
+        so a live-status reporter can sample the producer's telemetry and
+        deliver GUI callbacks without violating the owner-thread affinity
+        invariant. Telemetry is best-effort: any failure is swallowed and can
+        never affect pipeline accounting, credits or cleanup.
+        """
+        fn = self._heartbeat
+        if fn is None:
+            return
+        try:
+            fn()
+        except Exception:  # noqa: BLE001 - telemetry must never break the run
+            pass
+
     def _age_s(self, started) -> float | None:
         if started is None:
             return None
@@ -4329,6 +4360,12 @@ class BoundedPipeline:
                 self._consumer_idle_s += max(
                     0.0, float(self._clock()) - started
                 )
+                # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): owner-thread heartbeat
+                # on the EMPTY poll. With ``prefetch_units == 0`` the producer
+                # prepares the next cell while the owner sits here; the
+                # heartbeat lets the live reporter sample the producer's
+                # telemetry and publish activity from the owner thread.
+                self._tick_heartbeat()
                 if self._producer_stalled():
                     return
                 if (
@@ -4351,6 +4388,11 @@ class BoundedPipeline:
                 return
             self._active_unit_index = int(unit["index"])
             self._last_progress_at = float(self._clock())
+            # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): owner-thread heartbeat right
+            # after dequeuing a real unit (before ``consume``) so the reporter
+            # samples the PREVIOUS producer's tail and any concurrent producer
+            # work before the owner starts the GPU reduction.
+            self._tick_heartbeat()
             try:
                 # ZM-IC63: charge the CONSUMER's own resident workspace for
                 # exactly the interval it computes. Staged (queued) payloads are
@@ -4426,6 +4468,11 @@ class BoundedPipeline:
                 self._active_unit_index = None
                 self._last_progress_at = float(self._clock())
                 self._release_unit(unit)
+                # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): owner-thread heartbeat
+                # AFTER the unit transaction so the reporter publishes the
+                # consumed cell's final beat (and any producer tail) before
+                # the next dequeue.
+                self._tick_heartbeat()
 
     # -- run ---------------------------------------------------------------
 

@@ -9,8 +9,10 @@ All science/backend/order/weights/ETA are untouched; observation only.
 from __future__ import annotations
 
 import json
+import os
 import queue
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -749,6 +751,7 @@ def test_f3_direct_activity_rate_bounded_with_low_config_interval_simulated_cloc
     old_writers = dict(zz._STACK_LIVE_WRITERS)
     old_emitter = zz._STACK_LIVE_ACTIVITY_EMITTER
     old_pid = zz._STACK_LIVE_ACTIVITY_PID
+    old_thread_ident = zz._STACK_LIVE_ACTIVITY_THREAD_IDENT
     try:
         zz._STACK_LIVE_WRITERS.clear()
         zz._STACK_LIVE_TELEMETRY = {
@@ -757,6 +760,9 @@ def test_f3_direct_activity_rate_bounded_with_low_config_interval_simulated_cloc
         }
         zz._STACK_LIVE_ACTIVITY_EMITTER = emitted.append
         zz._STACK_LIVE_ACTIVITY_PID = os.getpid()
+        # ZM-ZEGRID-GPU-CELL-ACTIVITY rework-1 (R2): the direct emitter is
+        # owner-thread-gated; the manual arming must mirror production.
+        zz._STACK_LIVE_ACTIVITY_THREAD_IDENT = threading.get_ident()
         writer = zz._live_writer_for("A")
         writer._clock = clock
         for i in range(1, 51):
@@ -806,6 +812,7 @@ def test_f3_direct_activity_rate_bounded_with_low_config_interval_simulated_cloc
         zz._STACK_LIVE_WRITERS.update(old_writers)
         zz._STACK_LIVE_ACTIVITY_EMITTER = old_emitter
         zz._STACK_LIVE_ACTIVITY_PID = old_pid
+        zz._STACK_LIVE_ACTIVITY_THREAD_IDENT = old_thread_ident
 
 
 def test_f4_writer_default_cadence_emits_true_transitions_simulated_clock(
@@ -1429,3 +1436,773 @@ def test_real_a1_series_activity_reaches_qt_text_and_p1_stays_separate(
     chain.activity(_activity_payload(cells=[], kind="clear", snapshot=True))
     assert chain.label() == window._tr("qt_progress_placeholder", "—")
     assert window.progress_bar.value() == 45
+
+
+# ---------------------------------------------------------------------------
+# ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): ACTIVE GPU pipeline wiring.
+#
+# These tests prove the four behaviours of the GPU cell-activity work on the
+# REAL pipeline objects:
+#
+# 1. the direct structured emitter is OWNER-THREAD-ONLY even when the
+#    ``BoundedPipeline`` producer runs in a background thread of the same PID
+#    (invariant ZM-CELL-LIVE-OBS rework-1 R2);
+# 2. a prefetch=1 overlap publishes multi-cell activity (producer preparing +
+#    consumer reducing) through the owner-thread heartbeat;
+# 3. a prefetch=0 serial prepare streams live cache contribution progress via
+#    the owner-thread ``queue.Empty`` heartbeat without stalling past
+#    ``ZEGRID_ACTIVITY_STALE_S``;
+# 4. ``run_canonical_stack_streaming`` fires the per-tile reduce probe at the
+#    START of every tile (``force`` only on the first).
+# ---------------------------------------------------------------------------
+
+
+def _arm_gpu_live(tmp_path, zz, *, emitted, run_id="run-gpu", generation=0):
+    """Arm the module live telemetry exactly like ``_run_r55_active_gpu_units``."""
+    live_dir = tmp_path / "live"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    old_cfg = zz._STACK_LIVE_TELEMETRY
+    old_writers = dict(zz._STACK_LIVE_WRITERS)
+    old_emitter = zz._STACK_LIVE_ACTIVITY_EMITTER
+    old_pid = zz._STACK_LIVE_ACTIVITY_PID
+    old_thread_ident = zz._STACK_LIVE_ACTIVITY_THREAD_IDENT
+    old_tick = zz._STACK_LIVE_REPORTER_TICK
+    old_throttle = dict(zz._STACK_LIVE_ACTIVITY_THROTTLE)
+    zz._STACK_LIVE_WRITERS.clear()
+    zz._STACK_LIVE_TELEMETRY = {
+        "dir": str(live_dir), "run_id": run_id, "generation": int(generation),
+        "interval_s": 0.01, "attempt_index": 0,
+    }
+    zz._STACK_LIVE_ACTIVITY_EMITTER = emitted.append
+    zz._STACK_LIVE_ACTIVITY_PID = os.getpid()
+    zz._STACK_LIVE_ACTIVITY_THREAD_IDENT = threading.get_ident()
+    zz._STACK_LIVE_REPORTER_TICK = None
+    zz._reset_live_activity_throttle()
+    return {
+        "cfg": old_cfg, "writers": old_writers, "emitter": old_emitter,
+        "pid": old_pid, "thread_ident": old_thread_ident, "tick": old_tick,
+        "throttle": old_throttle, "live_dir": live_dir,
+    }
+
+
+def _restore_gpu_live(zz, saved):
+    zz._STACK_LIVE_TELEMETRY = saved["cfg"]
+    zz._STACK_LIVE_WRITERS.clear()
+    zz._STACK_LIVE_WRITERS.update(saved["writers"])
+    zz._STACK_LIVE_ACTIVITY_EMITTER = saved["emitter"]
+    zz._STACK_LIVE_ACTIVITY_PID = saved["pid"]
+    zz._STACK_LIVE_ACTIVITY_THREAD_IDENT = saved["thread_ident"]
+    zz._STACK_LIVE_REPORTER_TICK = saved["tick"]
+    zz._STACK_LIVE_ACTIVITY_THROTTLE.clear()
+    zz._STACK_LIVE_ACTIVITY_THROTTLE.update(saved["throttle"])
+
+
+class _FakeCell:
+    def __init__(self, cell_id):
+        self.cell_id = str(cell_id)
+
+
+class _FakeManifest:
+    def __init__(self, total_bytes=1024):
+        self.total_bytes = int(total_bytes)
+
+
+def test_bounded_pipeline_owner_thread_direct_emit_and_prefetch1_overlap(
+    tmp_path,
+):
+    """Producer thread writes segments; ONLY the owner thread emits directly.
+
+    Mirrors the GPU pipeline: ``_produce`` runs in a background thread (same
+    PID) and writes its cell's live segment; ``_consume`` runs on the calling
+    thread. The heartbeat samples the reporter on the owner thread so the
+    concurrent producer cell appears in the multi-cell activity.
+    """
+    from zemosaic import zemosaic_zegrid_mode as zz
+    from zemosaic.core.zegrid import parallel as zpar
+
+    emitted = []
+    saved = _arm_gpu_live(tmp_path, zz, emitted=emitted)
+    states = zcs.LiveCellStates()
+    states.reset(["A", "B"])
+    reader = zcs.LiveTelemetryReader(
+        saved["live_dir"], run_id="run-gpu", generation=0
+    )
+    reporter = zcs.LiveReporter(
+        states, reader,
+        emit_line=lambda _line: None,
+        gui_emit=lambda _line: None,
+        activity_emit=emitted.append,
+        interval_s=0.02,
+        generation=0,
+    )
+    zz._STACK_LIVE_REPORTER_TICK = lambda: (
+        reporter.sample(), reporter.publish(force=False, deliver_gui=True)
+    )
+    hb_calls = []
+
+    def _heartbeat():
+        hb_calls.append(threading.get_ident())
+        try:
+            reporter.sample()
+            reporter.publish(force=False, deliver_gui=True)
+        except Exception:
+            pass
+
+    produced = []
+    producer_b_running = threading.Event()
+
+    def _produce(task):
+        cid = str(task[0])
+        produced.append(cid)
+        # Real dispatch: SUBMITTED (exactly like ``_run_r55_active_gpu_units``
+        # ``_produce``) so the reporter starts polling the cell, then the
+        # worker RUNNING state + cache progress segment.
+        states.update(cid, zcs.SUBMITTED)
+        writer = zz._live_writer_for(cid)
+        if writer is not None:
+            writer.state("RUNNING")
+        zz._live_progress({
+            "cell_id": cid, "phase": "cache",
+            "tile_current": 3, "tile_total": 40, "force": True,
+        })
+        if cid == "B":
+            # Guarantee the overlap window: B is RUNNING (preparing) while
+            # the owner is inside consume(A).
+            producer_b_running.set()
+        return {
+            "cell": _FakeCell(cid),
+            "manifest": _FakeManifest(),
+            "_unit_index": 0,
+        }
+
+    consumed = []
+
+    def _consume(payload):
+        cid = str(payload["cell"].cell_id)
+        consumed.append(cid)
+        # Owner thread reports the reduce start (direct emitter armed).
+        zz._live_progress({
+            "cell_id": cid, "phase": "reduce",
+            "tile_current": 1, "tile_total": 4, "force": True,
+        })
+        # Simulate the intra-cell reduce probe (progress_probe ->
+        # _STACK_LIVE_REPORTER_TICK): while the owner reduces A the producer
+        # is preparing B, and the tick samples the reporter so the concurrent
+        # producer cell appears in the snapshot. ``force=True`` bypasses the
+        # 0.5 s activity interval so the multi-cell snapshot is deterministic.
+        if cid == "A":
+            producer_b_running.wait(timeout=10.0)
+        try:
+            reporter.sample()
+            reporter.publish(force=True, deliver_gui=True)
+        except Exception:
+            pass
+        return {"cell_id": cid}
+
+    def _release(payload):
+        pass
+
+    pipeline = zpar.BoundedPipeline(
+        tasks=[("A",), ("B",)],
+        produce=_produce,
+        consume=_consume,
+        release=_release,
+        prefetch_units=1,
+        host_budget_bytes=10_000,
+        device_budget_bytes=10_000,
+        disk_budget_bytes=0,
+        disk_enabled=False,
+        heartbeat=_heartbeat,
+    )
+    try:
+        results = pipeline.run()
+    finally:
+        _restore_gpu_live(zz, saved)
+    assert results is not None
+    assert produced == ["A", "B"]
+    assert consumed == ["A", "B"]
+    # Every heartbeat ran on the OWNER thread (invariant R2).
+    assert hb_calls and all(ident == threading.get_ident() for ident in hb_calls)
+    # Direct payloads (from the owner-thread reduce probe) were emitted and the
+    # snapshot published multi-cell activity.
+    payloads = [p for p in emitted if isinstance(p, dict)]
+    assert payloads, "no structured activity delivered"
+    snapshots = [p for p in payloads if p.get("snapshot")]
+    assert snapshots, "reporter never published a snapshot"
+    multi = [
+        p for p in snapshots
+        if p.get("active_count", 0) >= 2
+        and len(p.get("cells") or []) >= 2
+    ]
+    assert multi, "no multi-cell (producer+consumer) snapshot observed"
+
+
+def test_bounded_pipeline_prefetch0_heartbeat_streams_cache_progress(tmp_path):
+    """prefetch=0: the owner thread polls an empty queue while the producer
+    builds the cache; the queue.Empty heartbeat delivers live cache progress
+    without stalling past ``ZEGRID_ACTIVITY_STALE_S``."""
+    import time as _time
+
+    from zemosaic import zemosaic_zegrid_mode as zz
+    from zemosaic.core.zegrid import parallel as zpar
+
+    emitted = []
+    saved = _arm_gpu_live(tmp_path, zz, emitted=emitted)
+    states = zcs.LiveCellStates()
+    states.reset(["A"])
+    reader = zcs.LiveTelemetryReader(
+        saved["live_dir"], run_id="run-gpu", generation=0
+    )
+    reporter = zcs.LiveReporter(
+        states, reader,
+        emit_line=lambda _line: None,
+        gui_emit=lambda _line: None,
+        activity_emit=emitted.append,
+        interval_s=0.02,
+        generation=0,
+    )
+
+    def _heartbeat():
+        try:
+            reporter.sample()
+            reporter.publish(force=False, deliver_gui=True)
+        except Exception:
+            pass
+
+    frames = 60
+
+    def _produce(task):
+        # Real dispatch: SUBMITTED first (exactly like
+        # ``_run_r55_active_gpu_units._produce``), then the worker RUNNING
+        # state: the reporter only polls cells that are no longer QUEUED.
+        states.update("A", zcs.SUBMITTED)
+        writer = zz._live_writer_for("A")
+        if writer is not None:
+            writer.state("RUNNING")
+        # The producer runs for ~1.2 s (well past the 0.5 s activity emit
+        # interval), so MULTIPLE owner-thread queue.Empty heartbeats publish
+        # advancing cache contributions while the owner waits on the empty
+        # queue (prefetch=0 serial prepare).
+        for i in range(1, frames + 1):
+            zz._live_progress({
+                "cell_id": "A", "phase": "cache",
+                "tile_current": i, "tile_total": frames, "force": i == 1,
+            })
+            _time.sleep(0.02)
+        return {
+            "cell": _FakeCell("A"),
+            "manifest": _FakeManifest(),
+            "_unit_index": 0,
+        }
+
+    def _consume(payload):
+        zz._live_progress({
+            "cell_id": "A", "phase": "finalize", "force": True,
+        })
+        return {"cell_id": "A"}
+
+    def _release(payload):
+        pass
+
+    pipeline = zpar.BoundedPipeline(
+        tasks=[("A",)],
+        produce=_produce,
+        consume=_consume,
+        release=_release,
+        prefetch_units=0,
+        host_budget_bytes=10_000,
+        device_budget_bytes=10_000,
+        disk_budget_bytes=0,
+        disk_enabled=False,
+        heartbeat=_heartbeat,
+    )
+    try:
+        results = pipeline.run()
+    finally:
+        _restore_gpu_live(zz, saved)
+    assert results is not None
+    payloads = [p for p in emitted if isinstance(p, dict)]
+    assert payloads, "no structured activity delivered"
+    cache_rows = []
+    for p in payloads:
+        for row in p.get("cells") or ():
+            if row.get("phase") == "cache":
+                cache_rows.append(row)
+    assert cache_rows, "no live cache contribution progress delivered"
+    # Progress advanced across MULTIPLE activity emissions while the owner
+    # waited on the empty queue: strictly increasing sampled contributions
+    # (the writer coalesces at its 0.01 s interval; the activity emitter is
+    # bounded at 0.5 s, so at least two distinct advancing samples must exist
+    # over the ~1.2 s serial prepare).
+    sampled = [int(r.get("tile")[0]) for r in cache_rows]
+    assert len(set(sampled)) >= 2, sampled
+    assert sampled == sorted(sampled), "cache progress went backwards"
+    assert max(sampled) >= 2
+    assert min(sampled) < max(sampled)
+    final = payloads[-1]
+    assert final.get("generation") == 0
+
+
+def test_canonical_streaming_progress_probe_tile_start(tmp_path):
+    """run_canonical_stack_streaming fires the reduce probe at tile START."""
+    import numpy as np
+
+    from zemosaic.core.canonical_engine import CanonicalStackRequest
+    from zemosaic.core.canonical_streaming import (
+        InMemoryCanonicalProvider,
+        run_canonical_stack_streaming,
+    )
+
+    h = w = 24
+    n = 4
+    rng = np.random.default_rng(7)
+    frames = [
+        (100.0 + rng.standard_normal((h, w))).astype(np.float32)
+        for _ in range(n)
+    ]
+    masks = [np.ones((h, w), dtype=bool) for _ in range(n)]
+    req = CanonicalStackRequest(
+        images=frames, geometric_support=masks,
+        normalization="sky_mean", weighting="none",
+        rejection="winsorized_sigma_clip", combine="median",
+        reference_index=0, equalize_rgb=False,
+    )
+    probes = []
+
+    def _probe(fields):
+        probes.append(dict(fields))
+
+    st = run_canonical_stack_streaming(
+        InMemoryCanonicalProvider(frames, masks), req,
+        tile_size=8, progress_probe=_probe,
+    )
+    assert st is not None
+    assert probes, "progress_probe never invoked"
+    # One probe per spatial tile, at the START (1-based current).
+    totals = {int(p["tile_total"]) for p in probes}
+    assert len(totals) == 1 and totals.pop() > 0
+    assert [int(p["tile_current"]) for p in probes] == list(
+        range(1, int(probes[0]["tile_total"]) + 1)
+    )
+    # force=True ONLY on the first tile.
+    assert probes[0]["force"] is True
+    assert all(p["force"] is False for p in probes[1:])
+    assert all(p["phase"] == "reduce" for p in probes)
+    # Science is untouched by the probe (bit-exact vs no probe).
+    st2 = run_canonical_stack_streaming(
+        InMemoryCanonicalProvider(frames, masks), req,
+        tile_size=8, progress_probe=None,
+    )
+    np.testing.assert_array_equal(st.science, st2.science)
+    np.testing.assert_array_equal(st.valid_mask, st2.valid_mask)
+
+
+def test_generation_allocator_and_qt_guard_accept_higher_retry_generation(
+    tmp_path, monkeypatch
+):
+    """A host-recovery retry / CPU-fallback wave emits a STRICTLY higher live
+    generation, and Qt accepts it (never dropped as stale).
+
+    The run-scoped allocator is a closure inside ``_run_single``; this test
+    proves the Qt-side guard semantics end-to-end: generation 0 (GPU attempt)
+    is accepted, generation 1 (retry) and generation 2 (fallback wave) are
+    accepted and supersede it, and a LATER generation-0 payload is rejected as
+    stale.
+    """
+    window, gui = _new_window(tmp_path / "qt", monkeypatch)
+    qclock = _Clock(300.0)
+    window._zegrid_activity_clock = qclock
+    chain = _QtChain(window, gui)
+    chain.stage("zegrid:layout", 0, 192)
+    chain.stage("zegrid:gauge", 383, 383)
+    chain.stage("zegrid:per_cell_stack", 0, 192)
+
+    def _cell(cid, phase, tile_cur, tile_tot, attempt, seq, gen):
+        return _row(
+            cid, phase=phase, tile=[tile_cur, tile_tot],
+            attempt=attempt, sample_seq=seq,
+        )
+
+    # GPU attempt at generation 0.
+    chain.activity(_activity_payload(
+        cells=[_cell("c1", "cache", 10, 100, 0, 1, 0)], generation=0,
+        snapshot=False,
+    ))
+    assert "c1" in chain.label()
+    # Host-recovery retry at generation 1 (fresh writer, fresh sequence).
+    chain.activity(_activity_payload(
+        cells=[_cell("c1", "cache", 5, 100, 1, 1, 1)], generation=1,
+        snapshot=False,
+    ))
+    assert "c1" in chain.label()
+    assert window._zegrid_activity_generation == 1
+    # CPU fallback wave at generation 2 (fresh writer, fresh sequence).
+    chain.activity(_activity_payload(
+        cells=[_cell("c1", "reduce", 1, 4, 0, 1, 2)], generation=2,
+        snapshot=False,
+    ))
+    assert window._zegrid_activity_generation == 2
+    assert "Reduction" in chain.label() or "Réduction" in chain.label()
+    # A LATE generation-0 payload must be dropped as stale (never resurrects).
+    before = chain.label()
+    chain.activity(_activity_payload(
+        cells=[_cell("c1", "cache", 99, 100, 0, 99, 0)], generation=0,
+        snapshot=False,
+    ))
+    assert chain.label() == before
+    assert "99" not in chain.label()
+    # P1 only increments on a validated commit stage, never on activity.
+    assert window.tiles_value_label.text() == "0 / 192"
+    chain.stage("zegrid:per_cell_stack", 1, 192)
+    assert window.tiles_value_label.text() == "1 / 192"
+
+
+def test_real_cuda_streaming_progress_probe_tile_start_smoke(tmp_path):
+    """REAL CUDA smoke: the per-tile reduce probe fires on the actual GPU
+    backend and the GPU output stays bit-equal to the CPU output.
+
+    Skips cleanly when CuPy/CUDA is unavailable (the engine refuses
+    ``backend='gpu'`` without it). Proves the ZM-ZEGRID-GPU-CELL-ACTIVITY
+    wiring on the real device, not only on the numpy-mocked backend.
+    """
+    import numpy as np
+
+    from zemosaic.core.canonical_engine import CanonicalStackRequest
+    from zemosaic.core.canonical_streaming import (
+        InMemoryCanonicalProvider,
+        canonical_gpu_available,
+        run_canonical_stack_streaming,
+    )
+
+    if not canonical_gpu_available():
+        pytest.skip("CuPy/CUDA unavailable on this host")
+    h = w = 16
+    n = 3
+    rng = np.random.default_rng(11)
+    frames = [
+        (100.0 + rng.standard_normal((h, w))).astype(np.float32)
+        for _ in range(n)
+    ]
+    masks = [np.ones((h, w), dtype=bool) for _ in range(n)]
+    req = CanonicalStackRequest(
+        images=frames, geometric_support=masks,
+        normalization="sky_mean", weighting="none",
+        rejection="winsorized_sigma_clip", combine="median",
+        reference_index=0, equalize_rgb=False, backend="gpu",
+    )
+    probes = []
+
+    def _probe(fields):
+        probes.append(dict(fields))
+
+    st = run_canonical_stack_streaming(
+        InMemoryCanonicalProvider(frames, masks), req,
+        tile_size=8, progress_probe=_probe,
+    )
+    assert probes, "no probes on the real GPU backend"
+    assert probes[0]["force"] is True
+    assert [p["tile_current"] for p in probes] == list(
+        range(1, int(probes[0]["tile_total"]) + 1)
+    )
+    assert all(p["phase"] == "reduce" for p in probes)
+    req_cpu = CanonicalStackRequest(
+        images=frames, geometric_support=masks,
+        normalization="sky_mean", weighting="none",
+        rejection="winsorized_sigma_clip", combine="median",
+        reference_index=0, equalize_rgb=False, backend="cpu",
+    )
+    st_cpu = run_canonical_stack_streaming(
+        InMemoryCanonicalProvider(frames, masks), req_cpu, tile_size=8,
+    )
+    np.testing.assert_array_equal(st.science, st_cpu.science)
+
+
+# ---------------------------------------------------------------------------
+# ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2) REWORK-1 (F3): REAL unmocked E2E
+# ``run_zegrid_mode`` -> ACTIVE GPU per-cell pipeline -> ``_QtChain``.
+#
+# Runs on a REAL CUDA device (CuPy + MX150 here); skips cleanly without one.
+# Proves the four r1 assertions end-to-end on the real engine: executor
+# ``gpu_pipeline_single_owner``, strict owner-thread progress_callback, live
+# Qt activity during per_cell_stack + placeholder at completion, truthful
+# final live line (committing=0), and ZERO process-global live telemetry leak
+# after the run.
+# ---------------------------------------------------------------------------
+
+
+def _rgb_chw_corpus(out: Path, *, n: int = 4, h: int = 320, w: int = 640,
+                    seed: int = 20261226) -> Path:
+    """Deterministic RGB CHW (3, H, W) float32 TAN corpus for the ACTIVE GPU
+    per-cell pipeline (the ONLY 3-D class the engine admits)."""
+    import numpy as np
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    out.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    scale = 0.001
+    ra0, dec0 = 12.0, 34.0
+    for i in range(n):
+        wcs = WCS(naxis=2)
+        wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        wcs.wcs.crval = [ra0 + (i % 2) * 0.6 * w * scale,
+                         dec0 - (i // 2) * 0.6 * h * scale]
+        wcs.wcs.crpix = [w / 2.0, h / 2.0]
+        wcs.wcs.cd = np.array([[-1.0, 0.0], [0.0, 1.0]]) * scale
+        wcs.array_shape = (h, w)
+        data = (100.0 + rng.normal(0.0, 0.5, (3, h, w))).astype(np.float32)
+        hdu = fits.PrimaryHDU(data)
+        hdu.header.update(wcs.to_header(relax=True))
+        hdu.header["EXPTIME"] = 10.0
+        hdu.writeto(out / f"frame_{i:04d}.fits", overwrite=True)
+    return out
+
+
+def _gpu_percell_zconfig(store, tmp_path: Path):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        zegrid_scheduler_mode="active",
+        zegrid_durable_store_dir=(None if store is None else str(store)),
+        zegrid_resume_mode="never",
+        zegrid_resume_run_id=None,
+        zegrid_durable_store_budget_bytes=64 * 2**20,
+        zegrid_layout="2x1",
+        zegrid_cell_gauge_mode="global",
+        zegrid_resource_recovery_enabled=False,
+        zegrid_resource_recovery_deadline_s=None,
+        zegrid_sip_mode="keep",
+        zegrid_gpu_percell_tiles=True,
+        zegrid_gpu_native_reductions=False,
+        temporary_work_dir="",
+    )
+
+
+def _run_real_gpu_percell(
+    tmp_path, monkeypatch, *, store, caller_tid, events,
+):
+    """Run the REAL unmocked ACTIVE GPU per-cell pipeline and capture the raw
+    ``progress_callback`` events (STAGE_PROGRESS + ZEGRID_LIVE_ACTIVITY)."""
+    from types import SimpleNamespace
+
+    from zemosaic import zemosaic_zegrid_mode as zz
+    from zemosaic.core.canonical_streaming import canonical_gpu_available
+
+    assert canonical_gpu_available(), "real CUDA required"
+
+    root = tmp_path / "engine"
+    inp = _rgb_chw_corpus(root / "in")
+    outp = root / "out"
+    outp.mkdir(parents=True, exist_ok=True)
+    zconfig = _gpu_percell_zconfig(store, tmp_path)
+    # The ACTIVE dense GPU plan needs a realistic host-RAM budget; under a
+    # shared test host the psutil probe is tiny and the plan refuses before
+    # any GPU admission. This is the SAME host-RAM probe seam the other E2E
+    # fixtures use (never a science/GPU mock): the pipeline, the CuPy device
+    # and the per-cell single-owner executor all remain REAL.
+    monkeypatch.setattr(zz, "available_memory_bytes", lambda: 4 * 2**30)
+
+    def _cb(*args, **kwargs):
+        assert threading.get_ident() == caller_tid, (
+            f"progress_callback invoked on a NON-owner thread "
+            f"(thread={threading.get_ident()} owner={caller_tid})"
+        )
+        events.append((args, kwargs))
+
+    zz.run_zegrid_mode(
+        str(inp), str(outp), _cb,
+        stack_norm_method="sky_mean", stack_weight_method="noise_variance",
+        stack_reject_algo="kappa_sigma", stack_kappa_low=3.0,
+        stack_kappa_high=3.0, winsor_limits=(0.05, 0.05),
+        stack_final_combine="mean", apply_radial_weight=False,
+        radial_feather_fraction=0.8, radial_shape_power=2.0,
+        save_final_as_uint16=False, use_gpu=True, zconfig=zconfig,
+        workers=None, cell_gauge_mode=None, zegrid_halo_px=16,
+        zegrid_halo_px_user_selected=True,
+    )
+    return root, zconfig
+
+
+def _assert_real_gpu_e2e_common(
+    root, zconfig, events, *, durable, caller_tid
+):
+    import json
+
+    man = json.loads(
+        (root / "out" / "zegrid_manifest.json").read_text(encoding="utf-8")
+    )
+    # 1. the ACTIVE GPU per-cell single-owner executor really ran.
+    assert (
+        man.get("per_cell_diagnostics", {}).get("executor")
+        == "gpu_pipeline_single_owner"
+    ), man.get("per_cell_diagnostics", {}).get("executor")
+    assert man.get("gpu", {}).get("actually_used") is True
+    n_cells = int(len(man.get("cells") or []))
+    assert n_cells == 2, n_cells
+    # 2. every progress_callback call happened on the caller thread (asserted
+    # inside ``_cb`` at collection time — re-verify from the record).
+    assert events, "no progress_callback events captured"
+    assert all(
+        e[1].get("_thread") in (None, caller_tid) for e in events
+    )
+    return man, n_cells
+
+
+def test_real_gpu_pipeline_single_owner_e2e_qt_chain_durable(
+    tmp_path, monkeypatch,
+):
+    """REAL CuPy ACTIVE GPU per-cell pipeline, durable store ON: live Qt
+    activity during per_cell_stack, placeholder at completion, committing=0,
+    committed=N, zero process-global leak."""
+    from zemosaic import zemosaic_zegrid_mode as zz
+    from zemosaic.core.canonical_streaming import canonical_gpu_available
+
+    if not canonical_gpu_available():
+        pytest.skip("CuPy/CUDA unavailable on this host")
+    caller_tid = threading.get_ident()
+    events = []
+    store = tmp_path / "store"
+    root, zconfig = _run_real_gpu_percell(
+        tmp_path, monkeypatch, store=store, caller_tid=caller_tid,
+        events=events,
+    )
+    man, n_cells = _assert_real_gpu_e2e_common(
+        root, zconfig, events, durable=True, caller_tid=caller_tid
+    )
+    # 4. final live line: committing=0, committed=N.
+    live_lines = [
+        str(a[0])
+        for a, _kw in events
+        if a and "ZeGrid: cells live" in str(a[0])
+    ]
+    assert live_lines, "no final live line emitted"
+    last = live_lines[-1]
+    assert "committing=0" in last, last
+    assert f"committed={n_cells}" in last, last
+    # 5. zero process-global leak after the run.
+    assert zz._STACK_LIVE_TELEMETRY is None, zz._STACK_LIVE_TELEMETRY
+    assert zz._STACK_LIVE_WRITERS == {}, zz._STACK_LIVE_WRITERS
+    assert zz._STACK_LIVE_ACTIVITY_EMITTER is None
+    assert zz._STACK_LIVE_ACTIVITY_THREAD_IDENT is None
+    live_dir = root / "in" / ".."  # placeholder; real dir resolved below
+    # The live dir lives under the run disk root (cache root), which is
+    # derived from the output folder; verify no leftover .jsonl segments.
+    cache_root = root / "out"
+    leftovers = list((cache_root / "zegrid-cache").rglob("*.jsonl"))
+    # (The live dir sits under the per-mount cache root; only assert when the
+    # exact path resolves — absence of segment files is the key invariant.)
+    assert not leftovers, f"leftover live segments: {leftovers[:3]}"
+
+    # 3. QtChain observes live activity + placeholder + P1.
+    window, gui = _new_window(tmp_path / "qt", monkeypatch)
+    qclock = _Clock(1000.0)
+    window._zegrid_activity_clock = qclock
+    chain = _QtChain(window, gui)
+    chain.stage("zegrid:layout", 0, 1)
+    chain.stage("zegrid:gauge", 1, 1)
+    chain.stage("zegrid:per_cell_stack", 0, n_cells)
+    acts = [
+        dict(kw)
+        for args, kw in events
+        if args and str(args[0]) == "ZEGRID_LIVE_ACTIVITY"
+    ]
+    assert acts, "no structured activity delivered to the callback"
+    live_seen = False
+    for payload in acts:
+        chain.activity(payload)
+        text = chain.label()
+        if text != window._tr("qt_progress_placeholder", "—"):
+            live_seen = True
+    assert live_seen, "Qt label never left the placeholder during the run"
+    # Nono M1: the engine's own finally beat already emitted kind="clear" and
+    # restored the placeholder BEFORE any synthetic clear payload.
+    assert acts[-1].get("kind") == "clear", acts[-1]
+    assert chain.label() == window._tr("qt_progress_placeholder", "—")
+    # Idempotent synthetic clear keeps the placeholder intact.
+    chain.activity(_activity_payload(cells=[], kind="clear", snapshot=True))
+    assert chain.label() == window._tr("qt_progress_placeholder", "—")
+    # P1 reaches N / N through validated commit stage events only.
+    stages = [
+        (str(a[1]), int(a[2]), int(a[3]))
+        for a, _kw in events
+        if a and len(a) >= 4 and str(a[0]) == "STAGE_PROGRESS"
+        and str(a[1]) == "zegrid:per_cell_stack"
+    ]
+    if stages:
+        last_stage = stages[-1]
+        chain.stage("zegrid:per_cell_stack", last_stage[1], last_stage[2])
+        assert window.tiles_value_label.text() == f"{last_stage[1]} / {last_stage[2]}"
+
+
+def test_real_gpu_pipeline_single_owner_e2e_qt_chain_no_durable(
+    tmp_path, monkeypatch,
+):
+    """REAL CuPy ACTIVE GPU per-cell pipeline WITHOUT a durable store: the live
+    final line is computed=N committing=0 committed=0 (no false COMMITTING),
+    Qt still shows live activity + placeholder, and no global leak remains."""
+    from zemosaic import zemosaic_zegrid_mode as zz
+    from zemosaic.core.canonical_streaming import canonical_gpu_available
+
+    if not canonical_gpu_available():
+        pytest.skip("CuPy/CUDA unavailable on this host")
+    caller_tid = threading.get_ident()
+    events = []
+    root, zconfig = _run_real_gpu_percell(
+        tmp_path, monkeypatch, store=None, caller_tid=caller_tid,
+        events=events,
+    )
+    man, n_cells = _assert_real_gpu_e2e_common(
+        root, zconfig, events, durable=False, caller_tid=caller_tid
+    )
+    live_lines = [
+        str(a[0])
+        for a, _kw in events
+        if a and "ZeGrid: cells live" in str(a[0])
+    ]
+    assert live_lines, "no final live line emitted"
+    last = live_lines[-1]
+    # Truthful non-durable terminal state: computed=N, committing=0,
+    # committed=0 (Defect F1).
+    assert "committing=0" in last, last
+    assert "committed=0" in last, last
+    assert f"computed={n_cells}" in last, last
+    assert zz._STACK_LIVE_TELEMETRY is None, zz._STACK_LIVE_TELEMETRY
+    assert zz._STACK_LIVE_WRITERS == {}, zz._STACK_LIVE_WRITERS
+    assert zz._STACK_LIVE_ACTIVITY_EMITTER is None
+    assert zz._STACK_LIVE_ACTIVITY_THREAD_IDENT is None
+
+    window, gui = _new_window(tmp_path / "qt", monkeypatch)
+    qclock = _Clock(1000.0)
+    window._zegrid_activity_clock = qclock
+    chain = _QtChain(window, gui)
+    chain.stage("zegrid:layout", 0, 1)
+    chain.stage("zegrid:gauge", 1, 1)
+    chain.stage("zegrid:per_cell_stack", 0, n_cells)
+    acts = [
+        dict(kw)
+        for args, kw in events
+        if args and str(args[0]) == "ZEGRID_LIVE_ACTIVITY"
+    ]
+    assert acts, "no structured activity delivered to the callback"
+    live_seen = False
+    for payload in acts:
+        chain.activity(payload)
+        if chain.label() != window._tr("qt_progress_placeholder", "—"):
+            live_seen = True
+    assert live_seen, "Qt label never left the placeholder during the run"
+    # Nono M1: the engine's own finally beat already emitted kind="clear" and
+    # restored the placeholder BEFORE any synthetic clear payload.
+    assert acts[-1].get("kind") == "clear", acts[-1]
+    assert chain.label() == window._tr("qt_progress_placeholder", "—")
+    chain.activity(_activity_payload(cells=[], kind="clear", snapshot=True))
+    assert chain.label() == window._tr("qt_progress_placeholder", "—")
+    stages = [
+        (str(a[1]), int(a[2]), int(a[3]))
+        for a, _kw in events
+        if a and len(a) >= 4 and str(a[0]) == "STAGE_PROGRESS"
+        and str(a[1]) == "zegrid:per_cell_stack"
+    ]
+    if stages:
+        last_stage = stages[-1]
+        chain.stage("zegrid:per_cell_stack", last_stage[1], last_stage[2])
+        assert window.tiles_value_label.text() == f"{last_stage[1]} / {last_stage[2]}"

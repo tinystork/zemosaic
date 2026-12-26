@@ -1453,7 +1453,7 @@ def _fixed_phase1(
 # Phase 2 — per-tile rejection / combine / support
 # ---------------------------------------------------------------------------
 
-def _phase2(provider, p1: _Phase1, request: CanonicalStackRequest, tile_size, backend="cpu", rejection_sink=None, phase_profiler=None, tile_prefetch_plan=None, tile_observe=None) -> CanonicalStackResult:
+def _phase2(provider, p1: _Phase1, request: CanonicalStackRequest, tile_size, backend="cpu", rejection_sink=None, phase_profiler=None, tile_prefetch_plan=None, tile_observe=None, progress_probe=None) -> CanonicalStackResult:
     n = p1.n_frames
     h = p1.height
     w = p1.width
@@ -1527,6 +1527,25 @@ def _phase2(provider, p1: _Phase1, request: CanonicalStackRequest, tile_size, ba
     _tile_bounds = list(_iter_tiles(h, w, tile_size))
     _tiles_total = len(_tile_bounds)
     _prefetcher = None
+    # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): optional intra-cell reduce probe.
+    # Called at the START of every spatial tile (before any gather/compute) so
+    # the live reporter can publish ``"Reduction: tile k / T started"`` even
+    # when a cell's reduction runs much longer than the stale threshold. Pure
+    # observation: a failure is never fatal and never changes the science.
+    # ``tile_observe`` (deep RSS sampling at tile END) is completely unchanged.
+    def _probe_tile(_tile_index):
+        if progress_probe is None:
+            return
+        try:
+            progress_probe({
+                "phase": "reduce",
+                "tile_current": int(_tile_index) + 1,
+                "tile_total": int(_tiles_total),
+                "force": bool(_tile_index == 0),
+            })
+        except Exception:  # noqa: BLE001 - observer never fatal
+            pass
+
     if tile_prefetch_plan is not None and int(tile_prefetch_plan.get("effective", 0)) == 1:
         # Capacity-1 pipeline: ONE prepared spatial tile ahead of the consumer.
         _prefetcher = _TilePrefetcher(
@@ -1540,6 +1559,8 @@ def _phase2(provider, p1: _Phase1, request: CanonicalStackRequest, tile_size, ba
         if _prefetcher is not None:
             _prefetcher.start()
         for _tile_index, (y0, y1, x0, x1) in enumerate(_tile_bounds):
+            # ZM-ZEGRID-GPU-CELL-ACTIVITY (lot 2): reduce probe at tile START.
+            _probe_tile(_tile_index)
             # Extended tile bounds (with halo, clipped to the patch).
             ey0 = max(0, y0 - halo)
             ey1 = min(h, y1 + halo)
@@ -2044,6 +2065,7 @@ def run_canonical_stack_streaming(
     tile_prefetch_base_aggregate_bytes=None,
     tile_prefetch_host_budget_bytes=None,
     tile_observe=None,
+    progress_probe=None,
 ) -> CanonicalStackResult:
     """Bounded-memory canonical stack, bit-equivalent to ``run_canonical_stack``.
 
@@ -2089,6 +2111,14 @@ def run_canonical_stack_streaming(
     -> None`` callback invoked once per tile boundary (monotonic ``tile_index``)
     for lightweight memory observation. Default ``None`` adds NO branch beyond a
     single ``is None`` check per tile and never changes the science output.
+
+    ``progress_probe`` (ZM-ZEGRID-GPU-CELL-ACTIVITY lot 2): optional
+    ``callable(fields)`` invoked at the START of every spatial tile with a
+    plain mapping ``{"phase": "reduce", "tile_current": k, "tile_total": T,
+    "force": k == 1}`` (1-based ``tile_current``, ``force`` only on the first
+    tile). Pure observation, best-effort and never fatal; ``None`` (default)
+    adds a single ``is None`` check per tile and never changes the science
+    output. ``tile_observe`` (deep RSS sampling at tile END) is untouched.
     """
     if not isinstance(request, CanonicalStackRequest):
         raise CanonicalStackValidationError(
@@ -2170,7 +2200,7 @@ def run_canonical_stack_streaming(
     (science, weight_sum, valid_mask, surviving, support_w1, support_w2, n_eff, agg) = _phase2(
         provider, p1, request, tile_size, backend=token, rejection_sink=rejection_sink,
         phase_profiler=phase_profiler, tile_prefetch_plan=tile_prefetch_plan,
-        tile_observe=tile_observe,
+        tile_observe=tile_observe, progress_probe=progress_probe,
     )
 
     return finalize_streaming_result(
