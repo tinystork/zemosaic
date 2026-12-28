@@ -24378,6 +24378,13 @@ def _r55_science_config_vars(science_config) -> dict:
         fields = {k: v for k, v in fields.items() if k != "gpu_native_reductions"}
     if not bool(fields.get("relative_photometry")):
         fields = {k: v for k, v in fields.items() if k != "relative_photometry"}
+    # ZM-550-M1: drop the default photometric strategy / plan so the frozen
+    # legacy science identity SHA is byte-identical; any non-legacy strategy
+    # or non-None plan stays in fields and changes the science SHA-256.
+    if fields.get("photometric_strategy", "legacy") == "legacy":
+        fields = {k: v for k, v in fields.items() if k != "photometric_strategy"}
+    if fields.get("photometric_plan") is None:
+        fields = {k: v for k, v in fields.items() if k != "photometric_plan"}
     return fields
 
 
@@ -42036,7 +42043,17 @@ def run_zegrid_mode(
     # ZM-ZEGRID-M6: validate EVERY declared run-policy key BEFORE any work. An
     # explicit invalid value is a loud refusal (never coerced); absent keys keep
     # the historical defaults exactly.
-    zconf.validate_zegrid_run_policy(zconfig)
+    _validated_run_policy = zconf.validate_zegrid_run_policy(zconfig)
+    # ZM-550-M1: Pass-1 photometric solvers (global_graph / hybrid_two_pass)
+    # are OUT OF SCOPE for M1. Fail closed before any work: any non-legacy
+    # strategy is a hard refusal pointing at the predetermined plan path.
+    if _validated_run_policy.get("zegrid_photometric_strategy", "legacy") != "legacy":
+        raise NotImplementedError(
+            f"ZeGrid photometric strategy "
+            f"{_validated_run_policy['zegrid_photometric_strategy']!r} "
+            "Pass-1 solver is not implemented yet in 5.5.0 M1; keep 'legacy' or use "
+            "zemosaic.core.zegrid.photometric_plan for predetermined plan consumption."
+        )
     # ZM-ZEGRID-RESILIENT-RUN-RESUME-M4: resolve the launch-time resume policy
     # ONCE, strictly. "never" is the safe default; "auto" resumes a compatible
     # existing run and STOPS explicitly on incompatibility.

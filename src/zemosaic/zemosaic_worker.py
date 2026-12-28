@@ -31000,6 +31000,10 @@ _ZEGRID_POLICY_TRANSPORT_KEYS = (
     # (default OFF). Absent keeps the persisted config value; the engine only
     # activates it when this flag is True (fresh estimate or frozen resume).
     "zegrid_relative_photometry",
+    # ZM-550-M1: frozen photometric plan strategy (closed enum, default
+    # "legacy"). Absent keeps the persisted config value; the engine validates
+    # it strictly and refuses non-legacy Pass-1 strategies in 5.5.0 M1.
+    "zegrid_photometric_strategy",
 )
 
 

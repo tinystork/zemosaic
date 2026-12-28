@@ -15,6 +15,7 @@ Determinism contract:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -61,6 +62,8 @@ DEFAULT_SIGMA_LOW = 3.0
 DEFAULT_SIGMA_HIGH = 3.0
 DEFAULT_WINSOR_LOW = 0.05
 DEFAULT_WINSOR_HIGH = 0.05
+# ZM-550-M1: frozen photometric plan strategy closed enum (Pass-2 only).
+PHOTOMETRIC_STRATEGIES = ("legacy", "global_graph", "hybrid_two_pass")
 
 
 @dataclass(frozen=True)
@@ -106,6 +109,14 @@ class MiniTileScienceConfig:
     # from the durable identity when it is None, so an OFF run keeps its
     # historical identity SHA byte-for-byte.
     relative_photometry: dict | None = None
+    # ZM-550-M1: frozen photometric plan strategy (closed enum, default
+    # "legacy"). "legacy" keeps the historical pipeline; "global_graph" and
+    # "hybrid_two_pass" consume a predetermined imposed plan via
+    # zemosaic.core.zegrid.photometric_plan (Pass-2 only; M1 does NOT implement
+    # the Pass-1 solvers). Dropped from the durable science identity when it is
+    # the default "legacy" (see _r55_science_config_vars).
+    photometric_strategy: str = "legacy"
+    photometric_plan: dict | None = None
 
 
 def build_request(
@@ -120,6 +131,20 @@ def build_request(
     ``config.gpu_native_reductions`` must be a strict bool (``True``/``False``),
     otherwise :class:`CanonicalStackValidationError`.
     """
+    strategy = getattr(config, "photometric_strategy", "legacy")
+    if not isinstance(strategy, str) or strategy not in PHOTOMETRIC_STRATEGIES:
+        raise CanonicalStackValidationError(
+            f"photometric_strategy must be one of {PHOTOMETRIC_STRATEGIES}, got {strategy!r}"
+        )
+    plan_meta = getattr(config, "photometric_plan", None)
+    if plan_meta is not None and not isinstance(plan_meta, Mapping):
+        raise CanonicalStackValidationError(
+            f"photometric_plan must be a mapping or None, got {type(plan_meta).__name__}"
+        )
+    if strategy == "legacy" and plan_meta is not None:
+        raise CanonicalStackValidationError(
+            "photometric_plan cannot be combined with photometric_strategy='legacy'"
+        )
     if not isinstance(getattr(config, "gpu_native_reductions", False), bool):
         raise CanonicalStackValidationError(
             f"gpu_native_reductions must be a bool, got "

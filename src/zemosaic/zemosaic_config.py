@@ -223,6 +223,7 @@ DEFAULT_CONFIG = {
     # refusal stays in force); a non-boolean explicit value is refused, never
     # coerced.
     "zegrid_relative_photometry": False,
+    "zegrid_photometric_strategy": "legacy",
     "num_processing_workers": -1,  # -1 pour auto
     "grid_workers": 0,  # 0 = auto
     "stacking_normalize_method": "linear_fit",
@@ -570,6 +571,7 @@ ZEGRID_RUN_POLICY_KEYS = (
     # ZM-ZEGRID-MIXED-SCALES: experimental relative photometric normalization
     # (default OFF). Strict boolean: a non-boolean is refused, never coerced.
     "zegrid_relative_photometry",
+    "zegrid_photometric_strategy",
 )
 
 _ZEGRID_GAUGE_MODES = ("auto", "global", "per_cell")
@@ -579,6 +581,7 @@ _ZEGRID_SIP_MODES = ("keep", "strip")
 # and importable by the GUI/CLI): the closed enum is duplicated ON PURPOSE and
 # the engine re-validates it in ``gauge_credit.resolve_gauge_memory_policy``.
 _ZEGRID_GAUGE_MEMORY_POLICIES = ("ram_only", "bounded_swap")
+_ZEGRID_PHOTOMETRIC_STRATEGIES = ("legacy", "global_graph", "hybrid_two_pass")
 
 
 def _policy_value(config: Any, key: str) -> Any:
@@ -738,6 +741,27 @@ def validate_zegrid_run_policy(config: Any) -> dict:
             f"{type(relphot_raw).__name__}={relphot_raw!r}"
         )
 
+    phot_strategy_raw = _policy_value(config, "zegrid_photometric_strategy")
+    if phot_strategy_raw is None:
+        photometric_strategy = "legacy"
+    elif isinstance(phot_strategy_raw, str):
+        normalized_strategy = phot_strategy_raw.strip().lower()
+        if not normalized_strategy:
+            photometric_strategy = "legacy"
+        elif normalized_strategy in _ZEGRID_PHOTOMETRIC_STRATEGIES:
+            photometric_strategy = normalized_strategy
+        else:
+            raise ValueError(
+                "zegrid_photometric_strategy must be one of "
+                f"{_ZEGRID_PHOTOMETRIC_STRATEGIES}, got {phot_strategy_raw!r}"
+            )
+    else:
+        raise ValueError(
+            "zegrid_photometric_strategy must be one of "
+            f"{_ZEGRID_PHOTOMETRIC_STRATEGIES}, got "
+            f"{type(phot_strategy_raw).__name__}={phot_strategy_raw!r}"
+        )
+
     return {
         "zegrid_resource_recovery_enabled": enabled,
         "zegrid_resource_recovery_deadline_s": deadline,
@@ -751,6 +775,7 @@ def validate_zegrid_run_policy(config: Any) -> dict:
         "zegrid_gpu_percell_tiles": gpu_percell_raw,
         "zegrid_gpu_native_reductions": gpu_native_raw,
         "zegrid_relative_photometry": relphot_raw,
+        "zegrid_photometric_strategy": photometric_strategy,
     }
 
 

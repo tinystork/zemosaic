@@ -1294,7 +1294,9 @@ def subset_fixed_normalization(
     fixed: "FixedNormalization",
     global_frame_ids,
     cell_frame_ids,
-) -> "FixedNormalization":
+    *,
+    require_identity_reference: bool = True,
+) -> "FixedNormalization": 
     """Subset a global gauge to a Cell's frame list (in the Cell's order).
 
     ``global_frame_ids`` is the frame order ``fixed`` covers (length ``N``);
@@ -1316,6 +1318,10 @@ def subset_fixed_normalization(
     exactly like a Cell that contains R. The photometric SCALE and LEVEL are both
     unchanged by this operation.
     """
+    if not isinstance(require_identity_reference, bool):
+        raise CanonicalStackValidationError(
+            f"require_identity_reference must be a bool, got {type(require_identity_reference).__name__}"
+        )
     if len(global_frame_ids) != fixed.coefficients.shape[0]:
         raise CanonicalStackValidationError(
             f"global_frame_ids length {len(global_frame_ids)} != gauge N "
@@ -1342,15 +1348,25 @@ def subset_fixed_normalization(
     ref = int(fixed.reference_index)
     if ref in present:
         cell_ref = int(np.where(idx == ref)[0][0])
+        # Reference non-finite guard: a norm-active reference must carry finite
+        # coefficients (protects common-datum plans from a poisoned reference).
+        if bool(norm_active[cell_ref]) and not bool(np.all(np.isfinite(coefficients[cell_ref]))):
+            raise CanonicalStackValidationError(
+                "reference frame carries non-finite coefficients while norm_active is True"
+            )
         # The global reference frame keeps its identity coefficient (a=1, b=0) by
-        # construction; verify it (defensive invariant).
-        a_ref = float(coefficients[cell_ref, 0, 0])
-        if np.isfinite(a_ref):
-            b_ref = float(coefficients[cell_ref, 0, 1])
-            if not (np.isclose(a_ref, 1.0, atol=0.0) and np.isclose(b_ref, 0.0, atol=0.0)):
-                raise CanonicalStackValidationError(
-                    "global reference frame does not carry the identity coefficient (1, 0)"
-                )
+        # construction; verify it (defensive invariant). Only enforced when
+        # require_identity_reference is True (the legacy default), so common-datum
+        # plans where b_ref != 0 (recentered zero-point / imposed synthetic offset)
+        # are permitted.
+        if require_identity_reference:
+            a_ref = float(coefficients[cell_ref, 0, 0])
+            if np.isfinite(a_ref):
+                b_ref = float(coefficients[cell_ref, 0, 1])
+                if not (np.isclose(a_ref, 1.0, atol=0.0) and np.isclose(b_ref, 0.0, atol=0.0)):
+                    raise CanonicalStackValidationError(
+                        "global reference frame does not carry the identity coefficient (1, 0)"
+                    )
     else:
         # R is NOT a contributor to this Cell (the real-mosaic case: on M106 5x4 the
         # max-canvas-support reference covers ~26.4% of the canvas, so ~8/20 cells
