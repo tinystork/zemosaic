@@ -1,0 +1,970 @@
+"""ZM-550-M2b — hybrid two-pass (D2 bis A) Pass-1 solver at full resolution.
+
+Pure, deterministic, full-resolution (``ds = 1``) solver producing a frozen
+:class:`zemosaic.core.zegrid.photometric_plan.PhotometricPlan` with
+``strategy="hybrid_two_pass"``.
+
+The ``D2 bis A`` construction replaces the global top-k acquisition graph with a
+fixed Celestial / Sky zone mesh: the sky domain is tiled into ``zone_step_px``
+zones (with ``zone_pad_px`` halo), each zone elects a deterministic provisional
+reference acquisition (its ``zone_anchor``), and a three-tier certified
+native-overlap graph is built:
+
+* **Tier 1** — hub attachments (``acquisition <-> zone_anchor``);
+* **Tier 2** — direct inter-zone reference harmonization (``zone_anchor_1 <->
+  zone_anchor_2``);
+* **Tier 3** — bounded within-zone Union-Find rescue for peripheral frames.
+
+The pairwise RGB sky-difference observations, the sparse CSC ``splu`` weighted
+least-squares solve, the exact recentered covariance ``T Sigma_0 T^T``, the
+bounded ``lsq_linear`` noise-variance weights, and the support-weighted zero
+point are identical to :mod:`zemosaic.core.zegrid.photometric_graph_solver`
+(M2a). The sky domain is 100% independent of RAM / Pass-2 ``(nx, ny)`` layout /
+``tile_px`` / ``halo_px``.
+
+Public contract:
+    solve_hybrid_two_pass_photometric_plan(frames, ...) -> PhotometricPlan
+    measure_pair_offset_downsampled(...) -> np.ndarray
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import struct
+from collections import deque
+from typing import Sequence
+
+import numpy as np
+from astropy.stats import sigma_clipped_stats
+from scipy.optimize import lsq_linear
+from scipy.sparse import csc_matrix, diags, eye, vstack
+from scipy.sparse.linalg import splu
+
+from zemosaic.core.canonical_stacking import _compute_min_common, _noise_stats
+from zemosaic.core.zegrid.cell_offset import recenter_offsets_to_zero_point
+from zemosaic.core.zegrid.photometric_graph_solver import (
+    _build_entry,
+    _digest_masks,
+    _digest_source_aggregate,
+    _highpass_var_ds1,
+    _luminance_plane,
+    _NO_SATURATION,
+    _RADEMACHER_SEED,
+)
+from zemosaic.core.zegrid.photometric_plan import (
+    ADMISSION_ADMITTED,
+    ADMISSION_EXCLUDED_DISCONNECTED,
+    ADMISSION_EXCLUDED_WEIGHTING,
+    ADMISSION_EXCLUDED_ZERO_SUPPORT,
+    MIN_PHOTOMETRIC_COMMON_PX,
+    PhotometricPlan,
+    validate_photometric_plan,
+)
+
+__all__ = [
+    "solve_hybrid_two_pass_photometric_plan",
+    "measure_pair_offset_downsampled",
+]
+
+
+def _digest_parameters(
+    zone_step_px: int,
+    zone_pad_px: int,
+    saturation_adu: float | None,
+    sky_origin_yx: tuple[int, int] | None,
+    sky_shape_hw: tuple[int, int] | None,
+    parameters_tag: str,
+) -> str:
+    """SHA-256 over the hybrid solver's scalar/domain parameters."""
+    h = hashlib.sha256()
+    h.update(str(int(zone_step_px)).encode("utf-8"))
+    h.update(str(int(zone_pad_px)).encode("utf-8"))
+    sat = float(saturation_adu) if saturation_adu is not None else _NO_SATURATION
+    h.update(struct.pack("<d", sat))
+    if sky_origin_yx is None:
+        h.update(b"origin:None")
+    else:
+        h.update(struct.pack("<2i", int(sky_origin_yx[0]), int(sky_origin_yx[1])))
+    if sky_shape_hw is None:
+        h.update(b"shape:None")
+    else:
+        h.update(struct.pack("<2i", int(sky_shape_hw[0]), int(sky_shape_hw[1])))
+    h.update(str(parameters_tag).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _validate_int_pair(value, name: str, *, positive: bool) -> tuple[int, int]:
+    """Validate a 2-tuple of plain ints (reject bool); ``positive`` requires > 0."""
+    if (not isinstance(value, (tuple, list)) or len(value) != 2
+            or isinstance(value[0], bool) or isinstance(value[1], bool)
+            or not isinstance(value[0], (int, np.integer))
+            or not isinstance(value[1], (int, np.integer))):
+        raise ValueError(
+            f"{name} must be a 2-tuple of plain ints, got {value!r}"
+        )
+    a, b = int(value[0]), int(value[1])
+    if positive and (a <= 0 or b <= 0):
+        raise ValueError(f"{name} must be two positive ints, got {value!r}")
+    return a, b
+
+
+# ---------------------------------------------------------------------------
+# Solver
+# ---------------------------------------------------------------------------
+
+def solve_hybrid_two_pass_photometric_plan(
+    frames: Sequence,
+    *,
+    zone_step_px: int = 48,
+    zone_pad_px: int = 16,
+    saturation_adu: float | None = 64000.0,
+    sky_origin_yx: tuple[int, int] | None = None,
+    sky_shape_hw: tuple[int, int] | None = None,
+    relative_photometry_sha256: str | None = None,
+    parameters_tag: str = "d2bis-hybrid-two-pass-v1",
+) -> PhotometricPlan:
+    """Solve the hybrid two-pass (D2 bis A) photometric plan at full resolution.
+
+    Parameters
+    ----------
+    frames:
+        Sequence of :class:`AlignedFrameCrop` (unique ``frame_id``, non-empty).
+    zone_step_px:
+        Sky-zone core size in pixels (>= 16).
+    zone_pad_px:
+        Sky-zone halo padding in pixels (>= 0).
+    saturation_adu:
+        Pixels at/above this level are excluded from photometry (None disables).
+    sky_origin_yx:
+        Optional explicit sky-domain origin ``(oy0, ox0)`` (plain ints).
+    sky_shape_hw:
+        Optional explicit sky-domain extent ``(H_sky, W_sky)`` (positive ints).
+    relative_photometry_sha256:
+        Optional relative-photometry digest forwarded to provenance.
+    parameters_tag:
+        Solver parameters tag bound into provenance.
+
+    Returns
+    -------
+    PhotometricPlan
+        Frozen, content-addressed plan (strategy ``"hybrid_two_pass"``).
+    """
+    frame_list = list(frames)
+    n = len(frame_list)
+    if n < 1:
+        raise ValueError("frames is empty")
+    frame_ids = [str(f.frame_id) for f in frame_list]
+    if len(set(frame_ids)) != n:
+        raise ValueError("frames contains duplicate frame_id values")
+
+    # Strict input validation (types BEFORE int(...)).
+    if (isinstance(zone_step_px, bool)
+            or not isinstance(zone_step_px, (int, np.integer))
+            or int(zone_step_px) < 16):
+        raise ValueError(
+            f"zone_step_px must be an int >= 16, got {zone_step_px!r}"
+        )
+    zone_step_px = int(zone_step_px)
+    if (isinstance(zone_pad_px, bool)
+            or not isinstance(zone_pad_px, (int, np.integer))
+            or int(zone_pad_px) < 0):
+        raise ValueError(
+            f"zone_pad_px must be an int >= 0, got {zone_pad_px!r}"
+        )
+    zone_pad_px = int(zone_pad_px)
+
+    # bbox validation: (y0, y1, x0, x1) with y1 > y0 and x1 > x0.
+    bboxes: list[tuple[int, int, int, int]] = []
+    for f in frame_list:
+        y0, y1, x0, x1 = (int(v) for v in f.bbox)
+        if not (y1 > y0 and x1 > x0):
+            raise ValueError(
+                f"frame {f.frame_id!r} bbox {f.bbox!r} must satisfy y1 > y0 and x1 > x0"
+            )
+        bboxes.append((y0, y1, x0, x1))
+
+    # Sky domain (100% independent of RAM / Pass-2 layout / tile_px / halo_px).
+    if sky_origin_yx is None:
+        oy0 = min(b[0] for b in bboxes)
+        ox0 = min(b[2] for b in bboxes)
+    else:
+        oy0, ox0 = _validate_int_pair(sky_origin_yx, "sky_origin_yx", positive=False)
+        for f in frame_list:
+            if int(f.bbox[0]) < oy0 or int(f.bbox[2]) < ox0:
+                raise ValueError(
+                    f"frame {f.frame_id!r} bbox {f.bbox!r} lies outside sky origin "
+                    f"({oy0}, {ox0})"
+                )
+    if sky_shape_hw is None:
+        H_sky = max(b[1] for b in bboxes) - oy0
+        W_sky = max(b[3] for b in bboxes) - ox0
+    else:
+        H_sky, W_sky = _validate_int_pair(sky_shape_hw, "sky_shape_hw", positive=True)
+        for f in frame_list:
+            if int(f.bbox[1]) > oy0 + H_sky or int(f.bbox[3]) > ox0 + W_sky:
+                raise ValueError(
+                    f"frame {f.frame_id!r} bbox {f.bbox!r} exceeds sky extent "
+                    f"({H_sky}, {W_sky}) at origin ({oy0}, {ox0})"
+                )
+
+    sat = float(saturation_adu) if saturation_adu is not None else None
+
+    # ------------------------------------------------------------------
+    # Per-frame support, photometric mask and noise weights (full resolution).
+    # ------------------------------------------------------------------
+    support_px = np.zeros(n, dtype=np.int64)
+    phot_valid: list[np.ndarray] = []
+    weight_ok = [False] * n
+    weight_reason: list[str] = [""] * n
+    frame_weight = np.zeros(n, dtype=np.float64)
+    _hp_rgb_var = np.full(n, np.nan, dtype=np.float64)
+
+    for i in range(n):
+        f = frame_list[i]
+        data = np.asarray(f.data)
+        valid_i = np.asarray(f.valid, dtype=bool) & np.all(np.isfinite(data), axis=-1)
+        support_px[i] = int(np.count_nonzero(valid_i))
+        if support_px[i] == 0:
+            phot_valid.append(np.zeros_like(valid_i))
+            continue
+        if sat is not None:
+            pv = valid_i & np.all(data < sat, axis=-1)
+        else:
+            pv = valid_i
+        phot_valid.append(pv)
+        lum = _luminance_plane(data)
+        hp_var_c = [
+            _highpass_var_ds1(data[..., c].astype(np.float64), pv)
+            for c in range(3)
+        ]
+        _hp_rgb_var[i] = float(np.mean(hp_var_c))
+        med, sigma, reason = _noise_stats(lum, pv)
+        if reason is None:
+            frame_weight[i] = 1.0 / (float(sigma) ** 2)
+            weight_ok[i] = True
+        elif (int(np.count_nonzero(pv)) >= MIN_PHOTOMETRIC_COMMON_PX
+              and bool(np.isfinite(lum[pv]).all())
+              and float(np.std(lum[pv])) == 0.0):
+            frame_weight[i] = 1.0
+            weight_ok[i] = True
+        else:
+            weight_reason[i] = str(reason)
+
+    # NIT-2: release the final full-resolution frame plane references.
+    data = None
+    lum = None
+
+    # ------------------------------------------------------------------
+    # Fixed Celestial / Sky zone mesh + provisional zone reference election.
+    # ------------------------------------------------------------------
+    n_zr = math.ceil(H_sky / zone_step_px)
+    n_zc = math.ceil(W_sky / zone_step_px)
+    n_zones_total = n_zr * n_zc
+
+    zone_anchors: list[int | None] = []
+    zone_unsat: list[dict[int, int]] = []
+    for zr in range(n_zr):
+        for zc in range(n_zc):
+            zy0 = oy0 + zr * zone_step_px
+            zy1 = min(oy0 + H_sky, zy0 + zone_step_px)
+            zx0 = ox0 + zc * zone_step_px
+            zx1 = min(ox0 + W_sky, zx0 + zone_step_px)
+            ey0 = max(oy0, zy0 - zone_pad_px)
+            ey1 = min(oy0 + H_sky, zy1 + zone_pad_px)
+            ex0 = max(ox0, zx0 - zone_pad_px)
+            ex1 = min(ox0 + W_sky, zx1 + zone_pad_px)
+
+            z_unsat_by_frame: dict[int, int] = {}
+            for i in range(n):
+                if support_px[i] == 0:
+                    continue
+                y0, y1, x0, x1 = bboxes[i]
+                iy0 = max(y0, ey0)
+                iy1 = min(y1, ey1)
+                ix0 = max(x0, ex0)
+                ix1 = min(x1, ex1)
+                if iy1 <= iy0 or ix1 <= ix0:
+                    continue
+                cnt = int(np.count_nonzero(
+                    phot_valid[i][iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0]
+                ))
+                if cnt > 0:
+                    z_unsat_by_frame[i] = cnt
+
+            candidates_in_z = [
+                i for i, cnt in z_unsat_by_frame.items()
+                if cnt >= MIN_PHOTOMETRIC_COMMON_PX
+            ]
+            if not candidates_in_z:
+                anchor_idx = None
+            else:
+                anchor_idx = max(
+                    candidates_in_z,
+                    key=lambda i: (z_unsat_by_frame[i], int(support_px[i]), -i),
+                )
+            zone_anchors.append(anchor_idx)
+            zone_unsat.append(z_unsat_by_frame)
+
+    n_zones_anchored = sum(1 for a in zone_anchors if a is not None)
+    n_zones_unanchored = n_zones_total - n_zones_anchored
+    unique_anchors = sorted({a for a in zone_anchors if a is not None})
+    n_unique_zone_anchors = len(unique_anchors)
+
+    # ------------------------------------------------------------------
+    # Three-tier certified native-overlap graph construction.
+    # ------------------------------------------------------------------
+    certified_cache: dict[tuple[int, int], tuple | None] = {}
+
+    def _certify_pair(u: int, v: int):
+        """Certify native overlap of ``(u, v)`` (``u < v``); cached."""
+        key = (u, v)
+        if key in certified_cache:
+            return certified_cache[key]
+        uy0, uy1, ux0, ux1 = bboxes[u]
+        vy0, vy1, vx0, vx1 = bboxes[v]
+        iy0 = max(uy0, vy0)
+        iy1 = min(uy1, vy1)
+        ix0 = max(ux0, vx0)
+        ix1 = min(ux1, vx1)
+        if iy1 <= iy0 or ix1 <= ix0:
+            certified_cache[key] = None
+            return None
+        min_req = _compute_min_common(int(support_px[u]), int(support_px[v]))
+        if (iy1 - iy0) * (ix1 - ix0) < min_req:
+            certified_cache[key] = None
+            return None
+        common_uv = (
+            phot_valid[u][iy0 - uy0:iy1 - uy0, ix0 - ux0:ix1 - ux0]
+            & phot_valid[v][iy0 - vy0:iy1 - vy0, ix0 - vx0:ix1 - vx0]
+        )
+        n_common = int(np.count_nonzero(common_uv))
+        if n_common >= min_req:
+            result = (n_common, u, v, iy0, iy1, ix0, ix1)
+        else:
+            result = None
+        certified_cache[key] = result
+        return result
+
+    tier1_pairs: set[tuple[int, int]] = set()
+    tier2_pairs: set[tuple[int, int]] = set()
+    tier3_pairs: set[tuple[int, int]] = set()
+
+    # Tier 1 — hub attachments (acquisition <-> zone_anchor).
+    for z_idx, anchor in enumerate(zone_anchors):
+        if anchor is None:
+            continue
+        z_unsat = zone_unsat[z_idx]
+        for i in range(n):
+            if i == anchor:
+                continue
+            if z_unsat.get(i, 0) <= 0:
+                continue
+            u, v = (anchor, i) if anchor < i else (i, anchor)
+            if _certify_pair(u, v) is not None:
+                tier1_pairs.add((u, v))
+
+    # Tier 2 — direct inter-zone reference harmonization.
+    for a in range(len(unique_anchors)):
+        for b in range(a + 1, len(unique_anchors)):
+            r1, r2 = unique_anchors[a], unique_anchors[b]
+            if (r1, r2) in tier1_pairs:
+                continue
+            if _certify_pair(r1, r2) is not None:
+                tier2_pairs.add((r1, r2))
+
+    # Tier 3 — bounded within-zone Union-Find rescue.
+    parent = list(range(n))
+    rank = [0] * n
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a: int, b: int) -> bool:
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            return False
+        if rank[ra] < rank[rb]:
+            ra, rb = rb, ra
+        parent[rb] = ra
+        if rank[ra] == rank[rb]:
+            rank[ra] += 1
+        return True
+
+    for (u, v) in tier1_pairs | tier2_pairs:
+        union(u, v)
+
+    rescue_candidates: list[tuple[int, int, int, int, int, int, int]] = []
+    seen_pairs: set[tuple[int, int]] = set()
+    for z_idx in range(len(zone_anchors)):
+        z_unsat = zone_unsat[z_idx]
+        frames_in_z = sorted(z_unsat.keys())
+        for a in range(len(frames_in_z)):
+            for b in range(a + 1, len(frames_in_z)):
+                u, v = frames_in_z[a], frames_in_z[b]
+                if u > v:
+                    u, v = v, u
+                if (u, v) in tier1_pairs or (u, v) in tier2_pairs:
+                    continue
+                if (u, v) in seen_pairs:
+                    continue
+                seen_pairs.add((u, v))
+                cert = _certify_pair(u, v)
+                if cert is not None:
+                    rescue_candidates.append(cert)
+    rescue_candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
+    for cand in rescue_candidates:
+        n_common, u, v = cand[0], cand[1], cand[2]
+        if find(u) != find(v):
+            union(u, v)
+            tier3_pairs.add((u, v))
+
+    used_edges = [
+        certified_cache[(u, v)]
+        for (u, v) in sorted(tier1_pairs | tier2_pairs | tier3_pairs)
+    ]
+
+    # ------------------------------------------------------------------
+    # Pairwise robust RGB sky-difference observations on native common pixels.
+    # ------------------------------------------------------------------
+    edge_delta: dict[tuple[int, int], np.ndarray] = {}
+    edge_weight: dict[tuple[int, int], np.ndarray] = {}
+    edge_ncommon: dict[tuple[int, int], int] = {}
+    edge_var: dict[tuple[int, int], float] = {}
+    kept_edges: list[tuple[int, int, int, int, int, int, int]] = []
+    for cand in used_edges:
+        n_common, u, v, iy0, iy1, ix0, ix1 = cand
+        uy0, _uy1, ux0, _ux1 = bboxes[u]
+        vy0, _vy1, vx0, _vx1 = bboxes[v]
+        u_crop = np.asarray(frame_list[u].data, dtype=np.float64)[
+            iy0 - uy0:iy1 - uy0, ix0 - ux0:ix1 - ux0]
+        v_crop = np.asarray(frame_list[v].data, dtype=np.float64)[
+            iy0 - vy0:iy1 - vy0, ix0 - vx0:ix1 - vx0]
+        common = (phot_valid[u][iy0 - uy0:iy1 - uy0, ix0 - ux0:ix1 - ux0]
+                  & phot_valid[v][iy0 - vy0:iy1 - vy0, ix0 - vx0:ix1 - vx0])
+        delta = np.empty(3, dtype=np.float64)
+        w = np.empty(3, dtype=np.float64)
+        stds = np.empty(3, dtype=np.float64)
+        ok = True
+        for c in range(3):
+            diff = (u_crop[common, c] - v_crop[common, c]).astype(np.float64)
+            mean, _med, std = sigma_clipped_stats(
+                diff, sigma_lower=3.0, sigma_upper=3.0, maxiters=5,
+            )
+            if not (np.isfinite(mean) and np.isfinite(std)):
+                ok = False
+                break
+            delta[c] = float(mean)
+            stds[c] = float(std)
+            w[c] = float(n_common) / max(float(std) ** 2, 1.0e-6)
+        if not ok:
+            continue
+        edge_delta[(u, v)] = delta
+        edge_weight[(u, v)] = w
+        edge_ncommon[(u, v)] = n_common
+        edge_var[(u, v)] = float(np.mean(stds * stds))
+        kept_edges.append(cand)
+
+    # ------------------------------------------------------------------
+    # Connected components over frames with support > 0.
+    # ------------------------------------------------------------------
+    nodes_with_support = [i for i in range(n) if support_px[i] > 0]
+    adj: dict[int, list[int]] = {i: [] for i in nodes_with_support}
+    for cand in kept_edges:
+        u, v = cand[1], cand[2]
+        adj[u].append(v)
+        adj[v].append(u)
+    for i in adj:
+        adj[i].sort()
+
+    seen = set()
+    components: list[list[int]] = []
+    for start in nodes_with_support:
+        if start in seen:
+            continue
+        stack = [start]
+        seen.add(start)
+        comp: list[int] = []
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for v in adj[u]:
+                if v not in seen:
+                    seen.add(v)
+                    stack.append(v)
+        components.append(sorted(comp))
+
+    b_global = np.full((n, 3), np.nan, dtype=np.float64)
+    sigma_global = np.full((n, 3), np.nan, dtype=np.float64)
+    comp_id_of: dict[int, str] = {}
+    max_common_px = np.zeros(n, dtype=np.int64)
+    for cand in kept_edges:
+        n_common, u, v = cand[0], cand[1], cand[2]
+        if n_common > max_common_px[u]:
+            max_common_px[u] = n_common
+        if n_common > max_common_px[v]:
+            max_common_px[v] = n_common
+
+    # NIT-A: disconnected singletons (support > 0, degree 0). A lone frame with
+    # enough unsaturated self-support is NOT a singleton; a lone frame with
+    # < 256 unsaturated px IS a singleton (and produces n_components == 0).
+    singleton_nodes: set[int] = set()
+    if n > 1:
+        for comp in components:
+            if len(comp) == 1:
+                singleton_nodes.add(comp[0])
+    else:
+        if support_px[0] > 0:
+            n_unsat = int(np.count_nonzero(phot_valid[0]))
+            if n_unsat >= MIN_PHOTOMETRIC_COMMON_PX:
+                max_common_px[0] = n_unsat
+            else:
+                singleton_nodes.add(0)
+
+    diag_components: list[dict] = []
+    comp_index = 0
+    for comp in sorted(components, key=lambda c: (
+        -float(np.sum(support_px[list(c)])),
+        min(frame_ids[i] for i in c),
+    )):
+        # NIT-A: skip any component whose sole node is a disconnected singleton.
+        if len(comp) == 1 and comp[0] in singleton_nodes:
+            continue
+        comp_id = f"comp_{comp_index:04d}"
+        comp_index += 1
+        for i in comp:
+            comp_id_of[i] = comp_id
+
+        nodes = list(comp)
+        node_position = {i: p for p, i in enumerate(nodes)}
+        anchor = max(nodes, key=lambda i: (int(support_px[i]), -i))
+        free = [i for i in nodes if i != anchor]
+        free_index = {i: j for j, i in enumerate(free)}
+        nf = len(free)
+
+        raw_p = np.array([float(support_px[i]) for i in nodes], dtype=np.float64)
+        p_sum = float(np.sum(raw_p))
+        if np.isfinite(p_sum) and p_sum > 0.0:
+            p_vec = raw_p / p_sum
+        else:
+            p_vec = np.full(len(nodes), 1.0 / len(nodes), dtype=np.float64)
+        p_free = np.array([p_vec[node_position[i]] for i in free], dtype=np.float64)
+        uncertainty_method = ""
+
+        comp_edges = [cand for cand in kept_edges
+                      if cand[1] in node_position and cand[2] in node_position]
+        comp_edges.sort(key=lambda c: (c[1], c[2]))
+        m = len(comp_edges)
+
+        A = csc_matrix((m, nf), dtype=np.float64)
+        if m > 0 and nf > 0:
+            rows: list[int] = []
+            cols: list[int] = []
+            vals: list[float] = []
+            for r, (n_common, u, v, _y0, _y1, _x0, _x1) in enumerate(comp_edges):
+                if v != anchor:
+                    rows.append(r)
+                    cols.append(free_index[v])
+                    vals.append(1.0)
+                if u != anchor:
+                    rows.append(r)
+                    cols.append(free_index[u])
+                    vals.append(-1.0)
+            if rows:
+                A = csc_matrix((vals, (rows, cols)), shape=(m, nf), dtype=np.float64)
+
+        comp_offsets = np.zeros((len(nodes), 3), dtype=np.float64)
+        weighted_rms_rgb = np.zeros(3, dtype=np.float64)
+        cycle_max_rgb = np.zeros(3, dtype=np.float64)
+        cycle_rms_rgb = np.zeros(3, dtype=np.float64)
+        n_chords = 0
+
+        tree_edge_set: set[tuple[int, int]] = set()
+        b_tree: dict[int, np.ndarray] = {anchor: np.zeros(3, dtype=np.float64)}
+        queue = deque([anchor])
+        tree_seen = {anchor}
+        while queue:
+            u = queue.popleft()
+            for v in adj[u]:
+                if v in tree_seen:
+                    continue
+                tree_seen.add(v)
+                key = (min(u, v), max(u, v))
+                tree_edge_set.add(key)
+                d = edge_delta[key]
+                if key == (u, v):
+                    b_tree[v] = b_tree[u] + d
+                else:
+                    b_tree[v] = b_tree[u] - d
+                queue.append(v)
+
+        for c in range(3):
+            w_c = np.array([edge_weight[(cand[1], cand[2])][c] for cand in comp_edges],
+                           dtype=np.float64)
+            delta_c = np.array([edge_delta[(cand[1], cand[2])][c] for cand in comp_edges],
+                               dtype=np.float64)
+
+            W_c = diags(w_c, format="csc")
+            L_c = (A.T @ W_c @ A).tocsc()
+            lu = splu(L_c)
+            rhs = A.T @ (w_c * delta_c)
+            if nf > 0:
+                sol = lu.solve(rhs)
+                for j, i in enumerate(free):
+                    comp_offsets[node_position[i], c] = float(sol[j])
+
+            if nf == 0:
+                sigma_global[anchor, c] = 0.0
+                uncertainty_method = "single_frame_exact_zero"
+            else:
+                u_free = lu.solve(p_free)
+                s_quad = float(np.dot(p_free, u_free))
+                if nf <= 512:
+                    inv_cols = lu.solve(np.eye(nf, dtype=np.float64))
+                    diag_inv = np.diag(inv_cols)
+                    uncertainty_method = "exact_recentered_splu"
+                else:
+                    rng = np.random.default_rng(_RADEMACHER_SEED)
+                    Z = rng.choice([-1.0, 1.0], size=(nf, 32))
+                    X = lu.solve(Z)
+                    ldiag = np.maximum(L_c.diagonal(), 1e-12)
+                    diag_inv = np.maximum(np.mean(Z * X, axis=1), 1.0 / ldiag)
+                    uncertainty_method = "rademacher_32_recentered"
+                var_anchor = max(s_quad, 0.0)
+                var_free = np.maximum(diag_inv - 2.0 * u_free + s_quad, 0.0)
+                sigma_global[anchor, c] = float(np.sqrt(var_anchor))
+                for j, i in enumerate(free):
+                    sigma_global[i, c] = float(np.sqrt(var_free[j]))
+
+            if m > 0 and nf > 0:
+                resid = np.zeros(m, dtype=np.float64)
+                wsum = float(np.sum(w_c))
+                for r, (n_common, u, v, _y0, _y1, _x0, _x1) in enumerate(comp_edges):
+                    bv = 0.0 if v == anchor else comp_offsets[node_position[v], c]
+                    bu = 0.0 if u == anchor else comp_offsets[node_position[u], c]
+                    resid[r] = (bv - bu) - delta_c[r]
+                if wsum > 0.0:
+                    weighted_rms_rgb[c] = float(np.sqrt(float(np.sum(w_c * resid * resid)) / wsum))
+                else:
+                    weighted_rms_rgb[c] = 0.0
+
+        chord_pairs = []
+        for cand in comp_edges:
+            key = (cand[1], cand[2])
+            if key not in tree_edge_set:
+                chord_pairs.append(cand)
+        n_chords = len(chord_pairs)
+        chord_sq_sum = np.zeros(3, dtype=np.float64)
+        for cand in chord_pairs:
+            n_common, u, v, _y0, _y1, _x0, _x1 = cand
+            d = edge_delta[(u, v)]
+            bu = b_tree[u]
+            bv = b_tree[v]
+            resid = d - (bv - bu)
+            chord_sq_sum += np.square(resid)
+            for c in range(3):
+                cycle_max_rgb[c] = max(cycle_max_rgb[c], abs(float(resid[c])))
+        cycle_rms_rgb = (
+            np.sqrt(chord_sq_sum / n_chords)
+            if n_chords > 0
+            else np.zeros(3, dtype=np.float64)
+        )
+
+        comp_offsets_rec, _gauge = recenter_offsets_to_zero_point(
+            comp_offsets,
+            [frame_ids[i] for i in nodes],
+            weights=np.array([support_px[i] for i in nodes], dtype=np.float64),
+        )
+        for p, i in enumerate(nodes):
+            b_global[i] = comp_offsets_rec[p]
+
+        diag_components.append({
+            "component_id": comp_id,
+            "size": len(nodes),
+            "anchor_frame_id": frame_ids[anchor],
+            "n_edges": m,
+            "n_chord_cycles": n_chords,
+            "uncertainty_method": uncertainty_method,
+            "weighted_residual_rms_rgb": [float(v) for v in weighted_rms_rgb],
+            "weighted_residual_rms": float(np.sqrt(np.mean(weighted_rms_rgb * weighted_rms_rgb))),
+            "cycle_closure_max_abs_rgb": [float(v) for v in cycle_max_rgb],
+            "cycle_closure_max_abs": float(np.max(cycle_max_rgb)),
+            "cycle_closure_rms_rgb": [float(v) for v in cycle_rms_rgb],
+            "cycle_closure_rms": float(np.sqrt(np.mean(cycle_rms_rgb * cycle_rms_rgb))),
+        })
+
+    # ------------------------------------------------------------------
+    # Scalar sky-noise per frame (signal-cancelling) via bounded lsq_linear.
+    # ------------------------------------------------------------------
+    noise_sq = np.full(n, np.nan, dtype=np.float64)
+    for comp in components:
+        if len(comp) == 1 and comp[0] in singleton_nodes:
+            continue
+        comp_nodes = list(comp)
+        pos = {i: p for p, i in enumerate(comp_nodes)}
+        comp_edges = [e for e in kept_edges if e[1] in pos and e[2] in pos]
+        if not comp_edges:
+            continue
+        k = len(comp_nodes)
+        m = len(comp_edges)
+        rows: list[int] = []
+        cols: list[int] = []
+        data: list[float] = []
+        y_noise = np.zeros(m, dtype=np.float64)
+        for r, cand in enumerate(comp_edges):
+            _nc, u, v = cand[0], cand[1], cand[2]
+            rows.append(r)
+            cols.append(pos[u])
+            data.append(1.0)
+            rows.append(r)
+            cols.append(pos[v])
+            data.append(1.0)
+            y_noise[r] = edge_var[(u, v)]
+        if float(np.max(y_noise)) <= 1.0e-6:
+            for i in comp_nodes:
+                noise_sq[i] = 1.0
+            continue
+        A_noise = csc_matrix((data, (rows, cols)), shape=(m, k), dtype=np.float64)
+        s_prior = np.array([
+            float(_hp_rgb_var[i])
+            if (np.isfinite(_hp_rgb_var[i]) and _hp_rgb_var[i] > 0.0)
+            else float(np.median(y_noise)) * 0.5
+            for i in comp_nodes
+        ], dtype=np.float64)
+        alpha_reg = 1.0e-2
+        A_reg = vstack([A_noise, np.sqrt(alpha_reg) * eye(k, format="csc")], format="csc")
+        y_reg = np.concatenate([y_noise, np.sqrt(alpha_reg) * s_prior])
+        lb = np.maximum(0.05 * s_prior, 1.0e-4)
+        res_lsq = lsq_linear(A_reg, y_reg, bounds=(lb, np.inf), method="trf", lsmr_tol=1.0e-8)
+        for i in comp_nodes:
+            noise_sq[i] = float(res_lsq.x[pos[i]])
+
+    # ------------------------------------------------------------------
+    # Build the frozen plan entries.
+    # ------------------------------------------------------------------
+    entries = []
+    for i in range(n):
+        fid = frame_ids[i]
+        if support_px[i] == 0:
+            entries.append(_build_entry(
+                frame_id=fid,
+                admission_status=ADMISSION_EXCLUDED_ZERO_SUPPORT,
+                offset_rgb=(float("nan"), float("nan"), float("nan")),
+                scale_rgb=(float("nan"), float("nan"), float("nan")),
+                weight=0.0,
+                valid_support_px=0,
+                common_support_px=int(max_common_px[i]),
+                uncertainty_rgb=(float("nan"), float("nan"), float("nan")),
+                component_id=None,
+                noise_resolution_ds=1,
+                exclusion_detail="zero_valid_support",
+            ))
+            continue
+        if i in singleton_nodes:
+            entries.append(_build_entry(
+                frame_id=fid,
+                admission_status=ADMISSION_EXCLUDED_DISCONNECTED,
+                offset_rgb=(float("nan"), float("nan"), float("nan")),
+                scale_rgb=(float("nan"), float("nan"), float("nan")),
+                weight=0.0,
+                valid_support_px=int(support_px[i]),
+                common_support_px=int(max_common_px[i]),
+                uncertainty_rgb=(float("nan"), float("nan"), float("nan")),
+                component_id=None,
+                noise_resolution_ds=1,
+                exclusion_detail=weight_reason[i] or "disconnected_singleton",
+            ))
+            continue
+        comp_id = comp_id_of.get(i)
+        if weight_ok[i]:
+            admission_status = ADMISSION_ADMITTED
+            if np.isfinite(noise_sq[i]):
+                weight = float(1.0 / noise_sq[i])
+            else:
+                weight = float(frame_weight[i])
+            offset_rgb = tuple(float(v) for v in b_global[i])
+            uncertainty_rgb = tuple(float(v) for v in sigma_global[i])
+            exclusion_detail = ""
+        else:
+            admission_status = ADMISSION_EXCLUDED_WEIGHTING
+            weight = 0.0
+            offset_rgb = tuple(float(v) for v in b_global[i])
+            uncertainty_rgb = tuple(float(v) for v in sigma_global[i])
+            exclusion_detail = weight_reason[i] or "weighting_failed"
+        entries.append(_build_entry(
+            frame_id=fid,
+            admission_status=admission_status,
+            offset_rgb=offset_rgb,
+            scale_rgb=(1.0, 1.0, 1.0),
+            weight=weight,
+            valid_support_px=int(support_px[i]),
+            common_support_px=int(max_common_px[i]),
+            uncertainty_rgb=uncertainty_rgb,
+            component_id=comp_id,
+            noise_resolution_ds=1,
+            exclusion_detail=exclusion_detail,
+        ))
+
+    # ------------------------------------------------------------------
+    # Provenance (scientific identity only; no layout/execution keys).
+    # ------------------------------------------------------------------
+    cycle_max_all = 0.0
+    cycle_rms_all = 0.0
+    if diag_components:
+        cycle_max_all = float(max(d["cycle_closure_max_abs"] for d in diag_components))
+        cycle_rms_all = float(np.sqrt(np.mean(np.square(
+            [d["cycle_closure_rms"] for d in diag_components]
+        ))))
+
+    solver_diagnostics = {
+        "parameters_tag": str(parameters_tag),
+        "zone_step_px": int(zone_step_px),
+        "zone_pad_px": int(zone_pad_px),
+        "n_frames": int(n),
+        "n_frames_with_support": int(len(nodes_with_support)),
+        "n_zones_total": int(n_zones_total),
+        "n_zones_anchored": int(n_zones_anchored),
+        "n_zones_unanchored": int(n_zones_unanchored),
+        "n_unique_zone_anchors": int(n_unique_zone_anchors),
+        "n_tier1_hub_edges": int(len(tier1_pairs)),
+        "n_tier2_anchor_edges": int(len(tier2_pairs)),
+        "n_tier3_rescue_edges": int(len(tier3_pairs)),
+        "n_used_edges": int(len(kept_edges)),
+        "n_components": int(len(diag_components)),
+        "n_disconnected_singletons": int(len(singleton_nodes)),
+        "cycle_closure_max_abs": cycle_max_all,
+        "cycle_closure_rms": cycle_rms_all,
+        "components": diag_components,
+    }
+
+    provenance: dict = {
+        "kind": "solved_hybrid_two_pass",
+        "source_aggregate_sha256": _digest_source_aggregate(frame_list),
+        "parameters_sha256": _digest_parameters(
+            zone_step_px, zone_pad_px, saturation_adu,
+            sky_origin_yx, sky_shape_hw, parameters_tag,
+        ),
+        "masks_sha256": _digest_masks(frame_list, saturation_adu),
+        "solver_diagnostics": solver_diagnostics,
+    }
+    if relative_photometry_sha256 is not None:
+        provenance["relative_photometry_sha256"] = str(relative_photometry_sha256)
+
+    plan = PhotometricPlan(
+        strategy="hybrid_two_pass",
+        entries=tuple(entries),
+        provenance=provenance,
+    )
+    return validate_photometric_plan(plan)
+
+
+# ---------------------------------------------------------------------------
+# r137-disciplined native-common-pixel downsampling comparison helper
+# ---------------------------------------------------------------------------
+
+def measure_pair_offset_downsampled(
+    frame_u: np.ndarray,
+    valid_u: np.ndarray,
+    frame_v: np.ndarray,
+    valid_v: np.ndarray,
+    *,
+    ds: int = 2,
+    mode: str = "common_native_mask",
+) -> np.ndarray:
+    """Measure the pairwise RGB sky offset at ``ds`` downsampling.
+
+    Pure scientific helper proving the ``ZM-550-PROTOCOL`` / ``r137`` rule for
+    any future Pass-1 downsampling study (``ds >= 1``,
+    ``mode in ("common_native_mask", "independent_masks")``).
+
+    ``common_native_mask`` (THE ONLY VALID METHOD) builds the common native mask
+    at ``ds = 1`` FIRST, then block-averages ``u`` and ``v`` ONLY over the common
+    pixels inside each ``ds x ds`` block. ``independent_masks`` (diagnostic
+    anti-pattern) block-averages ``u`` and ``v`` over their own masks
+    independently, demonstrating the ``r137`` gradient bias when masks differ
+    within a block.
+
+    Returns a 3-channel ``sigma_clipped_stats`` mean of ``(u_ds - v_ds)``.
+    """
+    u = np.asarray(frame_u, dtype=np.float64)
+    v = np.asarray(frame_v, dtype=np.float64)
+    vu = np.asarray(valid_u, dtype=bool)
+    vv = np.asarray(valid_v, dtype=bool)
+
+    if u.ndim != 3 or u.shape[2] != 3:
+        raise ValueError(f"frame_u must be (H, W, 3), got shape {u.shape}")
+    if v.shape != u.shape:
+        raise ValueError(f"frame_v shape {v.shape} != frame_u shape {u.shape}")
+    if vu.shape != u.shape[:2]:
+        raise ValueError(f"valid_u shape {vu.shape} != frame_u spatial shape {u.shape[:2]}")
+    if vv.shape != u.shape[:2]:
+        raise ValueError(f"valid_v shape {vv.shape} != frame_v spatial shape {u.shape[:2]}")
+
+    if isinstance(ds, bool) or not isinstance(ds, (int, np.integer)) or int(ds) < 1:
+        raise ValueError(f"ds must be an int >= 1, got {ds!r}")
+    ds = int(ds)
+
+    if mode not in ("common_native_mask", "independent_masks"):
+        raise ValueError(
+            f"mode must be 'common_native_mask' or 'independent_masks', got {mode!r}"
+        )
+
+    H, W = u.shape[:2]
+    Hc = (H // ds) * ds
+    Wc = (W // ds) * ds
+    u = u[:Hc, :Wc]
+    v = v[:Hc, :Wc]
+    vu = vu[:Hc, :Wc]
+    vv = vv[:Hc, :Wc]
+
+    finite_u = np.all(np.isfinite(u), axis=-1)
+    finite_v = np.all(np.isfinite(v), axis=-1)
+
+    nbh = Hc // ds
+    nbw = Wc // ds
+
+    if mode == "common_native_mask":
+        common = vu & vv & finite_u & finite_v
+        if int(np.count_nonzero(common)) < MIN_PHOTOMETRIC_COMMON_PX:
+            raise ValueError(
+                f"common native mask has {int(np.count_nonzero(common))} px < "
+                f"{MIN_PHOTOMETRIC_COMMON_PX}"
+            )
+        u_blocks = u.reshape(nbh, ds, nbw, ds, 3)
+        v_blocks = v.reshape(nbh, ds, nbw, ds, 3)
+        c_blocks = common.reshape(nbh, ds, nbw, ds)
+        count = c_blocks.sum(axis=(1, 3))
+        u_sum = np.where(c_blocks[..., None], u_blocks, 0.0).sum(axis=(1, 3))
+        v_sum = np.where(c_blocks[..., None], v_blocks, 0.0).sum(axis=(1, 3))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            u_ds = u_sum / count[..., None]
+            v_ds = v_sum / count[..., None]
+        valid_blocks = count >= 1
+        diff = (u_ds - v_ds)[valid_blocks]
+    else:  # independent_masks
+        u_valid = vu & finite_u
+        v_valid = vv & finite_v
+        u_blocks = u.reshape(nbh, ds, nbw, ds, 3)
+        v_blocks = v.reshape(nbh, ds, nbw, ds, 3)
+        uv_blocks = u_valid.reshape(nbh, ds, nbw, ds)
+        vv_blocks = v_valid.reshape(nbh, ds, nbw, ds)
+        u_count = uv_blocks.sum(axis=(1, 3))
+        v_count = vv_blocks.sum(axis=(1, 3))
+        u_sum = np.where(uv_blocks[..., None], u_blocks, 0.0).sum(axis=(1, 3))
+        v_sum = np.where(vv_blocks[..., None], v_blocks, 0.0).sum(axis=(1, 3))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            u_ds = u_sum / u_count[..., None]
+            v_ds = v_sum / v_count[..., None]
+        both = (u_count >= 1) & (v_count >= 1)
+        diff = (u_ds - v_ds)[both]
+
+    result = np.empty(3, dtype=np.float64)
+    for c in range(3):
+        mean, _med, _std = sigma_clipped_stats(
+            diff[:, c], sigma_lower=3.0, sigma_upper=3.0, maxiters=5,
+        )
+        result[c] = float(mean)
+    return result
