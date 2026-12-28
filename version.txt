@@ -1,4 +1,4 @@
-ZeMosaic 5.1.8
+ZeMosaic 5.4.0
 Windows x64
 Installer build
 CuPy CUDA 12.x bundle
