@@ -1,0 +1,554 @@
+"""ZM-550-M3a — bounded streaming photometric provider + FITS/WCS adapter.
+
+Pass-1 (photometric plan construction) is currently solved by
+:mod:`zemosaic.core.zegrid.photometric_graph_solver` (``global_graph``) and
+:mod:`zemosaic.core.zegrid.photometric_hybrid_solver` (``hybrid_two_pass``) over
+a sequence of :class:`AlignedFrameCrop` objects that each hold ``f.data`` in RAM.
+On M106 (71 FITS) and a fortiori M45 (6833 FITS) keeping ``N`` float32 planes in
+RAM at once is forbidden (``O(N x footprint)`` -> OOM).
+
+This module provides the bounded, on-demand path:
+
+* :func:`solve_provider_photometric_plan` — the generic entry point. It takes a
+  *provider* exposing ``frame_ids`` / ``bboxes`` / ``read_crop`` (and optionally
+  ``source_shapes_hw``) and drives the SAME solvers through their private
+  ``_stream`` hook, so the produced :class:`PhotometricPlan` is bit-identical to
+  the in-memory oracle while never holding more than ``O(1)`` decoded planes at
+  a time.
+* :class:`FitsWcsPhotometricProvider` — a provider that decodes a
+  :class:`~zemosaic.core.zegrid.geometry.FrameDescriptor` once per read and
+  reprojects it onto the requested canvas bbox via
+  :func:`zemosaic.core.zegrid.execution.reproject_cropped`.
+* :func:`build_fits_photometric_plan` — the FITS/WCS convenience wrapper.
+
+The provider contract (frozen for M3a):
+
+* ``provider.frame_ids`` — stable sequence of unique non-empty ``str``.
+* ``provider.bboxes`` — stable sequence of ``(y0, y1, x0, x1)`` half-open canvas
+  bboxes, same order as ``frame_ids``.
+* ``provider.read_crop(index, bbox) -> (data_hwc_float32, valid_bool_2d)`` where
+  ``bbox`` is a half-open canvas bbox fully contained in the frame's footprint,
+  ``data`` is ``(H, W, 3)`` float32 with ``NaN`` outside ``valid``, and ``valid``
+  is the raw ``(H, W)`` bool support mask.
+
+Memory model (conservative, explicit — NOT a universal RSS promise): the peak is
+bounded by ``O(1)`` decoded planes (Step A one frame at a time, Step C one pair
+at a time) plus the compact per-frame photometric masks and the optional bounded
+LRU read cache (at most 4 entries, cached only for Step C). Step A reads go
+through ``_stream.read_frame`` and are never cached; Step C reads go through
+``_stream.read_crop`` and are the only ones eligible for the cache. A
+conservative preflight raises ``MemoryError`` before any read when the estimated
+peak exceeds ``ram_budget_bytes``.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Callable, Sequence
+
+import numpy as np
+from astropy.wcs import WCS
+
+from zemosaic.core.zegrid import execution as zxe
+from zemosaic.core.zegrid import geometry as zg
+from zemosaic.core.zegrid import photometric as zph
+from zemosaic.core.zegrid.photometric_graph_solver import (
+    solve_global_graph_photometric_plan,
+)
+from zemosaic.core.zegrid.photometric_hybrid_solver import (
+    _validate_int_pair,
+    solve_hybrid_two_pass_photometric_plan,
+)
+from zemosaic.core.zegrid.photometric_plan import PhotometricPlan
+
+__all__ = [
+    "solve_provider_photometric_plan",
+    "FitsWcsPhotometricProvider",
+    "build_fits_photometric_plan",
+    "SyntheticFrameProvider",
+]
+
+# ---------------------------------------------------------------------------
+# Conservative per-pixel byte factors for the preflight (documented upper bounds,
+# not a universal RSS promise). Each factor is a deliberate over-estimate of the
+# transient float32/float64/bool workspace the solvers allocate per pixel.
+# ---------------------------------------------------------------------------
+
+# Per-source-pixel decode + conversion factor (>= 64 B/px): decoded float32 RGB
+# (12) + raw valid bool (1) + conversion/contiguous copies + transient luminance
+# / high-pass float64 planes. Deliberately a documented upper bound, not a
+# universal RSS promise.
+_DECODE_BYTES_PER_SOURCE_PX = 64
+
+# Per-bbox-pixel temporary budget (>= 512 B/px): reprojection workspace,
+# sigma-clipped statistics, pair crops, masks and float64 conversions.
+_REPROJECT_BYTES_PER_BBOX_PX = 512
+
+# Candidate/edge Python structures (quadratic in the worst case): object
+# headers, tuple slots, candidate list entries and per-edge dict entries.
+_CANDIDATE_STRUCT_BYTES_PER_PAIR = 4096
+_EDGE_STRUCT_BYTES_PER_FRAME = 8192
+
+# Dense solver matrices (nf <= 512): eye/solve columns, LU working set and
+# per-component dense covariance temporaries.
+_DENSE_MATRIX_BYTES_PER_ENTRY = 24
+
+# Hybrid sky zone mesh per-zone structures (lists/dicts per zone and per frame).
+_ZONE_FIXED_BYTES = 256
+_ZONE_BYTES_PER_FRAME = 128
+
+
+@dataclass(frozen=True)
+class _StreamFrameDescriptor:
+    """Minimal frame descriptor (identity + bbox only, no pixels)."""
+
+    frame_id: str
+    bbox: tuple[int, int, int, int]
+
+
+def _validate_budget(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be a plain int, got {value!r}")
+    value = int(value)
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    return value
+
+
+def _validate_bbox(bbox) -> tuple[int, int, int, int]:
+    if (not isinstance(bbox, (tuple, list)) or len(bbox) != 4
+            or any(isinstance(v, bool) for v in bbox)
+            or any(not isinstance(v, (int, np.integer)) for v in bbox)):
+        raise ValueError(f"bbox must be a 4-tuple of plain ints, got {bbox!r}")
+    y0, y1, x0, x1 = (int(v) for v in bbox)
+    if not (y1 > y0 and x1 > x0):
+        raise ValueError(f"bbox {bbox!r} must satisfy y1 > y0 and x1 > x0")
+    return (y0, y1, x0, x1)
+
+
+def _estimate_peak_bytes(
+    n: int,
+    bboxes: Sequence[tuple[int, int, int, int]],
+    source_shapes_hw: Sequence[tuple[int, int]],
+    cache_bytes: int,
+    *,
+    strategy: str,
+    solver_kwargs: dict,
+) -> int:
+    """Conservative upper bound of the solver's transient peak (bytes).
+
+    Terms (all documented upper bounds, never a universal RSS promise):
+
+    * Source decode / conversion: ``max_source_px * 64`` B/px (decoded float32
+      RGB, masks, conversion and luminance/high-pass workspaces).
+    * Per-bbox temporary reprojection / statistics / pairs:
+      ``max_bbox_px * 512`` B/px.
+    * Masks: the compact per-frame ``phot_valid`` bool masks kept across A/B/C
+      (``sum(area)`` bytes, 1 byte/px).
+    * Candidates/edges and solver structures: ``4096*n^2 + 8192*n`` bytes.
+    * Dense solver matrices for small components (``nf <= 512``):
+      ``24 * nf^2`` bytes.
+    * Hybrid sky zones (``hybrid_two_pass`` only): ``n_zones * (256 + 128*n)``
+      with ``n_zones = ceil(H/zone_step) * ceil(W/zone_step)`` using the
+      effective ``sky_shape_hw`` (or the bbox union) and effective
+      ``zone_step_px``.
+    * Cache: the optional bounded LRU read cache (``cache_bytes``).
+    """
+    areas = [(y1 - y0) * (x1 - x0) for (y0, y1, x0, x1) in bboxes]
+    max_bbox_px = max(areas) if areas else 0
+    total_area = sum(areas)
+    max_source_px = max(int(h) * int(w) for (h, w) in source_shapes_hw)
+    decode = max_source_px * _DECODE_BYTES_PER_SOURCE_PX
+    reproject = max_bbox_px * _REPROJECT_BYTES_PER_BBOX_PX
+    masks = total_area
+    candidates = n * n * _CANDIDATE_STRUCT_BYTES_PER_PAIR + n * _EDGE_STRUCT_BYTES_PER_FRAME
+    nf = min(max(n - 1, 0), 512)
+    dense = nf * nf * _DENSE_MATRIX_BYTES_PER_ENTRY
+    zones = 0
+    if strategy == "hybrid_two_pass":
+        try:
+            zone_step = int(solver_kwargs.get("zone_step_px", 48))
+        except (TypeError, ValueError):
+            zone_step = 48
+        if isinstance(solver_kwargs.get("zone_step_px", 48), bool) or zone_step <= 0:
+            zone_step = 48
+        sky_shape = solver_kwargs.get("sky_shape_hw")
+        if sky_shape is not None:
+            try:
+                H_sky, W_sky = int(sky_shape[0]), int(sky_shape[1])
+            except (TypeError, ValueError, IndexError):
+                H_sky = W_sky = 0
+        else:
+            sky_origin = solver_kwargs.get("sky_origin_yx")
+            if sky_origin is None:
+                oy0 = min(b[0] for b in bboxes)
+                ox0 = min(b[2] for b in bboxes)
+            else:
+                oy0, ox0 = _validate_int_pair(
+                    sky_origin, "sky_origin_yx", positive=False,
+                )
+            H_sky = max(b[1] for b in bboxes) - oy0
+            W_sky = max(b[3] for b in bboxes) - ox0
+        if H_sky > 0 and W_sky > 0 and zone_step > 0:
+            n_zr = (H_sky + zone_step - 1) // zone_step
+            n_zc = (W_sky + zone_step - 1) // zone_step
+            zones = n_zr * n_zc * (_ZONE_FIXED_BYTES + _ZONE_BYTES_PER_FRAME * n)
+    return decode + reproject + masks + candidates + dense + zones + cache_bytes
+
+
+class _ValidatingStream:
+    """Wrap a provider's ``read_crop`` and validate the returned contract.
+
+    Step A uses :meth:`read_frame` (uncached by contract); Step C uses
+    :meth:`read_crop` (the only path eligible for the bounded LRU cache).
+    """
+
+    def __init__(self, provider) -> None:
+        self._provider = provider
+
+    def _read(self, index: int, bbox: tuple[int, int, int, int]):
+        data, valid = self._provider.read_crop(index, bbox)
+        y0, y1, x0, x1 = bbox
+        h, w = y1 - y0, x1 - x0
+        data = np.asarray(data)
+        if data.dtype != np.float32:
+            raise TypeError(
+                f"read_crop({index}, {bbox!r}) data must be float32, got "
+                f"{data.dtype}"
+            )
+        if data.shape != (h, w, 3):
+            raise ValueError(
+                f"read_crop({index}, {bbox!r}) data shape {data.shape} != "
+                f"{(h, w, 3)}"
+            )
+        valid = np.asarray(valid)
+        if valid.dtype != np.bool_:
+            raise TypeError(
+                f"read_crop({index}, {bbox!r}) valid must be bool, got "
+                f"{valid.dtype}"
+            )
+        if valid.shape != (h, w):
+            raise ValueError(
+                f"read_crop({index}, {bbox!r}) valid shape {valid.shape} != "
+                f"{(h, w)}"
+            )
+        return data, valid
+
+    def read_frame(self, index: int, bbox: tuple[int, int, int, int]):
+        return self._read(index, bbox)
+
+    def read_crop(self, index: int, bbox: tuple[int, int, int, int]):
+        return self._read(index, bbox)
+
+
+class _LruReadCache:
+    """Strict byte-bounded LRU cache over ``read_crop`` results.
+
+    ``cache_bytes == 0`` disables caching entirely (never cache without a bound).
+    Entries are keyed by ``(index, bbox)`` and evicted least-recently-used first
+    until BOTH the total retained bytes fit under ``cache_bytes`` AND at most 4
+    entries are retained. Cache insertion copies arrays that are views of a
+    larger backing store (never retain an arbitrary backing store via a view).
+    A single entry larger than the budget is never cached (it is returned and
+    immediately released by the caller).
+    """
+
+    _MAX_ENTRIES = 4
+
+    def __init__(self, provider, cache_bytes: int) -> None:
+        self._provider = provider
+        self._cache_bytes = int(cache_bytes)
+        self._cache: OrderedDict = OrderedDict()
+        self._total = 0
+
+    def read_frame(self, index: int, bbox: tuple[int, int, int, int]):
+        if hasattr(self._provider, "read_frame"):
+            return self._provider.read_frame(index, bbox)
+        return self._provider.read_crop(index, bbox)
+
+    def read_crop(self, index: int, bbox: tuple[int, int, int, int]):
+        if self._cache_bytes <= 0:
+            return self._provider.read_crop(index, bbox)
+        key = (int(index), tuple(int(v) for v in bbox))
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            return self._cache[key]
+        data, valid = self._provider.read_crop(index, bbox)
+        # Never retain an arbitrary backing store through a view.
+        if not data.flags.owndata:
+            data = np.array(data, copy=True)
+        if not valid.flags.owndata:
+            valid = np.array(valid, copy=True)
+        size = int(data.nbytes) + int(valid.nbytes)
+        if size <= self._cache_bytes:
+            while ((self._total + size > self._cache_bytes
+                    or len(self._cache) >= self._MAX_ENTRIES)
+                   and self._cache):
+                _k, (ed, ev) = self._cache.popitem(last=False)
+                self._total -= int(ed.nbytes) + int(ev.nbytes)
+            if (self._total + size <= self._cache_bytes
+                    and len(self._cache) < self._MAX_ENTRIES):
+                self._cache[key] = (data, valid)
+                self._total += size
+        return data, valid
+
+
+def solve_provider_photometric_plan(
+    provider,
+    *,
+    strategy: str,
+    ram_budget_bytes: int,
+    cache_bytes: int = 0,
+    relative_photometry_sha256: str | None = None,
+    **solver_kwargs,
+) -> PhotometricPlan:
+    """Solve a photometric plan from a bounded on-demand provider.
+
+    Parameters
+    ----------
+    provider:
+        Object exposing ``frame_ids``, ``bboxes`` and ``read_crop(index, bbox)``
+        (see the module docstring for the frozen contract).
+    strategy:
+        ``"global_graph"`` or ``"hybrid_two_pass"`` (explicit dispatch only).
+    ram_budget_bytes:
+        Conservative peak-RAM budget. A preflight raises ``MemoryError`` before
+        any read when the estimated peak exceeds this budget.
+    cache_bytes:
+        Optional strict byte-bounded LRU cache over Step-C reads (``0`` disables).
+    relative_photometry_sha256:
+        Optional relative-photometry digest forwarded to provenance.
+    **solver_kwargs:
+        Forwarded verbatim to the selected solver (e.g. ``top_k`` for
+        ``global_graph``; ``zone_step_px``/``zone_pad_px``/``sky_origin_yx``/
+        ``sky_shape_hw`` for ``hybrid_two_pass``).
+
+    Returns
+    -------
+    PhotometricPlan
+        Frozen, content-addressed plan, bit-identical to the in-memory oracle for
+        the same source pixels and solver parameters.
+    """
+    if strategy not in ("global_graph", "hybrid_two_pass"):
+        raise ValueError(
+            f"strategy must be 'global_graph' or 'hybrid_two_pass', got {strategy!r}"
+        )
+    ram_budget_bytes = _validate_budget(ram_budget_bytes, "ram_budget_bytes")
+    cache_bytes = _validate_budget(cache_bytes, "cache_bytes")
+
+    frame_ids = list(provider.frame_ids)
+    bboxes = list(provider.bboxes)
+    n = len(frame_ids)
+    if n < 1:
+        raise ValueError("provider.frame_ids is empty")
+    if len(bboxes) != n:
+        raise ValueError(
+            f"provider.frame_ids and provider.bboxes must have the same length, "
+            f"got {n} and {len(bboxes)}"
+        )
+    if any(not isinstance(fid, str) or not fid for fid in frame_ids):
+        raise ValueError("provider.frame_ids must be non-empty strings")
+    if len(set(frame_ids)) != n:
+        raise ValueError("provider.frame_ids contains duplicate values")
+    bboxes = [_validate_bbox(b) for b in bboxes]
+    source_shapes = getattr(provider, "source_shapes_hw", None)
+    if source_shapes is None:
+        source_shapes = [(b[1] - b[0], b[3] - b[2]) for b in bboxes]
+    else:
+        source_shapes = list(source_shapes)
+        if len(source_shapes) != n:
+            raise ValueError(
+                f"provider.source_shapes_hw must have {n} entries, got "
+                f"{len(source_shapes)}"
+            )
+        validated = []
+        for shape in source_shapes:
+            if (not isinstance(shape, (tuple, list)) or len(shape) != 2
+                    or any(isinstance(v, bool) for v in shape)
+                    or any(not isinstance(v, (int, np.integer)) for v in shape)):
+                raise ValueError(
+                    f"provider.source_shapes_hw entries must be 2-tuples of "
+                    f"plain ints, got {shape!r}"
+                )
+            h, w = int(shape[0]), int(shape[1])
+            if h <= 0 or w <= 0:
+                raise ValueError(
+                    f"provider.source_shapes_hw entries must be positive, got "
+                    f"{shape!r}"
+                )
+            validated.append((h, w))
+        source_shapes = validated
+
+    # Conservative preflight: refuse before any read when the estimate exceeds
+    # the budget (never allocate out of budget).
+    estimate = _estimate_peak_bytes(
+        n, bboxes, source_shapes, cache_bytes,
+        strategy=strategy, solver_kwargs=solver_kwargs,
+    )
+    if estimate > ram_budget_bytes:
+        raise MemoryError(
+            f"photometric provider preflight: estimated peak {estimate} bytes "
+            f"exceeds ram_budget_bytes {ram_budget_bytes}"
+        )
+
+    descriptors = [
+        _StreamFrameDescriptor(fid, bbox)
+        for fid, bbox in zip(frame_ids, bboxes)
+    ]
+
+    stream = _ValidatingStream(provider)
+    if cache_bytes > 0:
+        stream = _LruReadCache(stream, cache_bytes)
+
+    if strategy == "global_graph":
+        return solve_global_graph_photometric_plan(
+            descriptors,
+            _stream=stream,
+            relative_photometry_sha256=relative_photometry_sha256,
+            **solver_kwargs,
+        )
+    return solve_hybrid_two_pass_photometric_plan(
+        descriptors,
+        _stream=stream,
+        relative_photometry_sha256=relative_photometry_sha256,
+        **solver_kwargs,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Synthetic in-memory provider (parity / instrumentation)
+# ---------------------------------------------------------------------------
+
+class SyntheticFrameProvider:
+    """Provider over a sequence of :class:`AlignedFrameCrop` (synthetic bench).
+
+    ``read_crop`` returns a fresh copy of the requested bbox slice, so the solver
+    never aliases the caller's stored planes and each read is independently
+    traceable (fresh copies, weakref-friendly).
+    """
+
+    def __init__(self, frames: Sequence) -> None:
+        self._frames = list(frames)
+        self._frame_ids = [str(f.frame_id) for f in self._frames]
+        self._bboxes = [tuple(int(v) for v in f.bbox) for f in self._frames]
+
+    @property
+    def frame_ids(self):
+        return self._frame_ids
+
+    @property
+    def bboxes(self):
+        return self._bboxes
+
+    @property
+    def source_shapes_hw(self):
+        # Synthetic provider default: bbox footprint shape.
+        return [(b[1] - b[0], b[3] - b[2]) for b in self._bboxes]
+
+    def read_crop(self, index: int, bbox: tuple[int, int, int, int]):
+        f = self._frames[int(index)]
+        y0, y1, x0, x1 = f.bbox
+        sy0, sy1, sx0, sx1 = bbox
+        data = np.array(f.data[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0], copy=True)
+        valid = np.array(f.valid[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0], copy=True)
+        return data, valid
+
+
+# ---------------------------------------------------------------------------
+# FITS/WCS provider
+# ---------------------------------------------------------------------------
+
+class FitsWcsPhotometricProvider:
+    """On-demand FITS/WCS provider over :class:`FrameDescriptor` + canvas.
+
+    ``read_crop(index, bbox)`` decodes the frame exactly once (the
+    ``relative_photometry`` factors are already applied by ``decode_fn`` — never
+    re-applied here), then reprojects the decoded ``(C, H, W)`` plane onto the
+    requested canvas bbox via :func:`zemosaic.core.zegrid.execution.reproject_cropped`
+    using the sub-box WCS from :func:`zemosaic.core.zegrid.photometric._bbox_wcs_header`.
+    The returned ``data`` is HWC float32 with ``NaN`` outside the geometric
+    support, and ``valid`` is the raw geometric support mask (footprint > 0).
+    """
+
+    def __init__(self, frames: Sequence[zg.FrameDescriptor],
+                 canvas: zg.GlobalCanvas,
+                 decode_fn: Callable[[zg.FrameDescriptor], np.ndarray]) -> None:
+        self._frames = list(frames)
+        self._canvas = canvas
+        self._decode_fn = decode_fn
+        self._frame_ids = [f.frame_id.logical_path for f in self._frames]
+        self._bboxes = [zph._footprint_bbox(f, canvas) for f in self._frames]
+        self._source_shapes_hw = [
+            (int(f.shape_hw[0]), int(f.shape_hw[1])) for f in self._frames
+        ]
+
+    @property
+    def frame_ids(self):
+        return self._frame_ids
+
+    @property
+    def bboxes(self):
+        return self._bboxes
+
+    @property
+    def source_shapes_hw(self):
+        return self._source_shapes_hw
+
+    def read_crop(self, index: int, bbox: tuple[int, int, int, int]):
+        f = self._frames[int(index)]
+        chw = zph._decode_to_chw(self._decode_fn, f)
+        source_hw = tuple(int(v) for v in f.shape_hw)
+        if tuple(int(v) for v in chw.shape[1:]) != source_hw:
+            raise ValueError(
+                f"decoded frame shape {chw.shape[1:]} does not match descriptor "
+                f"shape_hw {source_hw} for {f.frame_id.logical_path!r}"
+            )
+        bbox_wcs_header = zph._bbox_wcs_header(self._canvas, bbox)
+        patch_shape = (bbox[1] - bbox[0], bbox[3] - bbox[2])
+        rgb, geom = zxe.reproject_cropped(
+            chw, f.wcs(), WCS(bbox_wcs_header), patch_shape,
+        )
+        return rgb, geom
+
+
+def build_fits_photometric_plan(
+    frames: Sequence[zg.FrameDescriptor],
+    canvas: zg.GlobalCanvas,
+    decode_fn: Callable[[zg.FrameDescriptor], np.ndarray],
+    *,
+    strategy: str,
+    ram_budget_bytes: int,
+    cache_bytes: int = 0,
+    relative_photometry_sha256: str | None = None,
+) -> PhotometricPlan:
+    """Build a photometric plan from FITS/WCS frames via the bounded provider.
+
+    The solver parameters are fixed per strategy and independent of the Pass-2
+    layout: ``global_graph`` uses ``top_k=6``; ``hybrid_two_pass`` uses
+    ``zone_step_px=1024``, ``zone_pad_px=256``, ``sky_origin_yx=(0, 0)`` and
+    ``sky_shape_hw=(canvas.height, canvas.width)``. The synthetic-bench solver
+    defaults (``zone_step_px=48`` / ``zone_pad_px=16``) are unchanged.
+    """
+    provider = FitsWcsPhotometricProvider(frames, canvas, decode_fn)
+    if strategy == "global_graph":
+        solver_kwargs = {"top_k": 6}
+    elif strategy == "hybrid_two_pass":
+        solver_kwargs = {
+            "zone_step_px": 1024,
+            "zone_pad_px": 256,
+            "sky_origin_yx": (0, 0),
+            "sky_shape_hw": (canvas.height, canvas.width),
+        }
+    else:
+        raise ValueError(
+            f"strategy must be 'global_graph' or 'hybrid_two_pass', got {strategy!r}"
+        )
+    return solve_provider_photometric_plan(
+        provider,
+        strategy=strategy,
+        ram_budget_bytes=ram_budget_bytes,
+        cache_bytes=cache_bytes,
+        relative_photometry_sha256=relative_photometry_sha256,
+        **solver_kwargs,
+    )

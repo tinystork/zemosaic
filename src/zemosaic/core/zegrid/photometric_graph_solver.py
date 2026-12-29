@@ -141,6 +141,7 @@ def solve_global_graph_photometric_plan(
     saturation_adu: float | None = 64000.0,
     relative_photometry_sha256: str | None = None,
     parameters_tag: str = "d2-global-graph-v1",
+    _stream=None,
 ):
     """Solve the global acquisition graph photometric plan at full resolution.
 
@@ -177,6 +178,36 @@ def solve_global_graph_photometric_plan(
 
     sat = float(saturation_adu) if saturation_adu is not None else None
 
+    # Canvas bboxes (computed up-front so the streaming path can read each
+    # frame's full footprint bbox in Step A).
+    bboxes = [tuple(int(v) for v in f.bbox) for f in frame_list]  # (y0, y1, x0, x1)
+
+    def _slice(i: int, bbox: tuple[int, int, int, int]):
+        f = frame_list[i]
+        y0, y1, x0, x1 = bboxes[i]
+        sy0, sy1, sx0, sx1 = bbox
+        data = np.asarray(f.data)[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0]
+        valid = np.asarray(f.valid)[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0]
+        return data, valid
+
+    def _read_a(i: int, bbox: tuple[int, int, int, int]):
+        """Step-A read: one frame at a time, never cached in the stream."""
+        if _stream is None:
+            return _slice(i, bbox)
+        return _stream.read_frame(i, bbox)
+
+    def _read_c(i: int, bbox: tuple[int, int, int, int]):
+        """Step-C read: one pair at a time, cache-eligible in the stream."""
+        if _stream is None:
+            return _slice(i, bbox)
+        return _stream.read_crop(i, bbox)
+
+    # Incremental scientific digests (streaming only): byte-identical to
+    # ``_digest_source_aggregate`` / ``_digest_masks`` over the same frame order.
+    if _stream is not None:
+        _src_agg_h = hashlib.sha256()
+        _masks_h = hashlib.sha256()
+
     # ------------------------------------------------------------------
     # Per-frame support, photometric mask and noise weights (full resolution).
     # ------------------------------------------------------------------
@@ -187,13 +218,28 @@ def solve_global_graph_photometric_plan(
     frame_weight = np.zeros(n, dtype=np.float64)
     _hp_rgb_var = np.full(n, np.nan, dtype=np.float64)
 
+    data = valid = lum = valid_i = None
     for i in range(n):
-        f = frame_list[i]
-        data = np.asarray(f.data)
-        valid_i = np.asarray(f.valid, dtype=bool) & np.all(np.isfinite(data), axis=-1)
+        # Release every previous-frame plane reference BEFORE the next Step-A
+        # read (including when the previous frame had zero support).
+        data = valid = lum = valid_i = None
+        data, valid = _read_a(i, bboxes[i])
+        if _stream is not None:
+            _src_agg_h.update(str(frame_ids[i]).encode("utf-8"))
+            _src_agg_h.update(struct.pack(
+                "<4i", bboxes[i][0], bboxes[i][1], bboxes[i][2], bboxes[i][3],
+            ))
+            _src_agg_h.update(
+                np.ascontiguousarray(np.asarray(data, dtype=np.float32)).tobytes()
+            )
+            _masks_h.update(
+                np.ascontiguousarray(np.asarray(valid, dtype=np.bool_)).tobytes()
+            )
+        valid_i = np.asarray(valid, dtype=bool) & np.all(np.isfinite(data), axis=-1)
         support_px[i] = int(np.count_nonzero(valid_i))
         if support_px[i] == 0:
             phot_valid.append(np.zeros_like(valid_i))
+            data = valid = lum = valid_i = None
             continue
         if sat is not None:
             pv = valid_i & np.all(data < sat, axis=-1)
@@ -222,13 +268,11 @@ def solve_global_graph_photometric_plan(
             weight_reason[i] = str(reason)
 
     # NIT-2: release the final full-resolution frame plane references.
-    data = None
-    lum = None
+    data = valid = lum = valid_i = None
 
     # ------------------------------------------------------------------
     # Sky/canvas bbox candidate overlaps: certified >= min_common (>= 256).
     # ------------------------------------------------------------------
-    bboxes = [tuple(int(v) for v in f.bbox) for f in frame_list]  # (y0, y1, x0, x1)
 
     def _min_common(u: int, v: int) -> int:
         return _compute_min_common(int(support_px[u]), int(support_px[v]))
@@ -318,39 +362,56 @@ def solve_global_graph_photometric_plan(
     edge_ncommon: dict[tuple[int, int], int] = {}
     edge_var: dict[tuple[int, int], float] = {}
     kept_edges: list[tuple[int, int, int, int, int, int, int]] = []
-    for cand in used_edges:
+
+    def _pair_observation(cand):
+        """Measure one pair on its exact intersection; release crops on exit."""
         n_common, u, v, iy0, iy1, ix0, ix1 = cand
         uy0, _uy1, ux0, _ux1 = bboxes[u]
         vy0, _vy1, vx0, _vx1 = bboxes[v]
-        u_crop = np.asarray(frame_list[u].data, dtype=np.float64)[
-            iy0 - uy0:iy1 - uy0, ix0 - ux0:ix1 - ux0]
-        v_crop = np.asarray(frame_list[v].data, dtype=np.float64)[
-            iy0 - vy0:iy1 - vy0, ix0 - vx0:ix1 - vx0]
-        common = (phot_valid[u][iy0 - uy0:iy1 - uy0, ix0 - ux0:ix1 - ux0]
-                  & phot_valid[v][iy0 - vy0:iy1 - vy0, ix0 - vx0:ix1 - vx0])
-        delta = np.empty(3, dtype=np.float64)
-        w = np.empty(3, dtype=np.float64)
-        stds = np.empty(3, dtype=np.float64)
-        ok = True
-        for c in range(3):
-            diff = (u_crop[common, c] - v_crop[common, c]).astype(np.float64)
-            mean, _med, std = sigma_clipped_stats(
-                diff, sigma_lower=3.0, sigma_upper=3.0, maxiters=5,
-            )
-            if not (np.isfinite(mean) and np.isfinite(std)):
-                ok = False
-                break
-            delta[c] = float(mean)
-            stds[c] = float(std)
-            w[c] = float(n_common) / max(float(std) ** 2, 1.0e-6)
-        if not ok:
-            continue  # drop the edge (masked / non-finite statistics)
+        u_data = u_valid = v_data = v_valid = None
+        u_crop = v_crop = common = diff = None
+        try:
+            u_data, u_valid = _read_c(u, (iy0, iy1, ix0, ix1))
+            v_data, v_valid = _read_c(v, (iy0, iy1, ix0, ix1))
+            u_crop = np.asarray(u_data, dtype=np.float64)
+            v_crop = np.asarray(v_data, dtype=np.float64)
+            common = (phot_valid[u][iy0 - uy0:iy1 - uy0, ix0 - ux0:ix1 - ux0]
+                      & phot_valid[v][iy0 - vy0:iy1 - vy0, ix0 - vx0:ix1 - vx0])
+            delta = np.empty(3, dtype=np.float64)
+            w = np.empty(3, dtype=np.float64)
+            stds = np.empty(3, dtype=np.float64)
+            ok = True
+            for c in range(3):
+                diff = (u_crop[common, c] - v_crop[common, c]).astype(np.float64)
+                mean, _med, std = sigma_clipped_stats(
+                    diff, sigma_lower=3.0, sigma_upper=3.0, maxiters=5,
+                )
+                if not (np.isfinite(mean) and np.isfinite(std)):
+                    ok = False
+                    break
+                delta[c] = float(mean)
+                stds[c] = float(std)
+                w[c] = float(n_common) / max(float(std) ** 2, 1.0e-6)
+            if not ok:
+                return None  # drop the edge (masked / non-finite statistics)
+            # Scalar sky-noise observation on the native common pixels (signal
+            # cancels in the difference): mean per-channel diff variance.
+            edge_var_value = float(np.mean(stds * stds))
+            return delta, w, edge_var_value
+        finally:
+            u_data = u_valid = v_data = v_valid = None
+            u_crop = v_crop = common = diff = None
+
+    for cand in used_edges:
+        u, v = cand[1], cand[2]
+        obs = _pair_observation(cand)
+        if obs is None:
+            continue
+        delta, w, edge_var_value = obs
         edge_delta[(u, v)] = delta
         edge_weight[(u, v)] = w
-        edge_ncommon[(u, v)] = n_common
-        # Scalar sky-noise observation on the native common pixels (signal cancels
-        # in the difference): mean per-channel diff variance ~ sigma_u^2 + sigma_v^2.
-        edge_var[(u, v)] = float(np.mean(stds * stds))
+        edge_ncommon[(u, v)] = cand[0]
+        edge_var[(u, v)] = edge_var_value
         kept_edges.append(cand)
 
     # ------------------------------------------------------------------
@@ -751,11 +812,21 @@ def solve_global_graph_photometric_plan(
         "components": diag_components,
     }
 
+    if _stream is not None:
+        _masks_h.update(struct.pack(
+            "<d", float(saturation_adu) if saturation_adu is not None else _NO_SATURATION,
+        ))
+        source_aggregate_sha256 = _src_agg_h.hexdigest()
+        masks_sha256 = _masks_h.hexdigest()
+    else:
+        source_aggregate_sha256 = _digest_source_aggregate(frame_list)
+        masks_sha256 = _digest_masks(frame_list, saturation_adu)
+
     provenance: dict = {
         "kind": "solved_global_graph",
-        "source_aggregate_sha256": _digest_source_aggregate(frame_list),
+        "source_aggregate_sha256": source_aggregate_sha256,
         "parameters_sha256": _digest_parameters(top_k, saturation_adu, parameters_tag),
-        "masks_sha256": _digest_masks(frame_list, saturation_adu),
+        "masks_sha256": masks_sha256,
         "solver_diagnostics": solver_diagnostics,
     }
     if relative_photometry_sha256 is not None:
