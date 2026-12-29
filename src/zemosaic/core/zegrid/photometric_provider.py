@@ -43,6 +43,7 @@ peak exceeds ``ram_budget_bytes``.
 
 from __future__ import annotations
 
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable, Sequence
@@ -53,6 +54,7 @@ from astropy.wcs import WCS
 from zemosaic.core.zegrid import execution as zxe
 from zemosaic.core.zegrid import geometry as zg
 from zemosaic.core.zegrid import photometric as zph
+from zemosaic.core.zegrid.photometric_progress import Pass1IoMetrics
 from zemosaic.core.zegrid.photometric_graph_solver import (
     solve_global_graph_photometric_plan,
 )
@@ -204,11 +206,18 @@ class _ValidatingStream:
     :meth:`read_crop` (the only path eligible for the bounded LRU cache).
     """
 
-    def __init__(self, provider) -> None:
+    def __init__(self, provider, metrics=None) -> None:
         self._provider = provider
+        self._metrics = metrics
+        self.pass1_io_metrics = metrics
 
-    def _read(self, index: int, bbox: tuple[int, int, int, int]):
+    def _read(self, kind: str, index: int, bbox: tuple[int, int, int, int]):
+        t0 = time.monotonic() if self._metrics is not None else None
         data, valid = self._provider.read_crop(index, bbox)
+        if self._metrics is not None:
+            elapsed = time.monotonic() - t0
+            breakdown = getattr(self._provider, "last_read_breakdown", None)
+            self._metrics.record_read(kind, elapsed, breakdown=breakdown)
         y0, y1, x0, x1 = bbox
         h, w = y1 - y0, x1 - x0
         data = np.asarray(data)
@@ -236,10 +245,10 @@ class _ValidatingStream:
         return data, valid
 
     def read_frame(self, index: int, bbox: tuple[int, int, int, int]):
-        return self._read(index, bbox)
+        return self._read("A", index, bbox)
 
     def read_crop(self, index: int, bbox: tuple[int, int, int, int]):
-        return self._read(index, bbox)
+        return self._read("C", index, bbox)
 
 
 class _LruReadCache:
@@ -261,6 +270,10 @@ class _LruReadCache:
         self._cache_bytes = int(cache_bytes)
         self._cache: OrderedDict = OrderedDict()
         self._total = 0
+
+    @property
+    def pass1_io_metrics(self):
+        return getattr(self._provider, "pass1_io_metrics", None)
 
     def read_frame(self, index: int, bbox: tuple[int, int, int, int]):
         if hasattr(self._provider, "read_frame"):
@@ -301,6 +314,8 @@ def solve_provider_photometric_plan(
     ram_budget_bytes: int,
     cache_bytes: int = 0,
     relative_photometry_sha256: str | None = None,
+    pass1_progress=None,
+    _pair_request=None,
     **solver_kwargs,
 ) -> PhotometricPlan:
     """Solve a photometric plan from a bounded on-demand provider.
@@ -392,26 +407,95 @@ def solve_provider_photometric_plan(
             f"exceeds ram_budget_bytes {ram_budget_bytes}"
         )
 
+    # Explicit, private opt-in to the Step-C pair pool. Without a request this
+    # block is skipped entirely: no runtime import, no result/log change.
+    pair_factory = None
+    pair_frames = None
+    pair_factors = None
+    if _pair_request is not None:
+        from zemosaic import zemosaic_zegrid_mode as zz  # local: opt-in only
+        from zemosaic.core.zegrid import (  # local: opt-in only, no cycle
+            photometric_pair_runtime as ppr,
+        )
+
+        if not isinstance(_pair_request, ppr.PairPoolRequest):
+            raise TypeError(
+                "pair pool request must be a PairPoolRequest, got "
+                f"{type(_pair_request).__name__}"
+            )
+        if type(provider) is not FitsWcsPhotometricProvider:
+            raise ValueError(
+                "pair pool request requires an exact "
+                "FitsWcsPhotometricProvider (no custom provider)"
+            )
+        if getattr(provider, "_decode_fn", None) is not zz._gauge_decode:
+            raise ValueError(
+                "pair pool request requires decode_fn is "
+                "zemosaic_zegrid_mode._gauge_decode (no custom decoder)"
+            )
+        if cache_bytes != 0:
+            raise ValueError(
+                "pair pool request requires cache_bytes == 0, got "
+                f"{cache_bytes!r}"
+            )
+        # Freeze tuple(frames), canvas, IDs and the real parent-armed factors
+        # snapshot AFTER the preflight and BEFORE Step A.
+        pair_frames = tuple(provider._frames)
+        if len(pair_frames) != n:
+            raise ValueError(
+                f"provider frames count {len(pair_frames)} != {n}"
+            )
+        pair_canvas = provider._canvas
+        pair_factors = ppr._snapshot_parent_factors(pair_frames)
+        max_source_px = max(int(h) * int(w) for (h, w) in source_shapes)
+        max_bbox_px = max(
+            (int(b[1]) - int(b[0])) * (int(b[3]) - int(b[2]))
+            for b in bboxes
+        )
+        pair_factory = ppr._make_pair_pool_context(
+            request=_pair_request,
+            frames=pair_frames,
+            canvas=pair_canvas,
+            frame_ids=frame_ids,
+            relative_factors=pair_factors,
+            serial_peak_bytes=estimate,
+            ram_budget_bytes=ram_budget_bytes,
+            max_source_px=max_source_px,
+            max_bbox_px=max_bbox_px,
+            frame_count=n,
+        )
+
     descriptors = [
         _StreamFrameDescriptor(fid, bbox)
         for fid, bbox in zip(frame_ids, bboxes)
     ]
 
-    stream = _ValidatingStream(provider)
+    metrics = Pass1IoMetrics() if callable(pass1_progress) else None
+    stream = _ValidatingStream(provider, metrics=metrics)
     if cache_bytes > 0:
         stream = _LruReadCache(stream, cache_bytes)
+    if pair_factory is not None:
+        stream.pair_pool_context = pair_factory
+        # Re-check factor identity just before dispatch so Step A (parent) and
+        # Step C (children) cannot see two different factor states.
+        from zemosaic.core.zegrid import (  # local: opt-in only
+            photometric_pair_runtime as ppr,
+        )
+        ppr._verify_parent_factors(pair_frames, pair_factors)
 
     if strategy == "global_graph":
         return solve_global_graph_photometric_plan(
             descriptors,
             _stream=stream,
             relative_photometry_sha256=relative_photometry_sha256,
+            pass1_progress=pass1_progress,
             **solver_kwargs,
         )
     return solve_hybrid_two_pass_photometric_plan(
         descriptors,
         _stream=stream,
         relative_photometry_sha256=relative_photometry_sha256,
+        pass1_progress=pass1_progress,
         **solver_kwargs,
     )
 
@@ -482,6 +566,7 @@ class FitsWcsPhotometricProvider:
         self._source_shapes_hw = [
             (int(f.shape_hw[0]), int(f.shape_hw[1])) for f in self._frames
         ]
+        self.last_read_breakdown = None
 
     @property
     def frame_ids(self):
@@ -497,7 +582,10 @@ class FitsWcsPhotometricProvider:
 
     def read_crop(self, index: int, bbox: tuple[int, int, int, int]):
         f = self._frames[int(index)]
+        self.last_read_breakdown = None
+        t_decode = time.monotonic()
         chw = zph._decode_to_chw(self._decode_fn, f)
+        decode_s = time.monotonic() - t_decode
         source_hw = tuple(int(v) for v in f.shape_hw)
         if tuple(int(v) for v in chw.shape[1:]) != source_hw:
             raise ValueError(
@@ -506,9 +594,17 @@ class FitsWcsPhotometricProvider:
             )
         bbox_wcs_header = zph._bbox_wcs_header(self._canvas, bbox)
         patch_shape = (bbox[1] - bbox[0], bbox[3] - bbox[2])
+        t_reproj = time.monotonic()
         rgb, geom = zxe.reproject_cropped(
             chw, f.wcs(), WCS(bbox_wcs_header), patch_shape,
         )
+        reproject_s = time.monotonic() - t_reproj
+        self.last_read_breakdown = {
+            "decoded": 1,
+            "decode_s": float(decode_s),
+            "reprojected": 1,
+            "reproject_s": float(reproject_s),
+        }
         return rgb, geom
 
 
@@ -521,6 +617,8 @@ def build_fits_photometric_plan(
     ram_budget_bytes: int,
     cache_bytes: int = 0,
     relative_photometry_sha256: str | None = None,
+    pass1_progress=None,
+    _pair_request=None,
 ) -> PhotometricPlan:
     """Build a photometric plan from FITS/WCS frames via the bounded provider.
 
@@ -550,5 +648,7 @@ def build_fits_photometric_plan(
         ram_budget_bytes=ram_budget_bytes,
         cache_bytes=cache_bytes,
         relative_photometry_sha256=relative_photometry_sha256,
+        pass1_progress=pass1_progress,
+        _pair_request=_pair_request,
         **solver_kwargs,
     )

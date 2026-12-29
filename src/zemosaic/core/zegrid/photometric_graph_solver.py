@@ -25,19 +25,21 @@ Public contract:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import struct
+import time
 from collections import deque
 from typing import Sequence
 
 import numpy as np
-from astropy.stats import sigma_clipped_stats
-from scipy.optimize import lsq_linear
 from scipy.sparse import csc_matrix, diags, eye, vstack
 from scipy.sparse.linalg import splu
 
-from zemosaic.core.canonical_stacking import _compute_min_common, _noise_stats
+from zemosaic.core.canonical_stacking import _compute_min_common
 from zemosaic.core.zegrid.cell_offset import recenter_offsets_to_zero_point
+from zemosaic.core.zegrid.photometric_pair_kernel import measure_pair_observation
+from zemosaic.core.zegrid.photometric_pair_dispatch import run_ordered_edges
 from zemosaic.core.zegrid.photometric_plan import (
     AcquisitionPhotometricEntry,
     ADMISSION_ADMITTED,
@@ -49,6 +51,8 @@ from zemosaic.core.zegrid.photometric_plan import (
     plan_sha256,
     validate_photometric_plan,
 )
+from zemosaic.core.zegrid.photometric_progress import Pass1Progress
+from zemosaic.core.zegrid.photometric_weight_pass import measure_historical_weight_pass
 
 __all__ = ["solve_global_graph_photometric_plan"]
 
@@ -74,30 +78,6 @@ def _luminance_plane(frame: np.ndarray) -> np.ndarray:
     return (_REC709_R * a[:, :, 0]
             + _REC709_G * a[:, :, 1]
             + _REC709_B * a[:, :, 2])
-
-
-def _highpass_var_ds1(lum: np.ndarray, pv: np.ndarray) -> float:
-    """Intrinsic single-frame 2nd-order finite-difference high-pass variance.
-
-    Robusly estimates the per-pixel noise variance of a plane by sigma-clipping
-    the (normalized) 2nd-order finite differences along x and y, which removes
-    smooth gradients / large diffuse structure. Returns ``NaN`` when no valid
-    difference is available.
-    """
-    mx = pv[:, :-2] & pv[:, 1:-1] & pv[:, 2:]
-    my = pv[:-2, :] & pv[1:-1, :] & pv[2:, :]
-    parts = []
-    if bool(np.any(mx)):
-        parts.append((lum[:, :-2] - 2.0 * lum[:, 1:-1] + lum[:, 2:])[mx] / np.sqrt(6.0))
-    if bool(np.any(my)):
-        parts.append((lum[:-2, :] - 2.0 * lum[1:-1, :] + lum[2:, :])[my] / np.sqrt(6.0))
-    if not parts:
-        return float("nan")
-    diffs = np.concatenate(parts)
-    _m, _med, std = sigma_clipped_stats(diffs, sigma_lower=3.0, sigma_upper=3.0, maxiters=5)
-    if not np.isfinite(std) or float(std) < 0.0:
-        return float("nan")
-    return float(std) ** 2
 
 
 def _digest_source_aggregate(frames: Sequence) -> str:
@@ -142,6 +122,7 @@ def solve_global_graph_photometric_plan(
     relative_photometry_sha256: str | None = None,
     parameters_tag: str = "d2-global-graph-v1",
     _stream=None,
+    pass1_progress=None,
 ):
     """Solve the global acquisition graph photometric plan at full resolution.
 
@@ -178,6 +159,24 @@ def solve_global_graph_photometric_plan(
 
     sat = float(saturation_adu) if saturation_adu is not None else None
 
+    progress = Pass1Progress(pass1_progress)
+    prog_enabled = progress.enabled
+    io_metrics = (
+        getattr(_stream, "pass1_io_metrics", None)
+        if (prog_enabled and _stream is not None)
+        else None
+    )
+    read_stats = (
+        {
+            "a_reads": 0,
+            "a_read_s": 0.0,
+            "c_reads": 0,
+            "c_read_s": 0.0,
+        }
+        if prog_enabled
+        else None
+    )
+
     # Canvas bboxes (computed up-front so the streaming path can read each
     # frame's full footprint bbox in Step A).
     bboxes = [tuple(int(v) for v in f.bbox) for f in frame_list]  # (y0, y1, x0, x1)
@@ -192,15 +191,34 @@ def solve_global_graph_photometric_plan(
 
     def _read_a(i: int, bbox: tuple[int, int, int, int]):
         """Step-A read: one frame at a time, never cached in the stream."""
-        if _stream is None:
-            return _slice(i, bbox)
-        return _stream.read_frame(i, bbox)
+        if not prog_enabled:
+            if _stream is None:
+                return _slice(i, bbox)
+            return _stream.read_frame(i, bbox)
+        t0 = time.monotonic()
+        try:
+            if _stream is None:
+                return _slice(i, bbox)
+            return _stream.read_frame(i, bbox)
+        finally:
+            read_stats["a_reads"] += 1
+            read_stats["a_read_s"] += max(0.0, time.monotonic() - t0)
 
     def _read_c(i: int, bbox: tuple[int, int, int, int]):
         """Step-C read: one pair at a time, cache-eligible in the stream."""
-        if _stream is None:
-            return _slice(i, bbox)
-        return _stream.read_crop(i, bbox)
+        if not prog_enabled:
+            if _stream is None:
+                return _slice(i, bbox)
+            return _stream.read_crop(i, bbox)
+        t0 = time.monotonic()
+        try:
+            if _stream is None:
+                return _slice(i, bbox)
+            return _stream.read_crop(i, bbox)
+        finally:
+            read_stats["c_reads"] += 1
+            read_stats["c_read_s"] += max(0.0, time.monotonic() - t0)
+
 
     # Incremental scientific digests (streaming only): byte-identical to
     # ``_digest_source_aggregate`` / ``_digest_masks`` over the same frame order.
@@ -213,16 +231,18 @@ def solve_global_graph_photometric_plan(
     # ------------------------------------------------------------------
     support_px = np.zeros(n, dtype=np.int64)
     phot_valid: list[np.ndarray] = []
-    weight_ok = [False] * n
-    weight_reason: list[str] = [""] * n
-    frame_weight = np.zeros(n, dtype=np.float64)
-    _hp_rgb_var = np.full(n, np.nan, dtype=np.float64)
 
-    data = valid = lum = valid_i = None
+    if prog_enabled:
+        progress.start(
+            "frames", total=n,
+            detail="A frames read/processed (exclusions included)",
+        )
+    zero_support_count = 0
+    data = valid = valid_i = None
     for i in range(n):
         # Release every previous-frame plane reference BEFORE the next Step-A
         # read (including when the previous frame had zero support).
-        data = valid = lum = valid_i = None
+        data = valid = valid_i = None
         data, valid = _read_a(i, bboxes[i])
         if _stream is not None:
             _src_agg_h.update(str(frame_ids[i]).encode("utf-8"))
@@ -238,37 +258,36 @@ def solve_global_graph_photometric_plan(
         valid_i = np.asarray(valid, dtype=bool) & np.all(np.isfinite(data), axis=-1)
         support_px[i] = int(np.count_nonzero(valid_i))
         if support_px[i] == 0:
+            zero_support_count += 1
             phot_valid.append(np.zeros_like(valid_i))
-            data = valid = lum = valid_i = None
+            data = valid = valid_i = None
+            if prog_enabled:
+                progress.progress(
+                    "frames", i + 1, total=n, item=i,
+                    extra=(zero_support_count,),
+                    extra_labels=("zero_support",),
+                )
             continue
         if sat is not None:
             pv = valid_i & np.all(data < sat, axis=-1)
         else:
             pv = valid_i
         phot_valid.append(pv)
-        lum = _luminance_plane(data)
-        # Intrinsic single-frame high-pass noise prior, expressed in the same
-        # per-channel ADU^2 units as the pairwise edge variance (mean over RGB).
-        hp_var_c = [
-            _highpass_var_ds1(data[..., c].astype(np.float64), pv)
-            for c in range(3)
-        ]
-        _hp_rgb_var[i] = float(np.mean(hp_var_c))
-        med, sigma, reason = _noise_stats(lum, pv)
-        if reason is None:
-            frame_weight[i] = 1.0 / (float(sigma) ** 2)
-            weight_ok[i] = True
-        elif (int(np.count_nonzero(pv)) >= MIN_PHOTOMETRIC_COMMON_PX
-              and bool(np.isfinite(lum[pv]).all())
-              and float(np.std(lum[pv])) == 0.0):
-            # Exact flat zero-noise fallback: unit weight, never excluded.
-            frame_weight[i] = 1.0
-            weight_ok[i] = True
-        else:
-            weight_reason[i] = str(reason)
+        if prog_enabled:
+            progress.progress(
+                "frames", i + 1, total=n, item=i,
+                extra=(zero_support_count,),
+                extra_labels=("zero_support",),
+            )
+
+    if prog_enabled:
+        progress.end(
+            "frames", done=n, total=n,
+            detail=f"zero_support={zero_support_count}",
+        )
 
     # NIT-2: release the final full-resolution frame plane references.
-    data = valid = lum = valid_i = None
+    data = valid = valid_i = None
 
     # ------------------------------------------------------------------
     # Sky/canvas bbox candidate overlaps: certified >= min_common (>= 256).
@@ -278,6 +297,14 @@ def solve_global_graph_photometric_plan(
         return _compute_min_common(int(support_px[u]), int(support_px[v]))
 
     candidates: list[tuple[int, int, int, int, int, int, int]] = []
+    if prog_enabled:
+        _n_supported = int(np.count_nonzero(support_px > 0))
+        _cand_total = _n_supported * (_n_supported - 1) // 2
+        _cand_done = 0
+        progress.start(
+            "graph_candidates", total=_cand_total,
+            detail="B candidate overlap scan",
+        )
     for u in range(n):
         if support_px[u] == 0:
             continue
@@ -285,6 +312,12 @@ def solve_global_graph_photometric_plan(
         for v in range(u + 1, n):
             if support_px[v] == 0:
                 continue
+            if prog_enabled:
+                _cand_done += 1
+                progress.progress(
+                    "graph_candidates", _cand_done,
+                    total=_cand_total, item=(u, v),
+                )
             vy0, vy1, vx0, vx1 = bboxes[v]
             iy0 = max(uy0, vy0)
             iy1 = min(uy1, vy1)
@@ -300,6 +333,11 @@ def solve_global_graph_photometric_plan(
             n_common = int(np.count_nonzero(common_uv))
             if n_common >= min_req:
                 candidates.append((n_common, u, v, iy0, iy1, ix0, ix1))
+    if prog_enabled:
+        progress.end(
+            "graph_candidates", done=_cand_done, total=_cand_total,
+            detail=f"certified_candidates={len(candidates)}",
+        )
 
     # Parsimonious top-k pruning: up to top_k incident candidates per frame
     # (ties broken by (u, v)), largest n_common first.
@@ -340,18 +378,52 @@ def solve_global_graph_photometric_plan(
         union(u, v)
 
     used_edges: list[tuple[int, int, int, int, int, int, int]] = []
+    if prog_enabled:
+        _select_done = 0
+        progress.start(
+            "graph_select", total=len(selected),
+            detail="B top-k edge selection",
+        )
     for (u, v) in sorted(selected):
+        if prog_enabled:
+            _select_done += 1
+            progress.progress(
+                "graph_select", _select_done,
+                total=len(selected), item=(u, v),
+            )
         for cand in candidates:
             if cand[1] == u and cand[2] == v:
                 used_edges.append(cand)
                 break
+    if prog_enabled:
+        progress.end(
+            "graph_select", done=_select_done, total=len(selected),
+            detail=f"selected_edges={len(selected)}",
+        )
     remaining = [c for c in candidates if (c[1], c[2]) not in selected]
     remaining.sort(key=lambda c: (-c[0], c[1], c[2]))
+    if prog_enabled:
+        _rescue_done = 0
+        progress.start(
+            "graph_rescue", total=len(remaining),
+            detail="B union-find rescue",
+        )
     for cand in remaining:
+        if prog_enabled:
+            _rescue_done += 1
+            progress.progress(
+                "graph_rescue", _rescue_done,
+                total=len(remaining), item=(cand[1], cand[2]),
+            )
         n_common, u, v = cand[0], cand[1], cand[2]
         if find(u) != find(v):
             union(u, v)
             used_edges.append(cand)
+    if prog_enabled:
+        progress.end(
+            "graph_rescue", done=_rescue_done, total=len(remaining),
+            detail=f"used_edges={len(used_edges)}",
+        )
 
     # ------------------------------------------------------------------
     # Pairwise robust RGB sky-difference observations on native common pixels.
@@ -362,6 +434,9 @@ def solve_global_graph_photometric_plan(
     edge_ncommon: dict[tuple[int, int], int] = {}
     edge_var: dict[tuple[int, int], float] = {}
     kept_edges: list[tuple[int, int, int, int, int, int, int]] = []
+    pair_done = 0
+    pair_loop_s = 0.0
+    pair_stats_s = 0.0
 
     def _pair_observation(cand):
         """Measure one pair on its exact intersection; release crops on exit."""
@@ -369,50 +444,77 @@ def solve_global_graph_photometric_plan(
         uy0, _uy1, ux0, _ux1 = bboxes[u]
         vy0, _vy1, vx0, _vx1 = bboxes[v]
         u_data = u_valid = v_data = v_valid = None
-        u_crop = v_crop = common = diff = None
+        common = None
         try:
             u_data, u_valid = _read_c(u, (iy0, iy1, ix0, ix1))
             v_data, v_valid = _read_c(v, (iy0, iy1, ix0, ix1))
-            u_crop = np.asarray(u_data, dtype=np.float64)
-            v_crop = np.asarray(v_data, dtype=np.float64)
             common = (phot_valid[u][iy0 - uy0:iy1 - uy0, ix0 - ux0:ix1 - ux0]
                       & phot_valid[v][iy0 - vy0:iy1 - vy0, ix0 - vx0:ix1 - vx0])
-            delta = np.empty(3, dtype=np.float64)
-            w = np.empty(3, dtype=np.float64)
-            stds = np.empty(3, dtype=np.float64)
-            ok = True
-            for c in range(3):
-                diff = (u_crop[common, c] - v_crop[common, c]).astype(np.float64)
-                mean, _med, std = sigma_clipped_stats(
-                    diff, sigma_lower=3.0, sigma_upper=3.0, maxiters=5,
-                )
-                if not (np.isfinite(mean) and np.isfinite(std)):
-                    ok = False
-                    break
-                delta[c] = float(mean)
-                stds[c] = float(std)
-                w[c] = float(n_common) / max(float(std) ** 2, 1.0e-6)
-            if not ok:
-                return None  # drop the edge (masked / non-finite statistics)
-            # Scalar sky-noise observation on the native common pixels (signal
-            # cancels in the difference): mean per-channel diff variance.
-            edge_var_value = float(np.mean(stds * stds))
-            return delta, w, edge_var_value
+            return measure_pair_observation(u_data, v_data, common, n_common)
         finally:
             u_data = u_valid = v_data = v_valid = None
-            u_crop = v_crop = common = diff = None
+            common = None
 
-    for cand in used_edges:
+    def _accept(cand, obs):
         u, v = cand[1], cand[2]
-        obs = _pair_observation(cand)
-        if obs is None:
-            continue
-        delta, w, edge_var_value = obs
-        edge_delta[(u, v)] = delta
-        edge_weight[(u, v)] = w
-        edge_ncommon[(u, v)] = cand[0]
-        edge_var[(u, v)] = edge_var_value
-        kept_edges.append(cand)
+        if obs is not None:
+            delta, w, edge_var_value = obs
+            edge_delta[(u, v)] = delta
+            edge_weight[(u, v)] = w
+            edge_ncommon[(u, v)] = cand[0]
+            edge_var[(u, v)] = edge_var_value
+            kept_edges.append(cand)
+
+    factory = getattr(_stream, "pair_pool_context", None)
+    if factory is not None and len(used_edges) >= 2:
+        _pair_ctx = factory(len(used_edges))
+    else:
+        _pair_ctx = contextlib.nullcontext(None)
+    with _pair_ctx as _pair_pool:
+        if _pair_pool is None:
+            if prog_enabled:
+                _pair_total = len(used_edges)
+                _pair_loop_t0 = time.monotonic()
+                progress.start(
+                    "pairs", total=_pair_total,
+                    detail="C pairs serial loop (independent of global workers)",
+                )
+            for cand in used_edges:
+                u, v = cand[1], cand[2]
+                if prog_enabled:
+                    pair_done += 1
+                    _pair_t0 = time.monotonic()
+                    _pair_read_before = read_stats["c_read_s"]
+                obs = _pair_observation(cand)
+                _accept(cand, obs)
+                if prog_enabled:
+                    _pair_elapsed = time.monotonic() - _pair_t0
+                    _pair_read_delta = read_stats["c_read_s"] - _pair_read_before
+                    pair_stats_s += max(0.0, _pair_elapsed - _pair_read_delta)
+                    progress.progress(
+                        "pairs", pair_done, total=_pair_total, item=(u, v),
+                        extra=(pair_done - len(kept_edges), len(kept_edges)),
+                        extra_labels=("rejected", "kept"),
+                    )
+            if prog_enabled:
+                pair_loop_s = time.monotonic() - _pair_loop_t0
+                progress.end(
+                    "pairs", done=pair_done, total=_pair_total,
+                    detail=f"kept={len(kept_edges)} rejected="
+                           f"{pair_done - len(kept_edges)} loop_s={pair_loop_s:.3f} "
+                           f"stats_s={pair_stats_s:.3f}",
+                )
+        else:
+            pair_done, pair_loop_s, pair_stats_s = run_ordered_edges(
+                pool=_pair_pool,
+                used_edges=used_edges,
+                bboxes=bboxes,
+                phot_valid=phot_valid,
+                progress=progress,
+                read_stats=read_stats,
+                io_metrics=io_metrics,
+                accept=_accept,
+            )
 
     # ------------------------------------------------------------------
     # Connected components over frames with support > 0.
@@ -478,6 +580,15 @@ def solve_global_graph_photometric_plan(
 
     diag_components: list[dict] = []
     comp_index = 0
+    if prog_enabled:
+        _comp_total = sum(
+            1 for comp in components if not (len(comp) == 1 and n > 1)
+        )
+        _comp_done = 0
+        progress.start(
+            "components", total=_comp_total,
+            detail="D component solve (sparse splu)",
+        )
     for comp in sorted(components, key=lambda c: (
         -float(np.sum(support_px[list(c)])),
         min(frame_ids[i] for i in c),
@@ -665,68 +776,93 @@ def solve_global_graph_photometric_plan(
             "cycle_closure_rms_rgb": [float(v) for v in cycle_rms_rgb],
             "cycle_closure_rms": float(np.sqrt(np.mean(cycle_rms_rgb * cycle_rms_rgb))),
         })
+        if prog_enabled:
+            _comp_done += 1
+            progress.progress(
+                "components", _comp_done, total=_comp_total, item=comp_id,
+            )
+    if prog_enabled:
+        progress.end(
+            "components", done=_comp_done, total=_comp_total,
+            detail=f"components={len(diag_components)}",
+        )
 
     # ------------------------------------------------------------------
-    # Scalar sky-noise per frame (signal-cancelling): solve
-    #     sigma_u^2 + sigma_v^2 == edge_var[(u, v)]
-    # over each connected component's certified edges. The signal (gradient /
-    # diffuse nebulosity / stars) cancels in the pairwise difference, so this is
-    # the honest full-resolution noise-variance weight the protocol's ``weight``
-    # field and the ``noise_variance`` stacking contract require. Frames with no
-    # certified edge (n == 1 or excluded) keep their single-frame fallback.
+    # Canonical post-offset historical weight pass: one read per eligible
+    # frame on its full canvas bbox, one measure_frame_noise_weight call per
+    # read, then a single global normalize_active_weights over the collected
+    # raw weights (max 1.0 over active frames, exactly 0.0 elsewhere). No
+    # per-component renormalization, no threshold, no fallback weight.
     # ------------------------------------------------------------------
-    noise_sq = np.full(n, np.nan, dtype=np.float64)
-    for comp in components:
-        if len(comp) == 1 and n > 1:
-            continue
-        comp_nodes = list(comp)
-        pos = {i: p for p, i in enumerate(comp_nodes)}
-        comp_edges = [e for e in kept_edges if e[1] in pos and e[2] in pos]
-        if not comp_edges:
-            continue
-        k = len(comp_nodes)
-        m = len(comp_edges)
-        rows: list[int] = []
-        cols: list[int] = []
-        data: list[float] = []
-        y_noise = np.zeros(m, dtype=np.float64)
-        for r, cand in enumerate(comp_edges):
-            _nc, u, v = cand[0], cand[1], cand[2]
-            rows.append(r)
-            cols.append(pos[u])
-            data.append(1.0)
-            rows.append(r)
-            cols.append(pos[v])
-            data.append(1.0)
-            y_noise[r] = edge_var[(u, v)]
-        # Exact noise-free scene: clean unit weights (no float32 rounding gain).
-        if float(np.max(y_noise)) <= 1.0e-6:
-            for i in comp_nodes:
-                noise_sq[i] = 1.0
-            continue
-        A_noise = csc_matrix((data, (rows, cols)), shape=(m, k), dtype=np.float64)
-        # Per-frame regularizer prior (same ADU^2 units as edge_var). Falls back to
-        # half the measured median pairwise variance when the single-frame prior
-        # is unavailable (flat / insufficient high-pass support).
-        s_prior = np.array([
-            float(_hp_rgb_var[i])
-            if (np.isfinite(_hp_rgb_var[i]) and _hp_rgb_var[i] > 0.0)
-            else float(np.median(y_noise)) * 0.5
-            for i in comp_nodes
-        ], dtype=np.float64)
-        alpha_reg = 1.0e-2
-        A_reg = vstack([A_noise, np.sqrt(alpha_reg) * eye(k, format="csc")], format="csc")
-        y_reg = np.concatenate([y_noise, np.sqrt(alpha_reg) * s_prior])
-        lb = np.maximum(0.05 * s_prior, 1.0e-4)
-        res_lsq = lsq_linear(A_reg, y_reg, bounds=(lb, np.inf), method="trf", lsmr_tol=1.0e-8)
-        for i in comp_nodes:
-            noise_sq[i] = float(res_lsq.x[pos[i]])
+    eligible = np.array(
+        [support_px[i] > 0 and i not in singleton_nodes for i in range(n)],
+        dtype=bool,
+    )
+    total = int(eligible.sum())
+    result = None
+    if total > 0:
+        _weight_done = [0]
+        if prog_enabled:
+            progress.start(
+                "weights", total=total,
+                detail="canonical noise_variance per frame",
+            )
+
+        def _on_measured(i: int) -> None:
+            _weight_done[0] += 1
+            if prog_enabled:
+                progress.progress(
+                    "weights", _weight_done[0], total=total, item=i,
+                )
+
+        result = measure_historical_weight_pass(
+            _read_a, bboxes, b_global, eligible, on_measured=_on_measured
+        )
+        # Any helper error (read, measure, normalization) propagates unchanged:
+        # end is emitted only on success, below.
+        if prog_enabled:
+            progress.end(
+                "weights", done=total, total=total,
+                detail="canonical noise_variance per frame",
+            )
+    elif prog_enabled:
+        # Aucun eligible: aucune pose a mesurer, pas de normalisation ni de
+        # poids fictif. Stage vide equilibre (start/end done=total=0), aucune
+        # lecture supplémentaire ni callback de mesure sur total 0.
+        progress.start(
+            "weights", total=0,
+            detail="canonical noise_variance per frame",
+        )
+        progress.end(
+            "weights", done=0, total=0,
+            detail="canonical noise_variance per frame",
+        )
 
     # ------------------------------------------------------------------
     # Build the frozen plan entries.
     # ------------------------------------------------------------------
+    if prog_enabled:
+        _a_io = io_metrics.phase("A") if io_metrics is not None else {}
+        _c_io = io_metrics.phase("C") if io_metrics is not None else {}
+        _summary = (
+            f"summary=global_graph N={n} pairs={pair_done} "
+            f"kept={len(kept_edges)} rej={pair_done - len(kept_edges)} "
+            f"comps={len(diag_components)} "
+            f"A[rd={read_stats['a_reads']} rs={read_stats['a_read_s']:.3f}s "
+            f"dc={_a_io.get('decodes', 0)} ds={_a_io.get('decode_s', 0.0):.3f}s "
+            f"rp={_a_io.get('reprojections', 0)} "
+            f"rps={_a_io.get('reproject_s', 0.0):.3f}s] "
+            f"C[rd={read_stats['c_reads']} rs={read_stats['c_read_s']:.3f}s "
+            f"dc={_c_io.get('decodes', 0)} ds={_c_io.get('decode_s', 0.0):.3f}s "
+            f"rp={_c_io.get('reprojections', 0)} "
+            f"rps={_c_io.get('reproject_s', 0.0):.3f}s] "
+            f"pair_loop_s={pair_loop_s:.3f} pair_stats_s={pair_stats_s:.3f}"
+        )
+        progress.start("finalize", total=n, detail=_summary)
     entries = []
     for i in range(n):
+        if prog_enabled:
+            progress.progress("finalize", i + 1, total=n, item=i)
         fid = frame_ids[i]
         if support_px[i] == 0:
             entries.append(_build_entry(
@@ -755,25 +891,27 @@ def solve_global_graph_photometric_plan(
                 uncertainty_rgb=(float("nan"), float("nan"), float("nan")),
                 component_id=None,
                 noise_resolution_ds=1,
-                exclusion_detail=weight_reason[i] or "disconnected_singleton",
+                exclusion_detail="disconnected_singleton",
             ))
             continue
         comp_id = comp_id_of.get(i)
-        if weight_ok[i]:
+        # Invariant: result is None uniquement quand total==0, ce qui implique
+        # que chaque frame a ete exclue par l'une des deux branches ci-dessus
+        # (continue). result.active n'est donc jamais accede avec result None.
+        if result is None:
+            raise RuntimeError(
+                "photometric weight pass result unexpectedly None"
+            )
+        if result.active[i]:
             admission_status = ADMISSION_ADMITTED
-            if np.isfinite(noise_sq[i]):
-                weight = float(1.0 / noise_sq[i])
-            else:
-                weight = float(frame_weight[i])
-            offset_rgb = tuple(float(v) for v in b_global[i])
-            uncertainty_rgb = tuple(float(v) for v in sigma_global[i])
+            weight = float(result.weights[i])
             exclusion_detail = ""
         else:
             admission_status = ADMISSION_EXCLUDED_WEIGHTING
             weight = 0.0
-            offset_rgb = tuple(float(v) for v in b_global[i])
-            uncertainty_rgb = tuple(float(v) for v in sigma_global[i])
-            exclusion_detail = weight_reason[i] or "weighting_failed"
+            exclusion_detail = result.reasons[i]
+        offset_rgb = tuple(float(v) for v in b_global[i])
+        uncertainty_rgb = tuple(float(v) for v in sigma_global[i])
         entries.append(_build_entry(
             frame_id=fid,
             admission_status=admission_status,
@@ -787,6 +925,8 @@ def solve_global_graph_photometric_plan(
             noise_resolution_ds=1,
             exclusion_detail=exclusion_detail,
         ))
+    if prog_enabled:
+        progress.end("finalize", done=n, total=n, detail="plan_finalized")
 
     # ------------------------------------------------------------------
     # Provenance (scientific identity only; no layout/execution keys).
@@ -827,6 +967,7 @@ def solve_global_graph_photometric_plan(
         "source_aggregate_sha256": source_aggregate_sha256,
         "parameters_sha256": _digest_parameters(top_k, saturation_adu, parameters_tag),
         "masks_sha256": masks_sha256,
+        "frame_weight_estimator": "canonical_noise_variance_v1",
         "solver_diagnostics": solver_diagnostics,
     }
     if relative_photometry_sha256 is not None:

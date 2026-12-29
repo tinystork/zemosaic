@@ -1,0 +1,67 @@
+"""ZM-550-M3d3a — shared per-pair photometric observation kernel.
+
+Stateless extraction of the pairwise robust RGB sky-difference measurement
+shared by the D2 global-graph solver and the D2 bis hybrid solver. Both
+strategies previously carried a local ``_pair_observation`` closure with the
+same arithmetic; only comments differed. This module hosts that exact math
+so the two paths can never drift apart before any later execution-policy
+work.
+
+Pure extraction: no algorithm change, no validation or casts beyond the
+original logic, no closures, no solver imports, no shared state.
+
+Public contract:
+    measure_pair_observation(u_data, v_data, common, n_common)
+        -> (delta, w, edge_var_value) | None
+"""
+
+from __future__ import annotations
+
+import numpy as np
+from astropy.stats import sigma_clipped_stats
+
+__all__ = ["measure_pair_observation"]
+
+
+def measure_pair_observation(u_data, v_data, common, n_common):
+    """Measure one pair's robust per-channel sky-difference observation.
+
+    ``u_data`` / ``v_data`` are the exact intersection crops from the
+    caller's ``_read_c`` and ``common`` is the precomputed 2D boolean mask
+    sliced from the solver's ``phot_valid`` planes. The primitive is pure:
+    inputs are never mutated and no images or shared state are retained,
+    including on error paths (the finally block clears every image-bearing
+    local before the original exception propagates).
+
+    Returns ``(delta, w, edge_var_value)`` with per-channel ``delta`` and
+    noise-variance weights ``w`` (variance denominator floor ``1.0e-6``)
+    plus the scalar mean per-channel diff variance, or ``None`` when a
+    clipped statistic is non-finite (the edge is dropped by the caller).
+    """
+    u_crop = v_crop = diff = None
+    try:
+        u_crop = np.asarray(u_data, dtype=np.float64)
+        v_crop = np.asarray(v_data, dtype=np.float64)
+        delta = np.empty(3, dtype=np.float64)
+        w = np.empty(3, dtype=np.float64)
+        stds = np.empty(3, dtype=np.float64)
+        ok = True
+        for c in range(3):
+            diff = (u_crop[common, c] - v_crop[common, c]).astype(np.float64)
+            mean, _med, std = sigma_clipped_stats(
+                diff, sigma_lower=3.0, sigma_upper=3.0, maxiters=5,
+            )
+            if not (np.isfinite(mean) and np.isfinite(std)):
+                ok = False
+                break
+            delta[c] = float(mean)
+            stds[c] = float(std)
+            w[c] = float(n_common) / max(float(std) ** 2, 1.0e-6)
+        if not ok:
+            return None
+        # Scalar sky-noise observation on the native common pixels (signal
+        # cancels in the difference): mean per-channel diff variance.
+        edge_var_value = float(np.mean(stds * stds))
+        return delta, w, edge_var_value
+    finally:
+        u_data = v_data = common = u_crop = v_crop = diff = None

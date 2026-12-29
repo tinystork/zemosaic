@@ -301,6 +301,15 @@ def restore_run_photometric_plan(
             f"photometric plan artifact strategy {plan.strategy!r} != requested "
             f"strategy {expected_strategy!r}; refusing resume"
         )
+    # The persisted plan must have been produced by the canonical post-offset
+    # historical weight pass. A plan without the marker (or with an erroneous
+    # one) is refused outright: nothing is repaired or rewritten.
+    if str(plan.strategy) in PLAN_STRATEGIES:
+        estimator = plan.provenance.get("frame_weight_estimator")
+        if estimator != "canonical_noise_variance_v1":
+            raise ResumeIncompatible(
+                f"incompatible frame_weight_estimator {estimator!r}: start a new run"
+            )
     section = plan_identity_section(plan)
     if dict(frozen_section) != section:
         raise ResumeIncompatible(

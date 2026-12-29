@@ -24553,6 +24553,41 @@ def _photometric_pass1_budget_bytes(*, plan_budget_bytes, gauge_bundle) -> int:
     return int(min(available_cap, plan_cap, envelope_cap))
 
 
+def _pass1_pair_cpu_slots() -> int:
+    """Accessible CPU slots for the opt-in Pass-1 pair pool, bounded 1..2.
+
+    Combines ``os.cpu_count()`` with the length of
+    ``psutil.Process().cpu_affinity()`` when that psutil API is present (the
+    smallest known value wins). An unknown CPU count or any probe error fails
+    safe to a single slot.
+    """
+    try:
+        cpu_count = os.cpu_count()
+    except Exception:
+        return 1
+    if (
+        isinstance(cpu_count, bool)
+        or not isinstance(cpu_count, int)
+        or cpu_count <= 0
+    ):
+        return 1
+    candidates = [int(cpu_count)]
+    try:
+        process = psutil.Process()
+    except Exception:
+        return 1
+    affinity_fn = getattr(process, "cpu_affinity", None)
+    if affinity_fn is not None:
+        try:
+            affinity = affinity_fn()
+            if not isinstance(affinity, (list, tuple, set)) or not affinity:
+                return 1
+            candidates.append(len(affinity))
+        except Exception:
+            return 1
+    return max(1, min(2, min(candidates)))
+
+
 def _bind_plan_science_config(science_config, plan):
     """Install the validated plan into the science config (sky_mean + rp check)."""
     from .core.zegrid import photometric_plan as zpplan
@@ -29119,7 +29154,124 @@ def _run_single(
                         _plan_rp_sha = _photometric_plan_rp_sha(
                             science_config
                         )
+                        # ZM-550-M3d1/M3d4c: Pass-1 D2/D2bis live substep and
+                        # pair-execution observability (GUI + zegrid_run.log).
+                        # Pure observer: stable gauge:pass1:* ids, START/END
+                        # elapsed, first + last + throttled ~5 s; the existing
+                        # serial pair labels stay unchanged and the opt-in
+                        # Step-C pair pool publishes one decision summary line.
+                        _pass1_substep = zobs.SubstepReporter(
+                            _emit_live,
+                            log_line=_log_line,
+                            interval_s=5.0,
+                        )
+
+                        def _pass1_emit_summary(line):
+                            try:
+                                _emit_live(line, "INFO")
+                            except Exception:
+                                pass
+                            try:
+                                _log_line(line)
+                            except Exception:
+                                pass
+
+                        def _pass1_progress(event, stage, done, total, detail):
+                            try:
+                                if event == "start":
+                                    _pass1_substep.start(
+                                        str(stage),
+                                        str(detail or stage),
+                                        total=total,
+                                    )
+                                elif event == "progress":
+                                    _detail_s = str(detail) if detail else None
+                                    if (_detail_s is not None
+                                            and _detail_s.startswith("item=")):
+                                        _detail_s = _detail_s[5:]
+                                    _pass1_substep.progress(
+                                        int(done),
+                                        item_id=_detail_s,
+                                        total=total,
+                                        force=True,
+                                    )
+                                elif event == "end":
+                                    _done_i = int(done or 0)
+                                    _detail_s = str(detail) if detail else ""
+                                    if _detail_s.startswith("item="):
+                                        _detail_s = _detail_s[5:]
+                                    if total is not None:
+                                        _summary = (
+                                            f"substep SUMMARY: {stage} "
+                                            f"done={_done_i}/{int(total)}"
+                                        )
+                                    else:
+                                        _summary = (
+                                            f"substep SUMMARY: {stage} "
+                                            f"done={_done_i}"
+                                        )
+                                    if _detail_s:
+                                        _summary = f"{_summary} {_detail_s}"
+                                    if len(_summary) > 320:
+                                        _summary = _summary[:317] + "..."
+                                    _pass1_emit_summary(_summary)
+                                    _pass1_substep.end()
+                            except Exception:
+                                pass
+
                         _plan_t0 = time.monotonic()
+                        # ZM-550-M3d4c: local Step-C pair-pool wiring for the
+                        # already opt-in D2/D2 bis fresh plan construction only.
+                        # Lazy import at this single driver site; the request
+                        # carries the EFFECTIVE gauge workers (bounded 0..2),
+                        # accessible CPU slots and the live RAM probe callable
+                        # (never a cached value). Admission/runtime decide and
+                        # any refusal/error propagates via existing paths.
+                        from .core.zegrid.photometric_pair_runtime import (
+                            PairPoolRequest as _PairPoolRequest,
+                        )
+
+                        _pair_requested_workers = min(
+                            2, max(0, int(workers))
+                        )
+                        _pair_cpu_slots = _pass1_pair_cpu_slots()
+
+                        def _pass1_pair_on_decision(_decision):
+                            _pool_workers = int(_decision.pool_workers)
+                            _mode = (
+                                "parallel"
+                                if _pool_workers > 0 else "serial"
+                            )
+                            _effective_workers = (
+                                _pool_workers if _pool_workers > 0 else 1
+                            )
+                            _line = (
+                                "ZeGrid: Pass-1 pair execution "
+                                f"mode={_mode} "
+                                f"workers={_effective_workers} "
+                                f"reason={_decision.reason} "
+                                "requested_workers="
+                                f"{_pair_requested_workers} "
+                                f"cpu_slots={_pair_cpu_slots} "
+                                "parallel_peak_bytes="
+                                f"{int(_decision.parallel_peak_bytes)} "
+                                "ram_budget_bytes="
+                                f"{int(_decision.ram_budget_bytes)} "
+                                "parallel_extra_bytes="
+                                f"{int(_decision.parallel_extra_bytes)} "
+                                "live_available_bytes="
+                                f"{int(_decision.live_available_bytes)}"
+                            )
+                            if len(_line) > 320:
+                                _line = _line[:317] + "..."
+                            _pass1_emit_summary(_line)
+
+                        _pair_request = _PairPoolRequest(
+                            requested_workers=_pair_requested_workers,
+                            cpu_slots=_pair_cpu_slots,
+                            available_bytes=available_memory_bytes,
+                            on_decision=_pass1_pair_on_decision,
+                        )
                         _fresh_plan = _zpp.build_fits_photometric_plan(
                             descs,
                             canvas,
@@ -29128,6 +29280,8 @@ def _run_single(
                             ram_budget_bytes=_plan_budget_effectif,
                             cache_bytes=0,
                             relative_photometry_sha256=_plan_rp_sha,
+                            pass1_progress=_pass1_progress,
+                            _pair_request=_pair_request,
                         )
                         _plan_pass1_s = max(
                             0.0, time.monotonic() - _plan_t0
