@@ -5944,6 +5944,12 @@ def _run_cell_external(
                 checkpoint_root = None
             else:
                 _cp_binding = dict(checkpoint_source_binding)
+                _plan_identity = getattr(config, "photometric_plan", None)
+                if _plan_identity is not None:
+                    # ZM-550-M3a lot 2: bind the photometric plan identity to
+                    # the per-Cell checkpoint source binding so a plan change
+                    # (even masks-only at equal strategy) is refused on reuse.
+                    _cp_binding["photometric_plan"] = dict(_plan_identity)
                 _cp_binding["cell"] = {
                     "cell_id": str(cell_id),
                     "patch_wcs_sha256": hashlib.sha256(
@@ -7972,6 +7978,22 @@ def _resolve_cell_normalization(
       fabricated gauge). This is the path that removes the Caldwell
       "no active frame" failure for geometrically-populated Cells.
     """
+    if _is_photometric_plan_strategy(
+        _photometric_strategy_of(science_config)
+    ):
+        # ZM-550-M3a lot 2: plan Pass-2 consumption. No local re-estimation,
+        # no <256 local cut, no re-anchor; an empty plan-resolved cell returns
+        # an explicit "empty" (never an invented b=0 grade).
+        from .core.zegrid.photometric_plan import (
+            resolve_plan_cell_normalization,
+        )
+
+        fixed, status, detail = resolve_plan_cell_normalization(
+            global_gauge,
+            global_frame_ids,
+            list(provider.frame_ids),
+        )
+        return fixed, status, detail
     resolved = zphot.resolve_cell_gauge_mode(mode)
     if resolved == zphot.CELL_GAUGE_MODE_PER_CELL:
         request = zstream.build_streaming_request(science_config, provider.n_frames)
@@ -24388,6 +24410,133 @@ def _r55_science_config_vars(science_config) -> dict:
     return fields
 
 
+_PHOTOMETRIC_PLAN_STRATEGIES = ("global_graph", "hybrid_two_pass")
+
+
+def _photometric_strategy_of(science_config) -> str:
+    return str(
+        getattr(science_config, "photometric_strategy", "legacy") or "legacy"
+    )
+
+
+def _is_photometric_plan_strategy(token) -> bool:
+    return str(token) in _PHOTOMETRIC_PLAN_STRATEGIES
+
+
+def _frozen_photometric_strategy(identity) -> str:
+    """Strategy frozen in a run identity (legacy when the default was dropped)."""
+    params = (
+        (((identity or {}).get("science_contract") or {}).get("science") or {})
+        .get("params")
+        if isinstance(identity, Mapping)
+        else None
+    )
+    if not isinstance(params, Mapping):
+        return "legacy"
+    return str(params.get("photometric_strategy", "legacy"))
+
+
+def _photometric_plan_rp_sha(science_config):
+    """Digest of the armed relative-photometry plan, or ``None`` when OFF."""
+    rp = getattr(science_config, "relative_photometry", None)
+    if not rp:
+        return None
+    if (
+        isinstance(rp, Mapping)
+        and isinstance(rp.get("sha256"), str)
+        and rp.get("sha256")
+    ):
+        return rp["sha256"]
+    plan = zrelph.RelativePhotometryPlan.from_dict(rp)
+    return plan.sha256()
+
+
+def _photometric_pass1_budget_bytes(*, plan_budget_bytes, gauge_bundle) -> int:
+    """Fail-closed Pass-1 photometric RAM budget (bytes).
+
+    The budget is the minimum of THREE positive caps:
+
+    * ``available_memory_bytes()`` read at the LAST moment (real phase RAM);
+    * the run's ``B_plan`` budget;
+    * the selected ``gauge_bundle.envelope.budget_bytes`` (admitted envelope).
+
+    Any failed/missing/bool/non-int/non-positive cap is refused with an explicit
+    :class:`MemoryError` BEFORE the provider is invoked. Zero is NEVER ignored
+    and an absent bundle/envelope is never treated as permission to exceed
+    ``B_plan``.
+    """
+    def _require_cap(value, label: str, origin: str) -> int:
+        if value is None:
+            raise MemoryError(
+                "photometric Pass-1 budget refused: "
+                f"{label} is missing (origin={origin})"
+            )
+        if isinstance(value, bool) or not isinstance(
+            value, (int, np.integer)
+        ):
+            raise MemoryError(
+                "photometric Pass-1 budget refused: "
+                f"{label} must be a plain int (origin={origin}, "
+                f"got {type(value).__name__}={value!r})"
+            )
+        ivalue = int(value)
+        if ivalue <= 0:
+            raise MemoryError(
+                "photometric Pass-1 budget refused: "
+                f"{label} must be > 0 (origin={origin}, got {ivalue})"
+            )
+        return ivalue
+
+    try:
+        raw_available = available_memory_bytes()
+    except Exception as exc:  # noqa: BLE001 - fail closed, explicit origin
+        raise MemoryError(
+            "photometric Pass-1 budget refused: available-memory probe failed "
+            f"(origin=available_memory_bytes(), {type(exc).__name__}: {exc})"
+        ) from exc
+    available_cap = _require_cap(
+        raw_available,
+        "available_memory_bytes()",
+        "available_memory_bytes()",
+    )
+    plan_cap = _require_cap(
+        plan_budget_bytes, "B_plan (plan_budget_bytes)", "plan_budget_bytes"
+    )
+    if gauge_bundle is None:
+        raise MemoryError(
+            "photometric Pass-1 budget refused: gauge bundle is missing "
+            "(origin=gauge_bundle); an absent bundle is never permission to "
+            "exceed B_plan"
+        )
+    envelope = getattr(gauge_bundle, "envelope", None)
+    if envelope is None:
+        raise MemoryError(
+            "photometric Pass-1 budget refused: gauge bundle envelope is "
+            "missing (origin=gauge_bundle.envelope); an absent envelope is "
+            "never permission to exceed B_plan"
+        )
+    envelope_cap = _require_cap(
+        getattr(envelope, "budget_bytes", None),
+        "gauge_bundle.envelope.budget_bytes",
+        "gauge_bundle.envelope.budget_bytes",
+    )
+    return int(min(available_cap, plan_cap, envelope_cap))
+
+
+def _bind_plan_science_config(science_config, plan):
+    """Install the validated plan into the science config (sky_mean + rp check)."""
+    from .core.zegrid import photometric_plan as zpplan
+
+    base = science_config
+    rp = getattr(science_config, "relative_photometry", None)
+    if rp:
+        rp_sha = _photometric_plan_rp_sha(science_config)
+        rp_copy = dict(rp)
+        rp_copy["sha256"] = rp_sha
+        base = replace(science_config, relative_photometry=rp_copy)
+    return zpplan.build_plan_science_config(base, plan)
+
+
 def _r55_digest_tree(value, label: str = "value"):
     """Deterministic, JSON-safe digest tree (arrays are hashed, not inlined)."""
     import numpy as np
@@ -25698,6 +25847,55 @@ def _run_single(
     # re-arm below ONLY when THIS run actually carries an opt-in plan — an OFF
     # run can never inherit stale factors (bit-for-bit homogeneous path).
     _arm_relative_photometry_factors(None)
+    # ZM-550-M3a lot 2: strict opt-in photometric strategy dispatch (defensive
+    # re-validation for direct/internal callers; the product entry already
+    # validated and transported the strategy).
+    _photometric_strategy = _photometric_strategy_of(science_config)
+    if _photometric_strategy not in ("legacy",) + _PHOTOMETRIC_PLAN_STRATEGIES:
+        raise ValueError(
+            "ZeGrid photometric strategy must be one of 'legacy', "
+            f"'global_graph', 'hybrid_two_pass', got {_photometric_strategy!r}"
+        )
+    if _photometric_strategy != "legacy":
+        if str(getattr(science_config, "normalization", "sky_mean")) != "sky_mean":
+            raise ValueError(
+                "ZeGrid photometric strategy "
+                f"{_photometric_strategy!r} requires normalization='sky_mean'"
+            )
+        if str(getattr(science_config, "weighting", "noise_variance")) != "noise_variance":
+            raise ValueError(
+                "ZeGrid photometric strategy "
+                f"{_photometric_strategy!r} requires weighting='noise_variance'"
+            )
+        if gauge_import is not None:
+            raise ValueError(
+                "ZeGrid photometric strategy "
+                f"{_photometric_strategy!r} cannot be combined with gauge import"
+            )
+        if r37_diagnostic_capture or r40_seam_capture:
+            raise ValueError(
+                "ZeGrid photometric strategy "
+                f"{_photometric_strategy!r} cannot be combined with per_cell "
+                "diagnostic captures"
+            )
+        _requested_cell_mode = zphot.resolve_cell_gauge_mode(
+            getattr(science_config, "cell_gauge_mode", "global")
+        )
+        if _requested_cell_mode == zphot.CELL_GAUGE_MODE_PER_CELL:
+            raise ValueError(
+                "ZeGrid photometric strategy "
+                f"{_photometric_strategy!r} imposes cell_gauge_mode='global'; "
+                "explicit 'per_cell' is refused"
+            )
+        if _requested_cell_mode == zphot.CELL_GAUGE_MODE_AUTO:
+            _emit(
+                "ZeGrid: photometric strategy "
+                f"{_photometric_strategy} forces cell_gauge_mode=global "
+                "(auto never switches to per_cell under a plan)",
+                callback=progress_callback,
+            )
+        if str(getattr(science_config, "cell_gauge_mode", "global")) != "global":
+            science_config = replace(science_config, cell_gauge_mode="global")
     _gauge_import_option = gauge_import
     # ZM-WCS-REUSE-R7: coordinate reuse is the DEFAULT policy; the request is
     # ``None`` only when the env opt-out (or a malformed value) disabled it.
@@ -25871,6 +26069,11 @@ def _run_single(
     # only; never a scientific or historical-ETA input).
     _gauge_restore_verify_s = None
     _gauge_import_verify_s = None
+    # ZM-550-M3a lot 2: opt-in photometric plan (validated Pass-1 plan, its
+    # origin, and its per-run manifest/log diagnostics).
+    _photometric_plan = None
+    _photometric_plan_origin = None
+    _restored_photometric_plan = None
     # P3 contract gating: only an ACTIVE admitted path emits nominative
     # workloads, sparse bases and validated cell-ID commits. Non-ACTIVE paths
     # (legacy _run_cell_batch without a result consumer) explicitly disable P3
@@ -26006,6 +26209,31 @@ def _run_single(
                 f"finalized={bool(_resume_boot.finalized)}",
                 callback=progress_callback,
             )
+            # ZM-550-M3a lot 2: refuse ANY resume whose requested photometric
+            # strategy differs from the frozen identity strategy (both
+            # directions, legacy included) BEFORE any replay, finalized no-op
+            # included.
+            _frozen_strategy = _frozen_photometric_strategy(
+                _resume_boot.store.identity
+            )
+            if _photometric_strategy != _frozen_strategy:
+                _strategy_refusal = (
+                    "resume refused: requested photometric strategy "
+                    f"{_photometric_strategy!r} does not match the frozen "
+                    f"identity strategy {_frozen_strategy!r}; a run is never "
+                    "resumed across photometric strategies"
+                )
+                _resume_runtime["refusal"] = _strategy_refusal
+                try:
+                    _resume_boot.close()
+                except Exception:  # noqa: BLE001 - never mask the refusal
+                    pass
+                _emit(
+                    f"ZeGrid: resume REFUSED — {_strategy_refusal}",
+                    lvl="ERROR",
+                    callback=progress_callback,
+                )
+                raise zres.ResumeIncompatible(_strategy_refusal)
             # REWORK-1: restore the COMPLETE gauge and the frozen geometry from
             # their durable artifacts BEFORE descriptors/layout/gauge work. A
             # missing or mismatched artifact is an explicit refusal. There is
@@ -26017,6 +26245,22 @@ def _run_single(
                     0.0, time.monotonic() - _restore_t0
                 )
                 _resume_geometry = _resume_boot.restore_geometry()
+                if _is_photometric_plan_strategy(_photometric_strategy):
+                    # Restore + cross-check the durable plan (identity section,
+                    # frame ids, derived gauge == verified gauge). Missing /
+                    # corrupt / mismatch raise an explicit ResumeIncompatible;
+                    # nothing is reconstructed or overwritten.
+                    from .core.zegrid import photometric_runtime as zpr
+
+                    _restored_photometric_plan = (
+                        zpr.restore_run_photometric_plan(
+                            _resume_boot.run_root,
+                            identity=_resume_boot.store.identity,
+                            strategy=_photometric_strategy,
+                            gauge=_resume_gauge[0],
+                            frame_ids=list(_resume_gauge[1]),
+                        )
+                    )
                 # restore_gauge() verified the artifact identity, self-digest
                 # and gauge_sha256 before returning. Only THAT object may
                 # suppress the compute phase.
@@ -26028,6 +26272,10 @@ def _run_single(
                 _resume_runtime["refusal"] = (
                     f"{type(_artifact_exc).__name__}: {_artifact_exc}"
                 )
+                try:
+                    _resume_boot.close()
+                except Exception:  # noqa: BLE001 - never mask the refusal
+                    pass
                 _emit(
                     "ZeGrid: resume REFUSED — frozen gauge/geometry artifact "
                     f"unusable: {_artifact_exc}. No re-derivation, no repair.",
@@ -28534,7 +28782,13 @@ def _run_single(
     # BEFORE the cache root and the layout (see the early verification above);
     # this block only keeps the historical compute log line for non-imported
     # gauges.
-    if _gauge_import_provenance is None:
+    if _is_photometric_plan_strategy(_photometric_strategy):
+        _emit(
+            "ZeGrid: computing Pass-1 photometric plan (bounded FITS/WCS "
+            f"provider, strategy={_photometric_strategy}, workers={workers})",
+            callback=progress_callback,
+        )
+    elif _gauge_import_provenance is None:
         _emit(
             f"ZeGrid: computing global photometric gauge (full-canvas, frame-major, workers={workers})",
             callback=progress_callback,
@@ -28611,11 +28865,62 @@ def _run_single(
             if _restored_reference is not None
             else global_frame_ids[int(global_gauge.reference_index)]
         )
+        _restored_plan_block = None
+        if _is_photometric_plan_strategy(_photometric_strategy):
+            if _restored_photometric_plan is None:
+                raise RuntimeError(
+                    "ZeGrid: photometric plan strategy "
+                    f"{_photometric_strategy!r} requires a restored validated "
+                    "plan; none was restored"
+                )
+            from .core.zegrid import photometric_plan as _zpplan
+
+            _photometric_plan = _restored_photometric_plan
+            _photometric_plan_origin = "restored"
+            science_config = _bind_plan_science_config(
+                science_config, _photometric_plan
+            )
+            _plan_sec = _zpplan.plan_identity_section(_photometric_plan)
+            _restored_plan_block = {
+                "strategy": _photometric_plan.strategy,
+                "plan_sha256": _plan_sec["plan_sha256"],
+                "origin": "restored",
+                "pass1_executed": False,
+                "pass1_duration_s": None,
+                "component_policy": "refuse",
+                "admitted_entries": sum(
+                    1
+                    for e in _photometric_plan.entries
+                    if e.admission_status == "admitted"
+                ),
+                "excluded_entries": sum(
+                    1
+                    for e in _photometric_plan.entries
+                    if e.admission_status != "admitted"
+                ),
+                "gauge_exclusions": int(len(global_gauge.exclusions)),
+            }
+            _emit(
+                "ZeGrid: photometric plan RESTORED — strategy="
+                f"{_photometric_plan.strategy} plan_sha256="
+                f"{_plan_sec['plan_sha256']} origin=restored "
+                f"pass1_duration_s=none admitted="
+                f"{_restored_plan_block['admitted_entries']} excluded="
+                f"{_restored_plan_block['excluded_entries']} "
+                f"gauge_exclusions={len(global_gauge.exclusions)} "
+                "reference="
+                f"{global_reference_frame_id!r}",
+                callback=progress_callback,
+            )
         gauge_diagnostics = {
             "source": (
-                "imported_gauge_artifact"
-                if _gauge_import_provenance is not None
-                else "restored_gauge_artifact"
+                "photometric_plan_restored"
+                if _restored_plan_block is not None
+                else (
+                    "imported_gauge_artifact"
+                    if _gauge_import_provenance is not None
+                    else "restored_gauge_artifact"
+                )
             ),
             "compute_global_gauge_executed": False,
             "frame_count": int(len(global_frame_ids)),
@@ -28623,6 +28928,10 @@ def _run_single(
             "reference_frame_id": str(global_reference_frame_id),
             "exclusions": int(len(global_gauge.exclusions)),
         }
+        if _restored_plan_block is not None:
+            gauge_diagnostics["photometric_plan"] = dict(
+                _restored_plan_block
+            )
         if _gauge_import_provenance is not None:
             gauge_diagnostics["import"] = dict(_gauge_import_provenance)
         _gauge_rep.end(throughput=0.0)
@@ -28761,37 +29070,139 @@ def _run_single(
                         )
                     except Exception:
                         _gauge_pairs_budget = 0
-                    global_gauge, global_frame_ids = zphot.compute_global_gauge(
-                        descs, canvas, _gauge_decode, science_config, gauge_cache_dir, workers=workers,
-                        counts_workers=_gauge_counts_workers,
-                        pairs_plan=_gauge_pairs_plan,
-                        pairs_budget_bytes=(
-                            None if _gauge_pairs_budget <= 0
-                            else _gauge_pairs_budget
-                        ),
-                        # ZM-ZEGRID-MIXED-SCALES: the gauge must weigh the SAME
-                        # normalized frames the stack will use (weights 1/sigma**2
-                        # measured on normalized data; never a mix). ``None``
-                        # keeps the historical gauge byte for byte.
-                        relative_photometry=(
-                            _relphot_plan.factors
-                            if _relphot_plan is not None else None
-                        ),
-                        progress_callback=_gauge_progress,
-                        emit=_emit_live,
-                        diagnostics=gauge_diagnostics,
-                        # ZM-WCS-REUSE-R6: the explicit experimental opt-in
-                        # (None => historical path byte for byte).
-                        coord_reuse=_coord_reuse_request,
-                        # ZM-PHOTO-2B (M2, experimental): pass the VERIFIED device
-                        # authority of this run. ``None`` keeps the CPU path.
-                        gpu_photometry=_gpu_photometry_authority(gpu_context),
-                        # ZM-PHOTO-WCS-P0: PASSIVE DEBUG diagnostic via the
-                        # EXISTING deep-telemetry route (GUI logging DEBUG, or
-                        # the documented expert env switch). INFO/OFF runs pass
-                        # False and pay no clock/hash.
-                        wcs_profile=_deep_active,
-                    )
+                    if _is_photometric_plan_strategy(_photometric_strategy):
+                        # ZM-550-M3a lot 2: Pass-1 plan construction via the
+                        # bounded FITS/WCS provider (never compute_global_gauge).
+                        # Budget = real available RAM at the phase, capped by
+                        # B_plan AND the admitted bundle envelope. Provider RAM
+                        # refusals propagate (never bypassed).
+                        from .core.zegrid import photometric_provider as _zpp
+                        from .core.zegrid import photometric_plan as _zpplan
+
+                        # Fail-closed budget: available RAM read at the last
+                        # moment, capped by B_plan AND the admitted envelope;
+                        # zero/missing/error caps raise BEFORE the provider.
+                        _plan_budget_effectif = _photometric_pass1_budget_bytes(
+                            plan_budget_bytes=int(plan_budget_bytes),
+                            gauge_bundle=_gauge_credit_bundle,
+                        )
+                        _plan_rp_sha = _photometric_plan_rp_sha(
+                            science_config
+                        )
+                        _plan_t0 = time.monotonic()
+                        _fresh_plan = _zpp.build_fits_photometric_plan(
+                            descs,
+                            canvas,
+                            _gauge_decode,
+                            strategy=_photometric_strategy,
+                            ram_budget_bytes=_plan_budget_effectif,
+                            cache_bytes=0,
+                            relative_photometry_sha256=_plan_rp_sha,
+                        )
+                        _plan_pass1_s = max(
+                            0.0, time.monotonic() - _plan_t0
+                        )
+                        _fixed, _plan_ids = _zpplan.plan_to_fixed_normalization(
+                            _fresh_plan
+                        )
+                        _descs_ids = tuple(
+                            str(d.frame_id.logical_path) for d in descs
+                        )
+                        if tuple(str(v) for v in _plan_ids) != _descs_ids:
+                            raise RuntimeError(
+                                "ZeGrid photometric plan frame order/IDs do not "
+                                "match the descriptor order; refusing the plan"
+                            )
+                        # The gauge artifact schema stores frame_ids separately;
+                        # keep the gauge object rebuildable by restore_gauge().
+                        global_gauge = replace(_fixed, frame_ids=None)
+                        global_frame_ids = list(_plan_ids)
+                        _photometric_plan = _fresh_plan
+                        _photometric_plan_origin = "computed"
+                        science_config = _bind_plan_science_config(
+                            science_config, _photometric_plan
+                        )
+                        _plan_section = _zpplan.plan_identity_section(
+                            _photometric_plan
+                        )
+                        _plan_admitted = sum(
+                            1
+                            for e in _photometric_plan.entries
+                            if e.admission_status == "admitted"
+                        )
+                        _plan_excluded = len(_photometric_plan.entries) - _plan_admitted
+                        gauge_diagnostics = {
+                            "source": "photometric_plan_computed",
+                            "compute_global_gauge_executed": False,
+                            "frame_count": int(len(global_frame_ids)),
+                            "reference_index": int(global_gauge.reference_index),
+                            "reference_frame_id": str(
+                                global_frame_ids[
+                                    int(global_gauge.reference_index)
+                                ]
+                            ),
+                            "exclusions": int(len(global_gauge.exclusions)),
+                            "photometric_plan": {
+                                "strategy": _photometric_plan.strategy,
+                                "plan_sha256": _plan_section["plan_sha256"],
+                                "origin": "computed",
+                                "pass1_executed": True,
+                                "pass1_duration_s": float(_plan_pass1_s),
+                                "component_policy": "refuse",
+                                "admitted_entries": int(_plan_admitted),
+                                "excluded_entries": int(_plan_excluded),
+                                "gauge_exclusions": int(
+                                    len(global_gauge.exclusions)
+                                ),
+                                "budget_effectif_bytes": int(
+                                    _plan_budget_effectif
+                                ),
+                            },
+                        }
+                        _emit(
+                            "ZeGrid: photometric plan COMPUTED — strategy="
+                            f"{_photometric_plan.strategy} plan_sha256="
+                            f"{_plan_section['plan_sha256']} origin=computed "
+                            f"pass1_duration_s={_plan_pass1_s:.6f} "
+                            f"admitted={_plan_admitted} excluded={_plan_excluded} "
+                            f"gauge_exclusions={len(global_gauge.exclusions)} "
+                            f"budget_effectif={_plan_budget_effectif} B "
+                            "reference="
+                            f"{global_frame_ids[int(global_gauge.reference_index)]!r}",
+                            callback=progress_callback,
+                        )
+                    else:
+                        global_gauge, global_frame_ids = zphot.compute_global_gauge(
+                            descs, canvas, _gauge_decode, science_config, gauge_cache_dir, workers=workers,
+                            counts_workers=_gauge_counts_workers,
+                            pairs_plan=_gauge_pairs_plan,
+                            pairs_budget_bytes=(
+                                None if _gauge_pairs_budget <= 0
+                                else _gauge_pairs_budget
+                            ),
+                            # ZM-ZEGRID-MIXED-SCALES: the gauge must weigh the SAME
+                            # normalized frames the stack will use (weights 1/sigma**2
+                            # measured on normalized data; never a mix). ``None``
+                            # keeps the historical gauge byte for byte.
+                            relative_photometry=(
+                                _relphot_plan.factors
+                                if _relphot_plan is not None else None
+                            ),
+                            progress_callback=_gauge_progress,
+                            emit=_emit_live,
+                            diagnostics=gauge_diagnostics,
+                            # ZM-WCS-REUSE-R6: the explicit experimental opt-in
+                            # (None => historical path byte for byte).
+                            coord_reuse=_coord_reuse_request,
+                            # ZM-PHOTO-2B (M2, experimental): pass the VERIFIED device
+                            # authority of this run. ``None`` keeps the CPU path.
+                            gpu_photometry=_gpu_photometry_authority(gpu_context),
+                            # ZM-PHOTO-WCS-P0: PASSIVE DEBUG diagnostic via the
+                            # EXISTING deep-telemetry route (GUI logging DEBUG, or
+                            # the documented expert env switch). INFO/OFF runs pass
+                            # False and pay no clock/hash.
+                            wcs_profile=_deep_active,
+                        )
                 except Exception as _gauge_exc:
                     _quarantine_payload_failure(
                         _gauge_exc, input_folder, progress_callback, phase="gauge"
@@ -29637,6 +30048,7 @@ def _run_single(
             getattr(science_config, "cell_gauge_mode", None)
         )
         == zphot.CELL_GAUGE_MODE_GLOBAL
+        and not _is_photometric_plan_strategy(_photometric_strategy)
     ):
         try:
             _refuse_unusable_global_gauge_cells(
@@ -37788,6 +38200,17 @@ def _run_single(
                     frame_ids=[str(v) for v in global_frame_ids],
                     reference_frame_id=global_reference_frame_id,
                 )
+                if (
+                    _photometric_plan is not None
+                    and _photometric_plan_origin == "computed"
+                ):
+                    from .core.zegrid import photometric_runtime as zpr
+
+                    zpr.write_run_photometric_plan(
+                        _store.root,
+                        _photometric_plan,
+                        identity=_store_identity,
+                    )
                 zart.write_geometry_artifact(
                     _store.root,
                     run_id=str(_store.run_id),
@@ -37840,6 +38263,26 @@ def _run_single(
                 f"{bool((_store.report().get('lock_info') or {}).get('orphan_recovered'))}",
                 callback=progress_callback,
             )
+    # ZM-550-M3a lot 2: a non-durable opt-in run still makes its validated plan
+    # accessible in the RESULTS directory (never in the inputs).
+    if (
+        _photometric_plan is not None
+        and _photometric_plan_origin == "computed"
+        and _store_state.get("store") is None
+    ):
+        from .core.zegrid import photometric_runtime as zpr
+
+        zpr.write_run_photometric_plan(
+            output_dir,
+            _photometric_plan,
+            identity=None,
+        )
+        _emit(
+            "ZeGrid: photometric plan persisted to the run results directory "
+            f"({output_dir / zpr.PHOTOMETRIC_PLAN_FILENAME}) — no durable "
+            "store was configured",
+            callback=progress_callback,
+        )
     # ZM-ZEGRID-INSTRUMENTED-BETA (T1): bind the DURABLE run id into the deep
     # observer once the durable store/registry exists. The durable identity is
     # the store's ``run_id`` (``zegrid-<iso>-single-<id>``, persisted in
@@ -41422,9 +41865,35 @@ def _write_outputs(
             getattr(science_config, "cell_gauge_mode", "global")
         )
 
+    # ZM-550-M3a lot 2: explicit non-legacy photometric plan block (absent for
+    # legacy runs, keeping their manifest byte-identical).
+    _photometric_manifest_block = None
+    if _is_photometric_plan_strategy(
+        _photometric_strategy_of(science_config)
+    ):
+        _plan_identity = getattr(science_config, "photometric_plan", None)
+        _plan_diag = (gauge_diagnostics or {}).get("photometric_plan") or {}
+        _photometric_manifest_block = dict(_plan_identity or {})
+        _photometric_manifest_block.update(
+            {
+                "origin": _plan_diag.get("origin"),
+                "pass1_executed": _plan_diag.get("pass1_executed"),
+                "pass1_duration_s": _plan_diag.get("pass1_duration_s"),
+                "component_policy": _plan_diag.get("component_policy"),
+                "admitted_entries": _plan_diag.get("admitted_entries"),
+                "excluded_entries": _plan_diag.get("excluded_entries"),
+                "gauge_exclusions": _plan_diag.get("gauge_exclusions"),
+            }
+        )
+
     manifest = {
         "schema": "zemosaic-zegrid-r7-manifest-v1",
         "engine": "zegrid",
+        **(
+            {"photometric_plan": _photometric_manifest_block}
+            if _photometric_manifest_block is not None
+            else {}
+        ),
         "normalization": science_config.normalization,
         "normalization_default": DEFAULT_NORMALIZATION,
         "canvas": {"width": canvas.width, "height": canvas.height,
@@ -42044,15 +42513,23 @@ def run_zegrid_mode(
     # explicit invalid value is a loud refusal (never coerced); absent keys keep
     # the historical defaults exactly.
     _validated_run_policy = zconf.validate_zegrid_run_policy(zconfig)
-    # ZM-550-M1: Pass-1 photometric solvers (global_graph / hybrid_two_pass)
-    # are OUT OF SCOPE for M1. Fail closed before any work: any non-legacy
-    # strategy is a hard refusal pointing at the predetermined plan path.
-    if _validated_run_policy.get("zegrid_photometric_strategy", "legacy") != "legacy":
-        raise NotImplementedError(
-            f"ZeGrid photometric strategy "
-            f"{_validated_run_policy['zegrid_photometric_strategy']!r} "
-            "Pass-1 solver is not implemented yet in 5.5.0 M1; keep 'legacy' or use "
-            "zemosaic.core.zegrid.photometric_plan for predetermined plan consumption."
+    # ZM-550-M3a lot 2: dispatch the validated photometric strategy. ``legacy``
+    # keeps the historical execution/logs/identity untouched; the two opt-in
+    # plan strategies are handled by the dedicated Pass-1/Pass-2 plan branch.
+    _photometric_strategy = _validated_run_policy.get(
+        "zegrid_photometric_strategy", "legacy"
+    )
+    if _photometric_strategy not in ("legacy",) + _PHOTOMETRIC_PLAN_STRATEGIES:
+        raise ValueError(
+            "ZeGrid photometric strategy must be one of 'legacy', "
+            f"'global_graph', 'hybrid_two_pass', got {_photometric_strategy!r}"
+        )
+    if _photometric_strategy != "legacy":
+        _emit(
+            "ZeGrid: photometric strategy OPT-IN = "
+            f"{_photometric_strategy} (predetermined Pass-1/Pass-2 plan path; "
+            "'legacy' pipeline is not used)",
+            callback=progress_callback,
         )
     # ZM-ZEGRID-RESILIENT-RUN-RESUME-M4: resolve the launch-time resume policy
     # ONCE, strictly. "never" is the safe default; "auto" resumes a compatible
@@ -42227,6 +42704,50 @@ def run_zegrid_mode(
             if _candidate.is_dir():
                 _bgd.invalidate_capture_target(_candidate)
 
+    # ZM-550-M3a lot 2: explicit opt-in combination policy (never a silent
+    # fallback). The plan path requires sky_mean + noise_variance and refuses
+    # external gauge import and per-Cell/R37/R40 correction paths.
+    if _photometric_strategy != "legacy":
+        _optin_norm = _resolve_normalization(stack_norm_method)
+        if _optin_norm != "sky_mean":
+            raise ValueError(
+                "ZeGrid photometric strategy "
+                f"{_photometric_strategy!r} requires normalization='sky_mean' "
+                f"(got {_optin_norm!r})"
+            )
+        _optin_default_science = ExecutorConfig().science_config()
+        if str(_optin_default_science.weighting) != "noise_variance":
+            raise ValueError(
+                "ZeGrid photometric strategy "
+                f"{_photometric_strategy!r} requires weighting='noise_variance' "
+                f"(got {_optin_default_science.weighting!r})"
+            )
+        _optin_weight_token = str(stack_weight_method or "").strip().lower()
+        if _optin_weight_token not in ("", "noise_variance"):
+            raise ValueError(
+                "ZeGrid photometric strategy "
+                f"{_photometric_strategy!r} requires weighting='noise_variance' "
+                f"(got stack_weight_method={stack_weight_method!r})"
+            )
+        if _gauge_import_option is not None:
+            raise ValueError(
+                "ZeGrid photometric strategy "
+                f"{_photometric_strategy!r} cannot be combined with an external "
+                "gauge import; the plan owns its own global gauge"
+            )
+        if r37_diagnostic_capture:
+            raise ValueError(
+                "ZeGrid photometric strategy "
+                f"{_photometric_strategy!r} cannot be combined with per_cell "
+                "R37 diagnostic capture"
+            )
+        if r40_seam_capture:
+            raise ValueError(
+                "ZeGrid photometric strategy "
+                f"{_photometric_strategy!r} cannot be combined with per_cell "
+                "R40 seam capture"
+            )
+
     # ZM-ZEGRID-R22: resolve ONE canonical GPU preference and decide the backend
     # HONESTLY (requested -> available -> effective). ``use_gpu`` is now honoured
     # (never silently dropped); an unavailable/undersized GPU degrades loudly to
@@ -42400,7 +42921,30 @@ def run_zegrid_mode(
     except ValueError as exc:
         _emit(f"ZeGrid: {exc}", lvl="ERROR", callback=progress_callback)
         raise
-    if resolved_cell_gauge_mode == zphot.CELL_GAUGE_MODE_PER_CELL:
+    if _photometric_strategy != "legacy":
+        if resolved_cell_gauge_mode == zphot.CELL_GAUGE_MODE_PER_CELL:
+            raise ValueError(
+                "ZeGrid photometric strategy "
+                f"{_photometric_strategy!r} imposes cell_gauge_mode='global' "
+                "with disjoint owner cores; explicit 'per_cell' is refused "
+                "(no silent override, no per-cell correction)"
+            )
+        if resolved_cell_gauge_mode == zphot.CELL_GAUGE_MODE_AUTO:
+            _emit(
+                "ZeGrid: cell_gauge_mode=auto requested — photometric strategy "
+                f"{_photometric_strategy} explicitly forces cell_gauge_mode="
+                "'global' (plan cells use disjoint owner cores; never an "
+                "automatic per_cell switch)",
+                callback=progress_callback,
+            )
+        else:
+            _emit(
+                "ZeGrid: cell_gauge_mode=global — imposed by photometric "
+                f"strategy {_photometric_strategy} (disjoint owner cores, "
+                "no inter-cell feather/offset)",
+                callback=progress_callback,
+            )
+    elif resolved_cell_gauge_mode == zphot.CELL_GAUGE_MODE_PER_CELL:
         _emit(
             "ZeGrid: cell_gauge_mode=per_cell (explicit) — normal per-cell mode: "
             "every Cell self-anchors on its own greatest-support frame via the "
@@ -42453,11 +42997,18 @@ def run_zegrid_mode(
             "'auto'."
         )
 
+    _effective_cell_gauge_mode = resolved_cell_gauge_mode
+    if _photometric_strategy != "legacy":
+        # ZM-550-M3a lot 2: the plan path imposes global cells (disjoint owner
+        # cores), including an explicit 'auto' request; explicit 'per_cell' was
+        # refused above. The strategy travels in the science config.
+        _effective_cell_gauge_mode = "global"
     science_config = replace(
         ExecutorConfig().science_config(),
         normalization=_resolve_normalization(stack_norm_method),
         backend=("gpu" if gpu_effective else "cpu"),
-        cell_gauge_mode=resolved_cell_gauge_mode,
+        cell_gauge_mode=_effective_cell_gauge_mode,
+        photometric_strategy=_photometric_strategy,
         **rej_overrides,
     )
     _emit(

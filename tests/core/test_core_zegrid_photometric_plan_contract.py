@@ -250,14 +250,16 @@ def test_config_photometric_strategy_policy(tmp_path):
         with pytest.raises(ValueError):
             zconf.validate_zegrid_run_policy({"zegrid_photometric_strategy": bad})
 
-    # Fail-closed: run_zegrid_mode refuses a non-legacy strategy before work.
-    inp = tmp_path / "zz_inp"; inp.mkdir()
-    out = tmp_path / "zz_out"
-    with pytest.raises(NotImplementedError):
-        zz.run_zegrid_mode(
-            str(inp), str(out),
-            zconfig=SimpleNamespace(zegrid_photometric_strategy="hybrid_two_pass"),
-        )
+    # M3a: both opt-in strategies reach input validation, but neither can
+    # construct a photometric plan from an empty FITS directory.
+    inp = tmp_path / "zz_inp"
+    inp.mkdir()
+    for strategy in ("global_graph", "hybrid_two_pass"):
+        with pytest.raises(RuntimeError, match="no eligible FITS frame found"):
+            zz.run_zegrid_mode(
+                str(inp), str(tmp_path / strategy),
+                zconfig=SimpleNamespace(zegrid_photometric_strategy=strategy),
+            )
 
 
 # ---------------------------------------------------------------------------

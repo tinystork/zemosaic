@@ -1296,7 +1296,7 @@ def subset_fixed_normalization(
     cell_frame_ids,
     *,
     require_identity_reference: bool = True,
-) -> "FixedNormalization": 
+) -> "FixedNormalization":
     """Subset a global gauge to a Cell's frame list (in the Cell's order).
 
     ``global_frame_ids`` is the frame order ``fixed`` covers (length ``N``);
