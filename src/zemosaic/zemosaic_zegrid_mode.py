@@ -24411,6 +24411,36 @@ def _r55_science_config_vars(science_config) -> dict:
 
 
 _PHOTOMETRIC_PLAN_STRATEGIES = ("global_graph", "hybrid_two_pass")
+# ZM-550-PS-FLAG: temporary process-scoped override, read on EVERY invocation
+# (never cached at import). Absent/blank keeps the persisted config value.
+_PHOTOMETRIC_STRATEGY_ENV = "ZEMOSAIC_ZEGRID_PHOTOMETRIC_STRATEGY"
+
+
+def _resolve_photometric_strategy_env(config_strategy: str) -> tuple[str, bool]:
+    """Resolve the effective photometric strategy from the temporary env var.
+
+    Reads ``os.environ`` on EVERY invocation so a ZeMosaic launched from a
+    PowerShell that set ``$env:ZEMOSAIC_ZEGRID_PHOTOMETRIC_STRATEGY`` gets the
+    override without touching any persisted setting. Returns ``(token, True)``
+    when the variable is non-blank, and ``(config_strategy, False)`` when it is
+    absent, empty or whitespace-only. A non-blank value is normalised/validated
+    through the shared run-policy validator (same case/space normalisation, no
+    silent fallback); an invalid value raises ``ValueError`` naming the variable
+    and the accepted values. Never mutates ``os.environ`` or the config.
+    """
+    raw = os.environ.get(_PHOTOMETRIC_STRATEGY_ENV)
+    if raw is None or not str(raw).strip():
+        return config_strategy, False
+    try:
+        token = zconf.validate_zegrid_run_policy(
+            {"zegrid_photometric_strategy": raw}
+        )["zegrid_photometric_strategy"]
+    except ValueError as exc:
+        raise ValueError(
+            f"{_PHOTOMETRIC_STRATEGY_ENV} must be one of "
+            f"{('legacy',) + _PHOTOMETRIC_PLAN_STRATEGIES}, got {raw!r}"
+        ) from exc
+    return token, True
 
 
 def _photometric_strategy_of(science_config) -> str:
@@ -42519,10 +42549,24 @@ def run_zegrid_mode(
     _photometric_strategy = _validated_run_policy.get(
         "zegrid_photometric_strategy", "legacy"
     )
+    # ZM-550-PS-FLAG: temporary process-scoped env override, resolved AFTER the
+    # strict zconfig validation above (a bad config is never masked). The env
+    # source is deliberately NOT part of the run identity: the effective token
+    # alone drives the plan, the resume compatibility checks and the science.
+    _photometric_strategy, _photometric_strategy_from_env = (
+        _resolve_photometric_strategy_env(_photometric_strategy)
+    )
     if _photometric_strategy not in ("legacy",) + _PHOTOMETRIC_PLAN_STRATEGIES:
         raise ValueError(
             "ZeGrid photometric strategy must be one of 'legacy', "
             f"'global_graph', 'hybrid_two_pass', got {_photometric_strategy!r}"
+        )
+    if _photometric_strategy_from_env:
+        _emit(
+            "ZeGrid: photometric strategy OVERRIDE from environment variable "
+            f"{_PHOTOMETRIC_STRATEGY_ENV} = {_photometric_strategy} "
+            "(temporary process-scoped value; persisted config untouched)",
+            callback=progress_callback,
         )
     if _photometric_strategy != "legacy":
         _emit(
