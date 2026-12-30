@@ -24553,13 +24553,18 @@ def _photometric_pass1_budget_bytes(*, plan_budget_bytes, gauge_bundle) -> int:
     return int(min(available_cap, plan_cap, envelope_cap))
 
 
-def _pass1_pair_cpu_slots() -> int:
-    """Accessible CPU slots for the opt-in Pass-1 pair pool, bounded 1..2.
+def _pass1_accessible_cpu_slots() -> int:
+    """Accessible CPU slots for the opt-in Pass-1 pair pool (uncapped count).
 
     Combines ``os.cpu_count()`` with the length of
     ``psutil.Process().cpu_affinity()`` when that psutil API is present (the
     smallest known value wins). An unknown CPU count or any probe error fails
     safe to a single slot.
+
+    This RAW count is consumed only by the validated M3d7 projection-reuse
+    request (``legacy_worker_limit``/``cpu_slots`` of the cached path). The
+    direct pair path keeps its historical ``min(2, ...)`` cap through
+    :func:`_pass1_pair_cpu_slots`.
     """
     try:
         cpu_count = os.cpu_count()
@@ -24585,7 +24590,95 @@ def _pass1_pair_cpu_slots() -> int:
             candidates.append(len(affinity))
         except Exception:
             return 1
-    return max(1, min(2, min(candidates)))
+    return max(1, min(candidates))
+
+
+def _pass1_pair_cpu_slots() -> int:
+    """Accessible CPU slots for the direct Pass-1 pair pool, bounded 1..2.
+
+    Historical direct-path cap: the direct/fallback request never advertises
+    more than two workers. The raw probe lives in
+    :func:`_pass1_accessible_cpu_slots` (used by the validated projection
+    reuse request only).
+    """
+    return min(2, _pass1_accessible_cpu_slots())
+
+
+#: Validated M3d7 projection-reuse disk-budget arithmetic (explicit constants,
+#: no new CPU/RAM planner): reserve at least 1 GiB or half the free space and
+#: never stage more than 64 GiB.
+_PASS1_REUSE_GIB = 1024 ** 3
+_PASS1_REUSE_RESERVE_MIN_BYTES = 1 * _PASS1_REUSE_GIB
+_PASS1_REUSE_MAX_BYTES = 64 * _PASS1_REUSE_GIB
+
+
+def _pass1_effective_pair_workers(workers, gauge_pairs_plan) -> int:
+    """Effective Pass-1 pair worker count for a fresh D2/D2bis plan.
+
+    Starts from the effective gauge workers (already limited by the selected
+    bundle Legacy and the credit reductions) and returns a nonnegative count.
+    An ENABLED gauge pairs plan may only shrink that count (never grow it):
+    its positive ``workers`` is a ceiling, and an enabled plan whose worker
+    count is missing/invalid/no-positive means no parallel execution (0).
+    A disabled or absent plan leaves the effective workers unchanged.
+    """
+    effective = max(0, int(workers))
+    if isinstance(gauge_pairs_plan, dict) and bool(
+        gauge_pairs_plan.get("enabled")
+    ):
+        plan_workers = gauge_pairs_plan.get("workers")
+        if (
+            isinstance(plan_workers, bool)
+            or not isinstance(plan_workers, int)
+            or plan_workers <= 0
+        ):
+            return 0
+        effective = min(effective, int(plan_workers))
+    return effective
+
+
+def _pass1_projection_reuse_request(cache_root, worker_limit, on_status):
+    """Build the validated M3d7 projection-reuse request for a fresh plan.
+
+    The store root is the EXISTING ZeGrid scratch ``cache_root`` directory
+    (never ``/tmp``, never a raw input/output folder). The disk budget derives
+    from ``shutil.disk_usage(cache_root).free``:
+
+    * ``reserve = max(1 GiB, free // 2)`` spare bytes kept free;
+    * ``max_bytes = min(64 GiB, free - reserve)`` hard staging budget.
+
+    Returns ``(request_or_None, reason_or_None)``. When the path is invalid,
+    the OS probe fails or no positive budget is available, the request is
+    ``None`` with a safe fixed reason code (never a path or exception text).
+    The driver never creates or removes any directory here: the provider
+    decides space admission/stage fallback and the direct request stays
+    available. Only OS probe failures are caught.
+    """
+    if not isinstance(cache_root, (str, os.PathLike)):
+        return None, "invalid_cache_root"
+    root = os.fspath(cache_root)
+    if not isinstance(root, str) or not root:
+        return None, "invalid_cache_root"
+    try:
+        if not os.path.isdir(root):
+            return None, "invalid_cache_root"
+        free = int(shutil.disk_usage(root).free)
+    except OSError:
+        return None, "disk_probe_failed"
+    reserve = max(_PASS1_REUSE_RESERVE_MIN_BYTES, free // 2)
+    max_bytes = min(_PASS1_REUSE_MAX_BYTES, free - reserve)
+    if max_bytes <= 0:
+        return None, "insufficient_budget"
+    from .core.zegrid import photometric_provider as _zpp
+
+    request = _zpp.ProjectionReuseRequest(
+        root=root,
+        max_bytes=max_bytes,
+        reserve_bytes=reserve,
+        legacy_worker_limit=max(1, int(worker_limit)),
+        on_status=on_status,
+    )
+    return request, None
 
 
 def _bind_plan_science_config(science_config, plan):
@@ -29223,18 +29316,97 @@ def _run_single(
                         # ZM-550-M3d4c: local Step-C pair-pool wiring for the
                         # already opt-in D2/D2 bis fresh plan construction only.
                         # Lazy import at this single driver site; the request
-                        # carries the EFFECTIVE gauge workers (bounded 0..2),
-                        # accessible CPU slots and the live RAM probe callable
-                        # (never a cached value). Admission/runtime decide and
-                        # any refusal/error propagates via existing paths.
+                        # carries the EFFECTIVE gauge workers, accessible CPU
+                        # slots (uncapped for the validated projection-reuse
+                        # path, min(2, ...) for the direct fallback) and the
+                        # live RAM probe callable (never a cached value).
+                        # Admission/runtime decide and any refusal/error
+                        # propagates via existing paths.
                         from .core.zegrid.photometric_pair_runtime import (
                             PairPoolRequest as _PairPoolRequest,
                         )
 
-                        _pair_requested_workers = min(
-                            2, max(0, int(workers))
+                        # ZM-550-M3d7i: the accepted M3d7 projection-reuse
+                        # request is activated automatically HERE (the single
+                        # fresh D2/D2bis plan call; legacy and loaded plans
+                        # never reach this site). Requested workers follow the
+                        # EFFECTIVE gauge workers already limited by the
+                        # selected bundle Legacy and the credit reductions; an
+                        # enabled gauge pairs plan may only shrink, never grow,
+                        # that number. Zero/invalid means no parallel.
+                        _reuse_requested_workers = (
+                            _pass1_effective_pair_workers(
+                                workers, _gauge_pairs_plan
+                            )
                         )
-                        _pair_cpu_slots = _pass1_pair_cpu_slots()
+
+                        def _pass1_reuse_on_status(_status):
+                            # Bounded, path-free status line (counters only).
+                            try:
+                                _phase = str(_status.get("phase", "unknown"))
+                                _cache_ready = (
+                                    1 if _status.get("cache_ready") else 0
+                                )
+                                _fallback = _status.get("fallback_reason")
+                                _fallback_code = (
+                                    "none"
+                                    if _fallback is None
+                                    else str(_fallback)
+                                )
+                                _reuse_line = (
+                                    "ZeGrid: Pass-1 projection reuse "
+                                    f"phase={_phase} "
+                                    f"cache_ready={_cache_ready} "
+                                    f"fallback={_fallback_code} "
+                                    "direct_reads="
+                                    f"{int(_status.get('direct_reads', 0))} "
+                                    "cache_hits="
+                                    f"{int(_status.get('cache_hits', 0))} "
+                                    "staged_bytes="
+                                    f"{int(_status.get('staged_bytes', 0))} "
+                                    "required_bytes="
+                                    f"{int(_status.get('required_bytes', 0))}"
+                                )
+                                if len(_reuse_line) > 320:
+                                    _reuse_line = (
+                                        _reuse_line[:317] + "..."
+                                    )
+                                _pass1_emit_summary(_reuse_line)
+                            except Exception:
+                                pass
+
+                        (
+                            _projection_reuse,
+                            _projection_reuse_bypass,
+                        ) = _pass1_projection_reuse_request(
+                            cache_root,
+                            _reuse_requested_workers,
+                            _pass1_reuse_on_status,
+                        )
+                        if _projection_reuse is not None:
+                            _pair_requested_workers = (
+                                _reuse_requested_workers
+                            )
+                            _pair_cpu_slots = _pass1_accessible_cpu_slots()
+                        else:
+                            # Safe bypass: keep the historical direct request
+                            # capped at 2, and never above the EFFECTIVE
+                            # reduced count (a reduced 1 stays 1).
+                            _pair_requested_workers = min(
+                                2, _reuse_requested_workers
+                            )
+                            _pair_cpu_slots = _pass1_pair_cpu_slots()
+                            _bypass_line = (
+                                "ZeGrid: Pass-1 projection reuse bypass "
+                                "reason="
+                                f"{_projection_reuse_bypass or 'unknown'} "
+                                "requested_workers="
+                                f"{_pair_requested_workers} "
+                                f"cpu_slots={_pair_cpu_slots}"
+                            )
+                            if len(_bypass_line) > 320:
+                                _bypass_line = _bypass_line[:317] + "..."
+                            _pass1_emit_summary(_bypass_line)
 
                         def _pass1_pair_on_decision(_decision):
                             _pool_workers = int(_decision.pool_workers)
@@ -29282,6 +29454,7 @@ def _run_single(
                             relative_photometry_sha256=_plan_rp_sha,
                             pass1_progress=_pass1_progress,
                             _pair_request=_pair_request,
+                            _projection_reuse=_projection_reuse,
                         )
                         _plan_pass1_s = max(
                             0.0, time.monotonic() - _plan_t0

@@ -2,10 +2,11 @@
 
 This module is the bounded parent-side manager intended to drive the
 spawn-safe per-pair worker :mod:`zemosaic.core.zegrid.photometric_pair_worker`
-for the D2 global-graph solver and the isolated D2 bis hybrid path. It is not
-wired into the runtime yet and it does not choose the worker count on its own:
-``workers`` must be an explicit ``1`` or ``2`` admitted by the future caller
-(separate memory-admission policy).
+for the D2 global-graph and D2 bis hybrid solvers. Explicit raw ``workers``
+remain limited to 1 or 2. Only OrderedProjectionPairPool also accepts
+``admission_inputs`` instead, delegating adaptive sizing to the cached-pair
+planner. The caller must handle serial fallback and recheck live resources
+before entry. The adaptive cached pool is not yet wired into the runtime.
 
 Design rules (frozen for this lot):
 
@@ -53,10 +54,20 @@ from zemosaic.core.zegrid.photometric_pair_worker import (
     PairJob,
     PairResult,
     init_pair_worker,
+    init_projection_pair_worker,
     measure_pair_job,
 )
 
-__all__ = ["OrderedPairPool"]
+from zemosaic.core.zegrid.photometric_projection_store import (
+    ProjectionRef,
+    projection_nbytes,
+)
+
+from zemosaic.core.zegrid.photometric_cached_pair_admission import (
+    plan_cached_pair_admission,
+)
+
+__all__ = ["OrderedPairPool", "OrderedProjectionPairPool"]
 
 _WAIT_TICK_S = 0.5
 
@@ -248,6 +259,22 @@ class OrderedPairPool:
         self._in_run = False
         self._executor = None
 
+    def _worker_bootstrap(self):
+        """Return ``(initializer, initargs)`` for the spawn executor.
+
+        Extracted from ``__enter__``: the certified child bootstrap built from
+        the constructor-copied descriptor/factor state. The initializer runs
+        only inside spawned children; the parent never initializes anything.
+        Subclasses override this to change the child bootstrap while keeping
+        the same spawn executor creation and lifecycle.
+        """
+        copied_factors = (
+            None
+            if self._relative_factors is None
+            else {key: value for key, value in self._relative_factors.items()}
+        )
+        return init_pair_worker, (self._frames, self._canvas, copied_factors)
+
     def __enter__(self):
         if self._state != "new":
             raise RuntimeError(
@@ -258,17 +285,13 @@ class OrderedPairPool:
             raise RuntimeError(
                 "OrderedPairPool refuses to start from a daemonic parent process"
             )
-        factors = (
-            None
-            if self._relative_factors is None
-            else {key: value for key, value in self._relative_factors.items()}
-        )
+        initializer, initargs = self._worker_bootstrap()
         try:
             self._executor = ProcessPoolExecutor(
                 max_workers=self._workers,
                 mp_context=multiprocessing.get_context("spawn"),
-                initializer=init_pair_worker,
-                initargs=(self._frames, self._canvas, factors),
+                initializer=initializer,
+                initargs=initargs,
             )
         except BaseException:
             self._state = "closed"
@@ -397,3 +420,267 @@ class OrderedPairPool:
         finally:
             self._in_run = False
         return consumed
+
+
+def _validate_projection_metadata(frame_ids, bboxes, canvas, refs):
+    """Parent-side pre-spawn validation for cached projection metadata.
+
+    No disk reads and no initializer call: only string/tuple/int/shape and
+    ProjectionRef handle checks. The child repeats the full detailed
+    validation (including path existence via reads) in
+    ``init_projection_pair_worker``.
+    """
+    try:
+        ids = tuple(frame_ids)
+    except TypeError as exc:
+        raise TypeError(
+            f"frame_ids must be a sequence, got {type(frame_ids).__name__}"
+        ) from exc
+    if not ids:
+        raise ValueError("frame_ids must be a non-empty sequence")
+    for position, fid in enumerate(ids):
+        if not isinstance(fid, str) or not fid:
+            raise ValueError(
+                f"frame_ids[{position}] must be a non-empty string, "
+                f"got {fid!r}"
+            )
+    if len(set(ids)) != len(ids):
+        raise ValueError("frame_ids must be distinct")
+
+    n = len(ids)
+    try:
+        bboxes = tuple(bboxes)
+    except TypeError as exc:
+        raise TypeError(
+            f"bboxes must be a sequence, got {type(bboxes).__name__}"
+        ) from exc
+    if len(bboxes) != n:
+        raise ValueError(
+            f"bboxes length {len(bboxes)} != frame_ids length {n}"
+        )
+    try:
+        refs = tuple(refs)
+    except TypeError as exc:
+        raise TypeError(
+            f"refs must be a sequence, got {type(refs).__name__}"
+        ) from exc
+    if len(refs) != n:
+        raise ValueError(f"refs length {len(refs)} != frame_ids length {n}")
+
+    try:
+        canvas_h = canvas.height
+        canvas_w = canvas.width
+    except AttributeError as exc:
+        raise ValueError(
+            f"canvas must expose integral height and width, got {canvas!r}"
+        ) from exc
+    for name, value in (("canvas.height", canvas_h), ("canvas.width", canvas_w)):
+        if isinstance(value, bool) or not isinstance(
+            value, (int, np.integer)
+        ):
+            raise ValueError(f"{name} must be an integer, got {value!r}")
+    canvas_h = int(canvas_h)
+    canvas_w = int(canvas_w)
+    if canvas_h <= 0 or canvas_w <= 0:
+        raise ValueError(
+            f"canvas dimensions must be positive, got "
+            f"({canvas_h}, {canvas_w})"
+        )
+
+    checked_bboxes = []
+    for position, bbox in enumerate(bboxes):
+        if (
+            not isinstance(bbox, (tuple, list))
+            or len(bbox) != 4
+            or any(isinstance(v, bool) for v in bbox)
+            or any(not isinstance(v, (int, np.integer)) for v in bbox)
+        ):
+            raise ValueError(
+                f"bboxes[{position}] must be a 4-tuple of plain ints, "
+                f"got {bbox!r}"
+            )
+        y0, y1, x0, x1 = (int(v) for v in bbox)
+        if not (y1 > y0 and x1 > x0):
+            raise ValueError(
+                f"bboxes[{position}] {bbox!r} must be nonempty "
+                "(y1 > y0 and x1 > x0)"
+            )
+        if not (
+            0 <= y0 < y1 <= canvas_h and 0 <= x0 < x1 <= canvas_w
+        ):
+            raise ValueError(
+                f"bboxes[{position}] {bbox!r} is not contained in canvas "
+                f"({canvas_h}, {canvas_w})"
+            )
+        checked_bboxes.append((y0, y1, x0, x1))
+
+    seen_paths = set()
+    checked_refs = []
+    for position, ref in enumerate(refs):
+        if not isinstance(ref, ProjectionRef):
+            raise TypeError(
+                f"refs[{position}] must be a ProjectionRef, got "
+                f"{type(ref).__name__}"
+            )
+        if not _is_plain_int(ref.index):
+            raise ValueError(
+                f"refs[{position}].index must be an integer, "
+                f"got {ref.index!r}"
+            )
+        if ref.index != position:
+            raise ValueError(
+                f"refs[{position}].index {ref.index!r} != position {position}"
+            )
+        if tuple(int(v) for v in ref.bbox) != checked_bboxes[position]:
+            raise ValueError(
+                f"refs[{position}].bbox {ref.bbox!r} does not match "
+                f"bboxes[{position}] {checked_bboxes[position]!r}"
+            )
+        if not _is_plain_int(ref.nbytes):
+            raise ValueError(
+                f"refs[{position}].nbytes must be an integer, "
+                f"got {ref.nbytes!r}"
+            )
+        if ref.nbytes != projection_nbytes(ref.bbox):
+            raise ValueError(
+                f"refs[{position}].nbytes {ref.nbytes!r} != "
+                f"projection_nbytes(bbox) "
+                f"{projection_nbytes(ref.bbox)!r}"
+            )
+        path = ref.path
+        if not isinstance(path, str) or not path:
+            raise ValueError(
+                f"refs[{position}].path must be a non-empty string, "
+                f"got {path!r}"
+            )
+        if not os.path.isabs(path):
+            raise ValueError(
+                f"refs[{position}].path must be absolute, "
+                f"got {path!r}"
+            )
+        if path in seen_paths:
+            raise ValueError(
+                f"refs[{position}].path {path!r} is not distinct"
+            )
+        seen_paths.add(path)
+        checked_refs.append(ref)
+
+    return ids, tuple(checked_bboxes), tuple(checked_refs)
+
+
+class OrderedProjectionPairPool(OrderedPairPool):
+    """Cache-backed variant of :class:`OrderedPairPool` over staged planes.
+
+    Same scheduling, single-use lifecycle, daemon guard, error propagation,
+    bounded pending window, shutdown, ordering and tick as
+    :class:`OrderedPairPool`, but the child is initialized from metadata only:
+    frame ids, canvas bboxes, the canvas and :class:`ProjectionRef` handles --
+    no FITS frames, no relative-photometry factors, no pixel arrays. The
+    parent owns the :class:`ProjectionStore` and the pool never closes it.
+
+    ``workers`` keeps the raw admission cap (explicit plain ``1`` or ``2``).
+    Adaptive sizing is available through ``admission_inputs``: exactly one of
+    ``workers`` or ``admission_inputs`` must be provided. When
+    ``admission_inputs`` is given, :func:`plan_cached_pair_admission` sizes
+    the pool before any spawn and the trusted caller must recheck live state
+    before entry.
+    """
+
+    def __init__(
+        self, frame_ids, bboxes, canvas, refs, *, workers=None, admission_inputs=None
+    ):
+        # Exactly one sizing mode: explicit raw workers (1 or 2) or adaptive
+        # admission via the cached-pair planner. Never both, never neither.
+        if (workers is None) == (admission_inputs is None):
+            raise ValueError(
+                "exactly one of workers or admission_inputs must be provided; "
+                f"got workers={workers!r}, admission_inputs={admission_inputs!r}"
+            )
+        self._canvas = canvas
+        self._ids, self._bboxes, self._refs = _validate_projection_metadata(
+            frame_ids, bboxes, canvas, refs,
+        )
+        self._admission = None
+        if admission_inputs is not None:
+            # Never mutates admission_inputs; frame_count/max_bbox_px are
+            # derived from the validated metadata and injected into the
+            # planner call, so the caller cannot override them. Serial plans
+            # refuse here, before any executor is created.
+            self._workers = self._admit_cached_inputs(admission_inputs)
+        else:
+            self._workers = _validate_workers(workers)
+        self._state = "new"  # new -> active -> closed/broken (single-use)
+        self._in_run = False
+        self._executor = None
+
+    _ADMISSION_KEYS = frozenset({
+        "serial_peak_bytes", "ram_budget_bytes", "live_available_bytes",
+        "cpu_slots", "requested_workers", "legacy_worker_limit", "pair_count",
+        "parent_daemon",
+    })
+
+    def _admit_cached_inputs(self, admission_inputs) -> int:
+        """Size the pool from ``admission_inputs`` via the cached-pair planner.
+
+        ``admission_inputs`` is validated (plain dict, exact keys) and never
+        mutated. ``frame_count`` and ``max_bbox_px`` are derived from the
+        constructor-validated metadata and injected into the planner call, so
+        the caller cannot override them. Returns the planned ``pool_workers``
+        (>= 2).
+
+        Raises :class:`ValueError` before any executor is created when the
+        plan is serial (``pool_workers < 2``, e.g. daemon, insufficient work,
+        worker/legacy/cpu limit, plan/live budget). The trusted caller must
+        recheck live state before entry and handle the serial path separately.
+        """
+        if type(admission_inputs) is not dict:
+            raise ValueError(
+                f"admission_inputs must be a plain dict, got "
+                f"{type(admission_inputs).__name__}"
+            )
+        keys = set(admission_inputs.keys())
+        for key in keys:
+            if type(key) is not str:
+                raise ValueError(
+                    f"admission_inputs keys must be strings, got "
+                    f"{key!r} of type {type(key).__name__}"
+                )
+        if keys != self._ADMISSION_KEYS:
+            missing = sorted(self._ADMISSION_KEYS - keys)
+            extra = sorted(keys - self._ADMISSION_KEYS)
+            raise ValueError(
+                f"admission_inputs requires exactly the keys "
+                f"{sorted(self._ADMISSION_KEYS)}; "
+                f"missing={missing!r}, extra={extra!r}"
+            )
+        frame_count = len(self._ids)
+        max_bbox_px = max(
+            projection_nbytes(b) // 13 for b in self._bboxes
+        )
+        result = plan_cached_pair_admission(
+            **admission_inputs,
+            frame_count=frame_count,
+            max_bbox_px=max_bbox_px,
+        )
+        # Immutable sizing decision (frozen dataclass).
+        self._admission = result
+        if result.pool_workers < 2:
+            raise ValueError(
+                f"cached pair admission refused pool spawn "
+                f"(reason={result.reason!r}, pool_workers="
+                f"{result.pool_workers}); the trusted caller must recheck "
+                "live state before entry and handle the serial path separately"
+            )
+        return result.pool_workers
+
+    def _worker_bootstrap(self):
+        """Return ``(initializer, initargs)`` for the spawn executor.
+
+        Metadata only: no FITS frames, no relative factors, no arrays. The
+        child repeats detailed validation in
+        ``init_projection_pair_worker`` before publishing its read state.
+        """
+        return (
+            init_projection_pair_worker,
+            (self._ids, self._bboxes, self._canvas, self._refs),
+        )

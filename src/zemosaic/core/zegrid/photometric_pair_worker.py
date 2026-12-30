@@ -64,12 +64,18 @@ from zemosaic.core.zegrid.photometric_provider import (
     FitsWcsPhotometricProvider,
     _ValidatingStream,
 )
+from zemosaic.core.zegrid.photometric_projection_store import (
+    ProjectionRef,
+    projection_nbytes,
+    read_projection_crop,
+)
 
 __all__ = [
     "PairJob",
     "PairResult",
     "pack_pair_job",
     "init_pair_worker",
+    "init_projection_pair_worker",
     "measure_pair_job",
 ]
 
@@ -136,13 +142,24 @@ class PairResult:
 
 
 # ---------------------------------------------------------------------------
-# Process-private worker state (populated ONLY by init_pair_worker)
+# Process-private worker state (populated ONLY by init_pair_worker or
+# init_projection_pair_worker; cleared first on (re)init).
 # ---------------------------------------------------------------------------
 
 _WORKER_PROVIDER = None
 _WORKER_CANVAS = None
 _WORKER_FRAME_IDS: tuple[str, ...] | None = None
 _WORKER_BBOXES: tuple[tuple[int, int, int, int], ...] | None = None
+
+# Zero breakdown published by the cached (projection-plane) read path: a
+# staged plane is already decoded and projected, so a cached read performs
+# no decode and no reprojection.
+_ZERO_BREAKDOWN = {
+    "decoded": 0,
+    "decode_s": 0.0,
+    "reprojected": 0,
+    "reproject_s": 0.0,
+}
 
 
 def _is_plain_int(value) -> bool:
@@ -340,6 +357,203 @@ def init_pair_worker(frames, canvas, relative_factors) -> None:
                 zz._arm_relative_photometry_factors(None)
             except Exception:
                 pass
+        raise
+
+
+class _ProjectionPairReader:
+    """Process-private read source over already-staged projection planes.
+
+    Metadata only: holds frozen :class:`ProjectionRef` handles (absolute
+    path, index, canvas bbox, byte count) -- no pixels, no FITS frame
+    objects, no relative-photometry factors. Serves contained crops through
+    :func:`read_projection_crop` with no decoder, no factor re-application
+    and no retained arrays; every read returns fresh owned copies.
+    """
+
+    __slots__ = ("_refs", "last_read_breakdown")
+
+    def __init__(self, refs) -> None:
+        self._refs = tuple(refs)
+        self.last_read_breakdown = None
+
+    def read_crop(self, index: int, bbox: tuple[int, int, int, int]):
+        """Read one contained crop of the staged plane at ``index``.
+
+        Validates ``index``, then delegates to :func:`read_projection_crop`;
+        errors (missing or truncated entry, non-contained or empty crop)
+        propagate -- no direct FITS fallback, no decoding, no relative factor
+        application. On success ``last_read_breakdown`` is all zeros (no
+        decode/reproject happened); on failure it stays ``None``.
+        """
+        self.last_read_breakdown = None
+        if isinstance(index, bool) or not isinstance(
+            index, (int, np.integer)
+        ):
+            raise ValueError(f"reader index must be an integer, got {index!r}")
+        index = int(index)
+        if not 0 <= index < len(self._refs):
+            raise ValueError(
+                f"reader index {index} out of range "
+                f"(0 <= index < {len(self._refs)})"
+            )
+        ref = self._refs[index]
+        data, valid = read_projection_crop(ref, bbox)
+        self.last_read_breakdown = dict(_ZERO_BREAKDOWN)
+        return data, valid
+
+
+def init_projection_pair_worker(frame_ids, bboxes, canvas, refs) -> None:
+    """Initialize a dedicated spawn child for cached projection-plane reads.
+
+    Reconstructs the process-private read state for :func:`measure_pair_job`
+    from metadata only: no pixels, no FITS frame objects, no relative
+    photometry factors. Clears any stale worker state first, validates all
+    metadata before publishing globals, and leaves the worker uninitialized
+    on any failure. No read happens during initialization.
+
+    Requires nonempty distinct string frame ids, consistent lengths for
+    ids/bboxes/refs, valid positive integral canvas dimensions, integral
+    nonempty canvas-contained bboxes, and every ref a :class:`ProjectionRef`
+    whose index equals its position, whose bbox exactly matches the bbox at
+    that position, whose nbytes equals ``projection_nbytes(bbox)`` and whose
+    path strings are distinct and valid. On success publishes snapshot
+    tuples; on failure all four worker globals stay ``None`` and the error
+    re-raises.
+    """
+    global _WORKER_PROVIDER, _WORKER_CANVAS, _WORKER_FRAME_IDS, _WORKER_BBOXES
+
+    # Clear stale state first (also leaves a clean slate on failed re-init).
+    _WORKER_PROVIDER = None
+    _WORKER_CANVAS = None
+    _WORKER_FRAME_IDS = None
+    _WORKER_BBOXES = None
+
+    try:
+        ids = list(frame_ids)
+        if not ids:
+            raise ValueError("frame_ids must be a non-empty sequence")
+        for position, fid in enumerate(ids):
+            if not isinstance(fid, str) or not fid:
+                raise ValueError(
+                    f"frame_ids[{position}] must be a non-empty string, "
+                    f"got {fid!r}"
+                )
+        if len(set(ids)) != len(ids):
+            raise ValueError("frame_ids must be distinct")
+
+        n = len(ids)
+        if len(bboxes) != n:
+            raise ValueError(
+                f"bboxes length {len(bboxes)} != frame_ids length {n}"
+            )
+        if len(refs) != n:
+            raise ValueError(f"refs length {len(refs)} != frame_ids length {n}")
+
+        try:
+            canvas_h = canvas.height
+            canvas_w = canvas.width
+        except AttributeError as exc:
+            raise ValueError(
+                f"canvas must expose integral height and width, got {canvas!r}"
+            ) from exc
+        for name, value in (("canvas.height", canvas_h), ("canvas.width", canvas_w)):
+            if isinstance(value, bool) or not isinstance(
+                value, (int, np.integer)
+            ):
+                raise ValueError(
+                    f"{name} must be an integer, got {value!r}"
+                )
+        canvas_h = int(canvas_h)
+        canvas_w = int(canvas_w)
+        if canvas_h <= 0 or canvas_w <= 0:
+            raise ValueError(
+                f"canvas dimensions must be positive, got "
+                f"({canvas_h}, {canvas_w})"
+            )
+
+        checked_bboxes = []
+        for position, bbox in enumerate(bboxes):
+            if (not isinstance(bbox, (tuple, list)) or len(bbox) != 4
+                    or any(isinstance(v, bool) for v in bbox)
+                    or any(not isinstance(v, (int, np.integer)) for v in bbox)):
+                raise ValueError(
+                    f"bboxes[{position}] must be a 4-tuple of plain ints, "
+                    f"got {bbox!r}"
+                )
+            y0, y1, x0, x1 = (int(v) for v in bbox)
+            if not (y1 > y0 and x1 > x0):
+                raise ValueError(
+                    f"bboxes[{position}] {bbox!r} must be nonempty "
+                    "(y1 > y0 and x1 > x0)"
+                )
+            if not (0 <= y0 < y1 <= canvas_h and 0 <= x0 < x1 <= canvas_w):
+                raise ValueError(
+                    f"bboxes[{position}] {bbox!r} is not contained in canvas "
+                    f"({canvas_h}, {canvas_w})"
+                )
+            checked_bboxes.append((y0, y1, x0, x1))
+
+        seen_paths = set()
+        checked_refs = []
+        for position, ref in enumerate(refs):
+            if not isinstance(ref, ProjectionRef):
+                raise TypeError(
+                    f"refs[{position}] must be a ProjectionRef, got "
+                    f"{type(ref).__name__}"
+                )
+            if not _is_plain_int(ref.index):
+                raise ValueError(
+                    f"refs[{position}].index must be an integer, "
+                    f"got {ref.index!r}"
+                )
+            if ref.index != position:
+                raise ValueError(
+                    f"refs[{position}].index {ref.index!r} != position {position}"
+                )
+            if tuple(int(v) for v in ref.bbox) != checked_bboxes[position]:
+                raise ValueError(
+                    f"refs[{position}].bbox {ref.bbox!r} does not match "
+                    f"bboxes[{position}] {checked_bboxes[position]!r}"
+                )
+            if not _is_plain_int(ref.nbytes):
+                raise ValueError(
+                    f"refs[{position}].nbytes must be an integer, "
+                    f"got {ref.nbytes!r}"
+                )
+            if ref.nbytes != projection_nbytes(ref.bbox):
+                raise ValueError(
+                    f"refs[{position}].nbytes {ref.nbytes!r} != "
+                    f"projection_nbytes(bbox) "
+                    f"{projection_nbytes(ref.bbox)!r}"
+                )
+            path = ref.path
+            if not isinstance(path, str) or not path:
+                raise ValueError(
+                    f"refs[{position}].path must be a non-empty string, "
+                    f"got {path!r}"
+                )
+            if not os.path.isabs(path):
+                raise ValueError(
+                    f"refs[{position}].path must be absolute, "
+                    f"got {path!r}"
+                )
+            if path in seen_paths:
+                raise ValueError(
+                    f"refs[{position}].path {path!r} is not distinct"
+                )
+            seen_paths.add(path)
+            checked_refs.append(ref)
+
+        # Publish only after every check passed: snapshot tuples.
+        _WORKER_PROVIDER = _ProjectionPairReader(checked_refs)
+        _WORKER_CANVAS = canvas
+        _WORKER_FRAME_IDS = tuple(ids)
+        _WORKER_BBOXES = tuple(checked_bboxes)
+    except BaseException:
+        _WORKER_PROVIDER = None
+        _WORKER_CANVAS = None
+        _WORKER_FRAME_IDS = None
+        _WORKER_BBOXES = None
         raise
 
 

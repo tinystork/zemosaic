@@ -43,6 +43,8 @@ peak exceeds ``ram_budget_bytes``.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -69,6 +71,7 @@ __all__ = [
     "FitsWcsPhotometricProvider",
     "build_fits_photometric_plan",
     "SyntheticFrameProvider",
+    "ProjectionReuseRequest",
 ]
 
 # ---------------------------------------------------------------------------
@@ -127,6 +130,73 @@ def _validate_bbox(bbox) -> tuple[int, int, int, int]:
     if not (y1 > y0 and x1 > x0):
         raise ValueError(f"bbox {bbox!r} must satisfy y1 > y0 and x1 > x0")
     return (y0, y1, x0, x1)
+
+
+@dataclass(frozen=True)
+class ProjectionReuseRequest:
+    """Frozen opt-in request for the validated M3d7 projection cache + pool.
+
+    ``root`` is an existing directory holding the ephemeral projection store.
+    ``max_bytes`` is the positive plain-int hard disk budget for staged planes
+    (projected planes, no pixel allocation at admission). ``reserve_bytes`` are
+    spare bytes kept free beside every staged entry. ``legacy_worker_limit`` is
+    the strictly positive plain-int worker ceiling for cached pair admission.
+    A limit of one selects serial execution for cached pairs.
+    ``on_status`` is an optional callable receiving plain-dict status reports
+    (counters only, never path data).
+    """
+
+    root: object
+    max_bytes: object
+    reserve_bytes: object
+    legacy_worker_limit: object
+    on_status: object = None
+
+    def __post_init__(self) -> None:
+        root = self.root
+        if not isinstance(root, (str, os.PathLike)):
+            raise ValueError(f"root must be a path, got {root!r}")
+        if not os.fspath(root):
+            raise ValueError("root must be a non-empty path")
+        max_bytes = self.max_bytes
+        if isinstance(max_bytes, bool) or not isinstance(
+            max_bytes, (int, np.integer)
+        ):
+            raise ValueError(
+                f"max_bytes must be a positive plain int, got {max_bytes!r}"
+            )
+        max_bytes = int(max_bytes)
+        if max_bytes <= 0:
+            raise ValueError(
+                f"max_bytes must be a positive plain int, got {max_bytes!r}"
+            )
+        reserve_bytes = self.reserve_bytes
+        if isinstance(reserve_bytes, bool) or not isinstance(
+            reserve_bytes, (int, np.integer)
+        ):
+            raise ValueError(
+                f"reserve_bytes must be a plain int, got {reserve_bytes!r}"
+            )
+        reserve_bytes = int(reserve_bytes)
+        if reserve_bytes < 0:
+            raise ValueError(
+                f"reserve_bytes must be >= 0, got {reserve_bytes!r}"
+            )
+        legacy_worker_limit = self.legacy_worker_limit
+        if type(legacy_worker_limit) is not int or legacy_worker_limit <= 0:
+            raise ValueError(
+                f"legacy_worker_limit must be a positive plain int, got "
+                f"{legacy_worker_limit!r}"
+            )
+        on_status = self.on_status
+        if on_status is not None and not callable(on_status):
+            raise TypeError(
+                f"on_status must be callable or None, got {on_status!r}"
+            )
+        object.__setattr__(self, "root", os.fspath(root))
+        object.__setattr__(self, "max_bytes", max_bytes)
+        object.__setattr__(self, "reserve_bytes", reserve_bytes)
+        object.__setattr__(self, "legacy_worker_limit", legacy_worker_limit)
 
 
 def _estimate_peak_bytes(
@@ -316,6 +386,7 @@ def solve_provider_photometric_plan(
     relative_photometry_sha256: str | None = None,
     pass1_progress=None,
     _pair_request=None,
+    _projection_reuse=None,
     **solver_kwargs,
 ) -> PhotometricPlan:
     """Solve a photometric plan from a bounded on-demand provider.
@@ -407,11 +478,45 @@ def solve_provider_photometric_plan(
             f"exceeds ram_budget_bytes {ram_budget_bytes}"
         )
 
+    # ------------------------------------------------------------------
+    # Private opt-in: validated M3d7 projection cache + pair pool wiring.
+    # ------------------------------------------------------------------
+    reuse_request = None
+    if _projection_reuse is not None:
+        from zemosaic import zemosaic_zegrid_mode as zz  # local: opt-in only
+
+        if type(_projection_reuse) is not ProjectionReuseRequest:
+            raise TypeError(
+                "_projection_reuse must be a ProjectionReuseRequest, got "
+                f"{type(_projection_reuse).__name__}"
+            )
+        if _pair_request is None:
+            raise ValueError(
+                "projection reuse requires an explicit _pair_request"
+            )
+        if type(provider) is not FitsWcsPhotometricProvider:
+            raise ValueError(
+                "projection reuse requires an exact "
+                "FitsWcsPhotometricProvider (no custom provider)"
+            )
+        if getattr(provider, "_decode_fn", None) is not zz._gauge_decode:
+            raise ValueError(
+                "projection reuse requires decode_fn is "
+                "zemosaic_zegrid_mode._gauge_decode (no custom decoder)"
+            )
+        if cache_bytes != 0:
+            raise ValueError(
+                "projection reuse requires cache_bytes == 0, got "
+                f"{cache_bytes!r}"
+            )
+        reuse_request = _projection_reuse
+
     # Explicit, private opt-in to the Step-C pair pool. Without a request this
     # block is skipped entirely: no runtime import, no result/log change.
     pair_factory = None
     pair_frames = None
     pair_factors = None
+    pair_canvas = None
     if _pair_request is not None:
         from zemosaic import zemosaic_zegrid_mode as zz  # local: opt-in only
         from zemosaic.core.zegrid import (  # local: opt-in only, no cycle
@@ -471,33 +576,194 @@ def solve_provider_photometric_plan(
     ]
 
     metrics = Pass1IoMetrics() if callable(pass1_progress) else None
-    stream = _ValidatingStream(provider, metrics=metrics)
-    if cache_bytes > 0:
-        stream = _LruReadCache(stream, cache_bytes)
-    if pair_factory is not None:
-        stream.pair_pool_context = pair_factory
-        # Re-check factor identity just before dispatch so Step A (parent) and
-        # Step C (children) cannot see two different factor states.
-        from zemosaic.core.zegrid import (  # local: opt-in only
-            photometric_pair_runtime as ppr,
-        )
-        ppr._verify_parent_factors(pair_frames, pair_factors)
 
-    if strategy == "global_graph":
-        return solve_global_graph_photometric_plan(
-            descriptors,
-            _stream=stream,
-            relative_photometry_sha256=relative_photometry_sha256,
-            pass1_progress=pass1_progress,
-            **solver_kwargs,
+    # Wrap the stream source for the entire solve, weighting included:
+    # ProjectionReuseProvider stages each normalized plane exactly once and
+    # serves every later Step-C read from the staged plane; None keeps the
+    # unchanged direct source.
+    if reuse_request is not None:
+        from zemosaic.core.zegrid.photometric_projection_provider import (  # local: opt-in only
+            ProjectionReuseProvider,
         )
-    return solve_hybrid_two_pass_photometric_plan(
-        descriptors,
-        _stream=stream,
-        relative_photometry_sha256=relative_photometry_sha256,
-        pass1_progress=pass1_progress,
-        **solver_kwargs,
+        _reuse_cm = ProjectionReuseProvider(
+            provider,
+            root=reuse_request.root,
+            max_bytes=reuse_request.max_bytes,
+            reserve_bytes=reuse_request.reserve_bytes,
+        )
+    else:
+        _reuse_cm = contextlib.nullcontext()
+
+    with _reuse_cm as reuse:
+        stream_source = reuse if reuse is not None else provider
+        stream = _ValidatingStream(stream_source, metrics=metrics)
+        if cache_bytes > 0:
+            stream = _LruReadCache(stream, cache_bytes)
+
+        if _pair_request is not None:
+            if reuse is not None:
+                stream.pair_pool_context = _make_reuse_pair_pool_context(
+                    reuse=reuse,
+                    pair_request=_pair_request,
+                    pair_frames=pair_frames,
+                    pair_factors=pair_factors,
+                    frame_ids=frame_ids,
+                    bboxes=bboxes,
+                    pair_canvas=pair_canvas,
+                    serial_peak_bytes=estimate,
+                    ram_budget_bytes=ram_budget_bytes,
+                    legacy_worker_limit=reuse_request.legacy_worker_limit,
+                    direct_pair_pool_context=pair_factory,
+                    on_status=reuse_request.on_status,
+                )
+            else:
+                stream.pair_pool_context = pair_factory
+            # Re-check factor identity just before dispatch so Step A
+            # (parent) and Step C (children) cannot see two different factor
+            # states.
+            ppr._verify_parent_factors(pair_frames, pair_factors)
+
+        if strategy == "global_graph":
+            plan = solve_global_graph_photometric_plan(
+                descriptors,
+                _stream=stream,
+                relative_photometry_sha256=relative_photometry_sha256,
+                pass1_progress=pass1_progress,
+                **solver_kwargs,
+            )
+        else:
+            plan = solve_hybrid_two_pass_photometric_plan(
+                descriptors,
+                _stream=stream,
+                relative_photometry_sha256=relative_photometry_sha256,
+                pass1_progress=pass1_progress,
+                **solver_kwargs,
+            )
+
+        if _pair_request is not None and reuse is not None:
+            if callable(reuse_request.on_status):
+                _status_report(reuse_request.on_status, "after_solve", reuse)
+            # Factor guard after every callback, immediately before return;
+            # preserves default direct behavior (no postsolve check when
+            # reuse is None).
+            ppr._verify_parent_factors(pair_frames, pair_factors)
+        return plan
+
+
+def _fallback_code(reason: str | None) -> str | None:
+    """Map a raw fallback reason to a safe fixed code; never leak paths.
+
+    ``None`` on success, ``"admission_refused"`` when admission was refused,
+    ``"stage_failed"`` when staging failed.
+    """
+    if reason is None:
+        return None
+    if reason.startswith("stage failed"):
+        return "stage_failed"
+    return "admission_refused"
+
+
+def _status_report(on_status, phase: str, reuse) -> None:
+    """Report an optional plain-dict status update (counters only, no paths).
+
+    ``phase`` is ``"pair_selection"`` (before pair selection: cache readiness
+    and fallback reason) or ``"after_solve"`` (post-solve counters).
+    ``fallback_reason`` is a safe fixed code (None / admission_refused /
+    stage_failed), never a raw exception or path.
+    """
+    on_status({
+        "phase": phase,
+        "cache_ready": reuse.is_admitted and reuse.fallback_reason is None,
+        "fallback_reason": _fallback_code(reuse.fallback_reason),
+        "direct_reads": reuse.direct_reads,
+        "cache_hits": reuse.cache_hits,
+        "staged_bytes": reuse.staged_bytes,
+        "required_bytes": reuse.required_bytes,
+    })
+
+
+def _make_reuse_pair_pool_context(
+    *,
+    reuse,
+    pair_request,
+    pair_frames,
+    pair_factors,
+    frame_ids,
+    bboxes,
+    pair_canvas,
+    serial_peak_bytes: int,
+    ram_budget_bytes: int,
+    legacy_worker_limit: int,
+    direct_pair_pool_context,
+    on_status,
+):
+    """Build the lazy ``stream.pair_pool_context(pair_count)`` factory.
+
+    ``reuse.refs`` is evaluated only at Step C, after staging: an admitted
+    complete cache (no fallback reason, every ref present) goes through
+    :func:`cached_pair_pool_context` over the staged projections; a refused
+    admission or stage failure falls back to the existing direct pair factory
+    (workers capped at 2), never partial refs; an incomplete cache without an
+    explicit fallback fails closed. No retry on corruption or errors.
+
+    ``pair_selection`` status is reported here (after staging, before choosing
+    the context manager) so it reflects the truthful post-staging readiness.
+    """
+    # Local imports: opt-in only, no import cycle.
+    from zemosaic.core.zegrid.photometric_cached_pair_runtime import (  # noqa: PLC0415
+        cached_pair_pool_context,
     )
+    from zemosaic.core.zegrid import (  # noqa: PLC0415
+        photometric_pair_runtime as ppr,
+    )
+
+    @contextlib.contextmanager
+    def pair_pool_context(pair_count: int):
+        # Step C: staging has completed; refs / fallback_reason are final.
+        refs = reuse.refs
+        if callable(on_status):
+            _status_report(on_status, "pair_selection", reuse)
+
+        if (
+            reuse.is_admitted
+            and reuse.fallback_reason is None
+            and all(ref is not None for ref in refs)
+        ):
+            # Admitted, complete cache: cached pair pool over staged planes.
+            # Factor guard before entering the cached context.
+            ppr._verify_parent_factors(pair_frames, pair_factors)
+            cm = cached_pair_pool_context(
+                request=pair_request,
+                frame_ids=frame_ids,
+                bboxes=bboxes,
+                canvas=pair_canvas,
+                refs=refs,
+                serial_peak_bytes=serial_peak_bytes,
+                ram_budget_bytes=ram_budget_bytes,
+                legacy_worker_limit=legacy_worker_limit,
+                pair_count=pair_count,
+            )
+            with cm as pool:
+                # Factor guard after context entry (serial/callback) before
+                # yield.
+                ppr._verify_parent_factors(pair_frames, pair_factors)
+                yield pool
+        elif reuse.fallback_reason is not None:
+            # Refused disk/stage: existing direct factory (2 max), never
+            # partial refs. Factor guard before entering the direct fallback
+            # context.
+            ppr._verify_parent_factors(pair_frames, pair_factors)
+            with direct_pair_pool_context(pair_count) as pool:
+                ppr._verify_parent_factors(pair_frames, pair_factors)
+                yield pool
+        else:
+            # Incomplete without explicit fallback: fail closed.
+            raise RuntimeError(
+                "projection reuse cache is incomplete without an explicit "
+                "fallback reason; refusing to mix staged and direct pixels"
+            )
+
+    return pair_pool_context
 
 
 # ---------------------------------------------------------------------------
@@ -619,6 +885,7 @@ def build_fits_photometric_plan(
     relative_photometry_sha256: str | None = None,
     pass1_progress=None,
     _pair_request=None,
+    _projection_reuse=None,
 ) -> PhotometricPlan:
     """Build a photometric plan from FITS/WCS frames via the bounded provider.
 
@@ -650,5 +917,6 @@ def build_fits_photometric_plan(
         relative_photometry_sha256=relative_photometry_sha256,
         pass1_progress=pass1_progress,
         _pair_request=_pair_request,
+        _projection_reuse=_projection_reuse,
         **solver_kwargs,
     )
