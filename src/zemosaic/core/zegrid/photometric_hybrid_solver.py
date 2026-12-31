@@ -44,6 +44,7 @@ from scipy.sparse.linalg import splu
 
 from zemosaic.core.canonical_stacking import _compute_min_common
 from zemosaic.core.zegrid.cell_offset import recenter_offsets_to_zero_point
+from zemosaic.core.zegrid import photometric_stream_edges
 from zemosaic.core.zegrid.photometric_graph_solver import (
     _build_entry,
     _digest_masks,
@@ -53,6 +54,7 @@ from zemosaic.core.zegrid.photometric_graph_solver import (
 )
 from zemosaic.core.zegrid.photometric_pair_kernel import measure_pair_observation
 from zemosaic.core.zegrid.photometric_pair_dispatch import run_ordered_edges
+from zemosaic.core.zegrid.photometric_packed_mask import PackedPhotometricMask
 from zemosaic.core.zegrid.photometric_plan import (
     ADMISSION_ADMITTED,
     ADMISSION_EXCLUDED_DISCONNECTED,
@@ -110,6 +112,33 @@ def _validate_int_pair(value, name: str, *, positive: bool) -> tuple[int, int]:
     if positive and (a <= 0 or b <= 0):
         raise ValueError(f"{name} must be two positive ints, got {value!r}")
     return a, b
+
+
+def _certify_pair_native(
+    u: int,
+    v: int,
+    bboxes: Sequence[tuple[int, int, int, int]],
+    phot_valid: Sequence[PackedPhotometricMask],
+    support_px: np.ndarray,
+) -> tuple[int, int, int, int, int, int, int] | None:
+    """Certify the exact native overlap of ``(u, v)`` (``u < v``) once."""
+    uy0, uy1, ux0, ux1 = bboxes[u]
+    vy0, vy1, vx0, vx1 = bboxes[v]
+    iy0 = max(uy0, vy0)
+    iy1 = min(uy1, vy1)
+    ix0 = max(ux0, vx0)
+    ix1 = min(ux1, vx1)
+    if iy1 <= iy0 or ix1 <= ix0:
+        return None
+    min_req = _compute_min_common(int(support_px[u]), int(support_px[v]))
+    if (iy1 - iy0) * (ix1 - ix0) < min_req:
+        return None
+    n_common = phot_valid[u].intersection_count(
+        phot_valid[v], (iy0, iy1, ix0, ix1),
+    )
+    if n_common >= min_req:
+        return (n_common, u, v, iy0, iy1, ix0, ix1)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -280,7 +309,7 @@ def solve_hybrid_two_pass_photometric_plan(
     # Per-frame support, photometric mask and noise weights (full resolution).
     # ------------------------------------------------------------------
     support_px = np.zeros(n, dtype=np.int64)
-    phot_valid: list[np.ndarray] = []
+    phot_valid: list[PackedPhotometricMask] = []
 
     if prog_enabled:
         progress.start(
@@ -288,11 +317,11 @@ def solve_hybrid_two_pass_photometric_plan(
             detail="A frames read/processed (exclusions included)",
         )
     zero_support_count = 0
-    data = valid = valid_i = None
+    data = valid = valid_i = pv = None
     for i in range(n):
         # Release every previous-frame plane reference BEFORE the next Step-A
         # read (including when the previous frame had zero support).
-        data = valid = valid_i = None
+        data = valid = valid_i = pv = None
         data, valid = _read_a(i, bboxes[i])
         if _stream is not None:
             _src_agg_h.update(str(frame_ids[i]).encode("utf-8"))
@@ -309,8 +338,9 @@ def solve_hybrid_two_pass_photometric_plan(
         support_px[i] = int(np.count_nonzero(valid_i))
         if support_px[i] == 0:
             zero_support_count += 1
-            phot_valid.append(np.zeros_like(valid_i))
-            data = valid = valid_i = None
+            pv = np.zeros_like(valid_i)
+            phot_valid.append(PackedPhotometricMask(pv, bboxes[i]))
+            pv = data = valid = valid_i = None
             if prog_enabled:
                 progress.progress(
                     "frames", i + 1, total=n, item=i,
@@ -322,7 +352,8 @@ def solve_hybrid_two_pass_photometric_plan(
             pv = valid_i & np.all(data < sat, axis=-1)
         else:
             pv = valid_i
-        phot_valid.append(pv)
+        phot_valid.append(PackedPhotometricMask(pv, bboxes[i]))
+        pv = None
         if prog_enabled:
             progress.progress(
                 "frames", i + 1, total=n, item=i,
@@ -337,7 +368,7 @@ def solve_hybrid_two_pass_photometric_plan(
         )
 
     # NIT-2: release the final full-resolution frame plane references.
-    data = valid = valid_i = None
+    data = valid = valid_i = pv = None
 
     # ------------------------------------------------------------------
     # Fixed Celestial / Sky zone mesh + provisional zone reference election.
@@ -384,9 +415,7 @@ def solve_hybrid_two_pass_photometric_plan(
                 ix1 = min(x1, ex1)
                 if iy1 <= iy0 or ix1 <= ix0:
                     continue
-                cnt = int(np.count_nonzero(
-                    phot_valid[i][iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0]
-                ))
+                cnt = phot_valid[i].count((iy0, iy1, ix0, ix1))
                 if cnt > 0:
                     z_unsat_by_frame[i] = cnt
 
@@ -418,38 +447,36 @@ def solve_hybrid_two_pass_photometric_plan(
 
     # ------------------------------------------------------------------
     # Three-tier certified native-overlap graph construction.
+    #
+    # Only tier-1/tier-2 success certificates and the accepted tier-3 rescue
+    # forest are retained.  The zone memberships, the final output graph and
+    # the photometric masks remain separate structures; only the tier-3
+    # rescue path is streamed.
     # ------------------------------------------------------------------
-    certified_cache: dict[tuple[int, int], tuple | None] = {}
+    tier12_cert: dict[tuple[int, int], tuple] = {}
+    failed_tier_memo: dict[tuple[int, int], None] = {}
+    _FAILED_TIER_MEMO_LIMIT = 4096
 
-    def _certify_pair(u: int, v: int):
-        """Certify native overlap of ``(u, v)`` (``u < v``); cached."""
+    def _certify_native(u: int, v: int):
+        """Compute one native-overlap certificate without caching it."""
+        return _certify_pair_native(u, v, bboxes, phot_valid, support_px)
+
+    def _certify_tier_pair(u: int, v: int):
+        """Return a tier-1/tier-2 certificate; cache only its success tuple."""
         key = (u, v)
-        if key in certified_cache:
-            return certified_cache[key]
-        uy0, uy1, ux0, ux1 = bboxes[u]
-        vy0, vy1, vx0, vx1 = bboxes[v]
-        iy0 = max(uy0, vy0)
-        iy1 = min(uy1, vy1)
-        ix0 = max(ux0, vx0)
-        ix1 = min(ux1, vx1)
-        if iy1 <= iy0 or ix1 <= ix0:
-            certified_cache[key] = None
+        cert = tier12_cert.get(key)
+        if cert is not None:
+            return cert
+        if key in failed_tier_memo:
             return None
-        min_req = _compute_min_common(int(support_px[u]), int(support_px[v]))
-        if (iy1 - iy0) * (ix1 - ix0) < min_req:
-            certified_cache[key] = None
-            return None
-        common_uv = (
-            phot_valid[u][iy0 - uy0:iy1 - uy0, ix0 - ux0:ix1 - ux0]
-            & phot_valid[v][iy0 - vy0:iy1 - vy0, ix0 - vx0:ix1 - vx0]
-        )
-        n_common = int(np.count_nonzero(common_uv))
-        if n_common >= min_req:
-            result = (n_common, u, v, iy0, iy1, ix0, ix1)
+        cert = _certify_native(u, v)
+        if cert is None:
+            if len(failed_tier_memo) >= _FAILED_TIER_MEMO_LIMIT:
+                failed_tier_memo.clear()
+            failed_tier_memo[key] = None
         else:
-            result = None
-        certified_cache[key] = result
-        return result
+            tier12_cert[key] = cert
+        return cert
 
     tier1_pairs: set[tuple[int, int]] = set()
     tier2_pairs: set[tuple[int, int]] = set()
@@ -472,14 +499,15 @@ def solve_hybrid_two_pass_photometric_plan(
             if z_unsat.get(i, 0) <= 0:
                 continue
             u, v = (anchor, i) if anchor < i else (i, anchor)
-            cert = _certify_pair(u, v)
+            if (u, v) not in tier1_pairs:
+                cert = _certify_tier_pair(u, v)
+                if cert is not None:
+                    tier1_pairs.add((u, v))
             if prog_enabled:
                 _certify_done += 1
                 progress.progress(
                     "certify", _certify_done, total=None, item=(u, v),
                 )
-            if cert is not None:
-                tier1_pairs.add((u, v))
 
     # Tier 2 — direct inter-zone reference harmonization.
     for a in range(len(unique_anchors)):
@@ -487,7 +515,7 @@ def solve_hybrid_two_pass_photometric_plan(
             r1, r2 = unique_anchors[a], unique_anchors[b]
             if (r1, r2) in tier1_pairs:
                 continue
-            cert = _certify_pair(r1, r2)
+            cert = _certify_tier_pair(r1, r2)
             if prog_enabled:
                 _certify_done += 1
                 progress.progress(
@@ -500,8 +528,9 @@ def solve_hybrid_two_pass_photometric_plan(
             "certify", done=_certify_done, total=None,
             detail=f"tier1={len(tier1_pairs)} tier2={len(tier2_pairs)}",
         )
+    failed_tier_memo.clear()
 
-    # Tier 3 — bounded within-zone Union-Find rescue.
+    # Freeze the preconnection roots once; the rescue scan never mutates them.
     parent = list(range(n))
     rank = [0] * n
 
@@ -524,69 +553,97 @@ def solve_hybrid_two_pass_photometric_plan(
 
     for (u, v) in tier1_pairs | tier2_pairs:
         union(u, v)
+    frozen_root = [find(i) for i in range(n)]
+    _supported_roots = {
+        frozen_root[i] for i in range(n) if support_px[i] > 0
+    }
+    already_connected = len(_supported_roots) <= 1
 
-    rescue_candidates: list[tuple[int, int, int, int, int, int, int]] = []
-    seen_pairs: set[tuple[int, int]] = set()
+    # Tier 3 — bounded streaming within-zone rescue.
+    rescue: list[tuple[int, int, int, int, int, int, int]] = []
+    _rescue_scan_retained = 0
     if prog_enabled:
         _rescue_scan_done = 0
         progress.start(
             "rescue_scan", total=None,
             detail="B tier3 rescue certification",
         )
-    for z_idx in range(len(zone_anchors)):
-        z_unsat = zone_unsat[z_idx]
-        frames_in_z = sorted(z_unsat.keys())
-        for a in range(len(frames_in_z)):
-            for b in range(a + 1, len(frames_in_z)):
-                u, v = frames_in_z[a], frames_in_z[b]
-                if u > v:
-                    u, v = v, u
-                if (u, v) in tier1_pairs or (u, v) in tier2_pairs:
+    if not already_connected:
+        # Per-frame references to the existing zone membership dicts.
+        frame_zones: list[list[dict[int, int]]] = [[] for _ in range(n)]
+        for z_unsat in zone_unsat:
+            for i in z_unsat:
+                frame_zones[i].append(z_unsat)
+        selector = photometric_stream_edges.StreamingEdgeSelector(
+            n, top_k=0, block_size=max(4096, n),
+        )
+        scratch = bytearray(n)
+        for u in range(n):
+            u_zones = frame_zones[u]
+            if not u_zones:
+                continue
+            for z_unsat in u_zones:
+                for v in z_unsat:
+                    if v > u:
+                        scratch[v] = 1
+            ru = frozen_root[u]
+            for v in range(u + 1, n):
+                if not scratch[v]:
                     continue
-                if (u, v) in seen_pairs:
+                scratch[v] = 0
+                if frozen_root[v] == ru:
                     continue
-                seen_pairs.add((u, v))
-                cert = _certify_pair(u, v)
+                cert = _certify_native(u, v)
+                if cert is not None:
+                    selector.add(cert)
                 if prog_enabled:
                     _rescue_scan_done += 1
                     progress.progress(
                         "rescue_scan", _rescue_scan_done, total=None,
                         item=(u, v),
                     )
-                if cert is not None:
-                    rescue_candidates.append(cert)
-    if prog_enabled:
-        progress.end(
-            "rescue_scan", done=_rescue_scan_done, total=None,
-            detail=f"rescue_candidates={len(rescue_candidates)}",
+        del scratch
+        del frame_zones
+        _rescue_scan_retained = selector.candidates_added
+        _selected_tier, rescue = selector.finish(
+            preconnected=tuple(sorted(tier1_pairs | tier2_pairs)),
         )
-    rescue_candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
+        del selector
+    if prog_enabled:
+        if already_connected:
+            progress.end(
+                "rescue_scan", done=0, total=None,
+                detail="scanned=0 retained=0 skipped=connected",
+            )
+        else:
+            progress.end(
+                "rescue_scan", done=_rescue_scan_done, total=None,
+                detail=f"scanned={_rescue_scan_done} "
+                       f"retained={_rescue_scan_retained}",
+            )
     if prog_enabled:
         _rescue_sel_done = 0
         progress.start(
-            "rescue_select", total=len(rescue_candidates),
+            "rescue_select", total=len(rescue),
             detail="B tier3 union-find rescue",
         )
-    for cand in rescue_candidates:
+    for cand in rescue:
         if prog_enabled:
             _rescue_sel_done += 1
             progress.progress(
                 "rescue_select", _rescue_sel_done,
-                total=len(rescue_candidates), item=(cand[1], cand[2]),
+                total=len(rescue), item=(cand[1], cand[2]),
             )
-        n_common, u, v = cand[0], cand[1], cand[2]
-        if find(u) != find(v):
-            union(u, v)
-            tier3_pairs.add((u, v))
+        tier3_pairs.add((cand[1], cand[2]))
 
-    used_edges = [
-        certified_cache[(u, v)]
-        for (u, v) in sorted(tier1_pairs | tier2_pairs | tier3_pairs)
-    ]
+    cert_by_pair = dict(tier12_cert)
+    for cand in rescue:
+        cert_by_pair[(cand[1], cand[2])] = cand
+    used_edges = [cert_by_pair[pair] for pair in sorted(cert_by_pair)]
     if prog_enabled:
         progress.end(
             "rescue_select", done=_rescue_sel_done,
-            total=len(rescue_candidates),
+            total=len(rescue),
             detail=f"tier3={len(tier3_pairs)} used_edges={len(used_edges)}",
         )
 
@@ -605,15 +662,14 @@ def solve_hybrid_two_pass_photometric_plan(
     def _pair_observation(cand):
         """Measure one pair on its exact intersection; release crops on exit."""
         n_common, u, v, iy0, iy1, ix0, ix1 = cand
-        uy0, _uy1, ux0, _ux1 = bboxes[u]
-        vy0, _vy1, vx0, _vx1 = bboxes[v]
         u_data = u_valid = v_data = v_valid = None
         common = None
         try:
             u_data, u_valid = _read_c(u, (iy0, iy1, ix0, ix1))
             v_data, v_valid = _read_c(v, (iy0, iy1, ix0, ix1))
-            common = (phot_valid[u][iy0 - uy0:iy1 - uy0, ix0 - ux0:ix1 - ux0]
-                      & phot_valid[v][iy0 - vy0:iy1 - vy0, ix0 - vx0:ix1 - vx0])
+            common = phot_valid[u].intersection_mask(
+                phot_valid[v], (iy0, iy1, ix0, ix1),
+            )
             return measure_pair_observation(u_data, v_data, common, n_common)
         finally:
             u_data = u_valid = v_data = v_valid = None
@@ -730,7 +786,7 @@ def solve_hybrid_two_pass_photometric_plan(
                 singleton_nodes.add(comp[0])
     else:
         if support_px[0] > 0:
-            n_unsat = int(np.count_nonzero(phot_valid[0]))
+            n_unsat = phot_valid[0].count()
             if n_unsat >= MIN_PHOTOMETRIC_COMMON_PX:
                 max_common_px[0] = n_unsat
             else:
@@ -824,54 +880,84 @@ def solve_hybrid_two_pass_photometric_plan(
                 queue.append(v)
 
         for c in range(3):
-            w_c = np.array([edge_weight[(cand[1], cand[2])][c] for cand in comp_edges],
-                           dtype=np.float64)
-            delta_c = np.array([edge_delta[(cand[1], cand[2])][c] for cand in comp_edges],
+            try:
+                w_c = np.array([edge_weight[(cand[1], cand[2])][c] for cand in comp_edges],
                                dtype=np.float64)
+                delta_c = np.array([edge_delta[(cand[1], cand[2])][c] for cand in comp_edges],
+                                   dtype=np.float64)
 
-            W_c = diags(w_c, format="csc")
-            L_c = (A.T @ W_c @ A).tocsc()
-            lu = splu(L_c)
-            rhs = A.T @ (w_c * delta_c)
-            if nf > 0:
-                sol = lu.solve(rhs)
-                for j, i in enumerate(free):
-                    comp_offsets[node_position[i], c] = float(sol[j])
+                W_c = diags(w_c, format="csc")
+                L_c = (A.T @ W_c @ A).tocsc()
+                lu = splu(L_c)
+                rhs = A.T @ (w_c * delta_c)
+                if nf > 0:
+                    sol = lu.solve(rhs)
+                    for j, i in enumerate(free):
+                        comp_offsets[node_position[i], c] = float(sol[j])
 
-            if nf == 0:
-                sigma_global[anchor, c] = 0.0
-                uncertainty_method = "single_frame_exact_zero"
-            else:
-                u_free = lu.solve(p_free)
-                s_quad = float(np.dot(p_free, u_free))
-                if nf <= 512:
-                    inv_cols = lu.solve(np.eye(nf, dtype=np.float64))
-                    diag_inv = np.diag(inv_cols)
-                    uncertainty_method = "exact_recentered_splu"
+                if nf == 0:
+                    sigma_global[anchor, c] = 0.0
+                    uncertainty_method = "single_frame_exact_zero"
                 else:
-                    rng = np.random.default_rng(_RADEMACHER_SEED)
-                    Z = rng.choice([-1.0, 1.0], size=(nf, 32))
-                    X = lu.solve(Z)
-                    ldiag = np.maximum(L_c.diagonal(), 1e-12)
-                    diag_inv = np.maximum(np.mean(Z * X, axis=1), 1.0 / ldiag)
-                    uncertainty_method = "rademacher_32_recentered"
-                var_anchor = max(s_quad, 0.0)
-                var_free = np.maximum(diag_inv - 2.0 * u_free + s_quad, 0.0)
-                sigma_global[anchor, c] = float(np.sqrt(var_anchor))
-                for j, i in enumerate(free):
-                    sigma_global[i, c] = float(np.sqrt(var_free[j]))
+                    u_free = lu.solve(p_free)
+                    s_quad = float(np.dot(p_free, u_free))
+                    if nf <= 512:
+                        inv_cols = lu.solve(np.eye(nf, dtype=np.float64))
+                        diag_inv = np.diag(inv_cols)
+                        uncertainty_method = "exact_recentered_splu"
+                    else:
+                        rng = np.random.default_rng(_RADEMACHER_SEED)
+                        Z = rng.choice([-1.0, 1.0], size=(nf, 32))
+                        X = lu.solve(Z)
+                        ldiag = np.maximum(L_c.diagonal(), 1e-12)
+                        diag_inv = np.maximum(np.mean(Z * X, axis=1), 1.0 / ldiag)
+                        uncertainty_method = "rademacher_32_recentered"
+                    var_anchor = max(s_quad, 0.0)
+                    var_free = np.maximum(diag_inv - 2.0 * u_free + s_quad, 0.0)
+                    sigma_global[anchor, c] = float(np.sqrt(var_anchor))
+                    for j, i in enumerate(free):
+                        sigma_global[i, c] = float(np.sqrt(var_free[j]))
 
-            if m > 0 and nf > 0:
-                resid = np.zeros(m, dtype=np.float64)
-                wsum = float(np.sum(w_c))
-                for r, (n_common, u, v, _y0, _y1, _x0, _x1) in enumerate(comp_edges):
-                    bv = 0.0 if v == anchor else comp_offsets[node_position[v], c]
-                    bu = 0.0 if u == anchor else comp_offsets[node_position[u], c]
-                    resid[r] = (bv - bu) - delta_c[r]
-                if wsum > 0.0:
-                    weighted_rms_rgb[c] = float(np.sqrt(float(np.sum(w_c * resid * resid)) / wsum))
-                else:
-                    weighted_rms_rgb[c] = 0.0
+                # Release the per-channel LU factor and covariance temporaries so
+                # the next channel cannot overlap this channel's buffers.
+                lu = None
+                inv_cols = None
+                diag_inv = None
+                Z = None
+                X = None
+                ldiag = None
+                L_c = None
+                W_c = None
+
+                if m > 0 and nf > 0:
+                    resid = np.zeros(m, dtype=np.float64)
+                    wsum = float(np.sum(w_c))
+                    for r, (n_common, u, v, _y0, _y1, _x0, _x1) in enumerate(comp_edges):
+                        bv = 0.0 if v == anchor else comp_offsets[node_position[v], c]
+                        bu = 0.0 if u == anchor else comp_offsets[node_position[u], c]
+                        resid[r] = (bv - bu) - delta_c[r]
+                    if wsum > 0.0:
+                        weighted_rms_rgb[c] = float(np.sqrt(float(np.sum(w_c * resid * resid)) / wsum))
+                    else:
+                        weighted_rms_rgb[c] = 0.0
+                w_c = None
+                delta_c = None
+            finally:
+                lu = None
+                inv_cols = None
+                diag_inv = None
+                Z = None
+                X = None
+                ldiag = None
+                L_c = None
+                W_c = None
+                w_c = None
+                delta_c = None
+                rhs = None
+                sol = None
+                u_free = None
+                var_free = None
+                resid = None
 
         chord_pairs = []
         for cand in comp_edges:

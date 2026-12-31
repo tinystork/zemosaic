@@ -40,6 +40,7 @@ from zemosaic import zemosaic_zegrid_mode as zz
 from zemosaic.core.zegrid import photometric_cached_pair_runtime as cpruntime
 from zemosaic.core.zegrid import photometric_pair_pool as pool_mod
 from zemosaic.core.zegrid import photometric_pair_runtime as runtime_mod
+from zemosaic.core.zegrid import photometric_projection_dispatch as ppd
 from zemosaic.core.zegrid import photometric_provider as zpp
 
 MIB = 2 ** 20
@@ -554,10 +555,23 @@ def test_driver_bypass_cannot_increase_reduced_one_worker(
 
 def test_cached_path_daemon_refuses_serial_no_executor(tmp_path, monkeypatch):
     monkeypatch.setattr(zz, "available_memory_bytes", lambda: _AVAILABLE_BYTES)
-    # Simulate a daemon parent ONLY at the cached runtime's multiprocessing
-    # reference; the global multiprocessing module is never changed.
+    # Simulate a daemon parent at BOTH the cached pair runtime's and the
+    # projection dispatch's multiprocessing references. ZM-550-M3d7j10: the
+    # prefill admission reads multiprocessing.current_process().daemon from the
+    # dispatch module (a distinct import), so patching only the cached runtime
+    # would let J4 admit 2 workers from the fictitious 4 GiB RAM and spawn real
+    # processes. Patching both keeps the prefill on the serial daemon path
+    # (no spawn) while preserving the pair-pool daemon assertion. The global
+    # multiprocessing module is never changed.
     monkeypatch.setattr(
         cpruntime,
+        "multiprocessing",
+        SimpleNamespace(
+            current_process=lambda: SimpleNamespace(daemon=True)
+        ),
+    )
+    monkeypatch.setattr(
+        ppd,
         "multiprocessing",
         SimpleNamespace(
             current_process=lambda: SimpleNamespace(daemon=True)
@@ -619,7 +633,11 @@ def test_cached_path_second_live_probe_collapse_refuses_serial_no_executor(
     monkeypatch.setattr(zz, "available_memory_bytes", lambda: _AVAILABLE_BYTES)
     monkeypatch.setattr(pool_mod, "OrderedPairPool", _ForbiddenPool)
     monkeypatch.setattr(pool_mod, "OrderedProjectionPairPool", _ForbiddenPool)
-    probes = iter([10 ** 12, 1])
+    # ZM-550-M3d7j10: the prefill's own double-probe admission consumes two
+    # live RAM reads before the pair pool runs its double-probe. The scripted
+    # iterator must provide four values so the pair pool still observes its
+    # second-probe collapse (10**12 -> 1) and refuses serial no-executor.
+    probes = iter([10 ** 12, 1, 10 ** 12, 1])
     probe_calls: list = []
 
     def scripted_probe(request):
@@ -635,7 +653,7 @@ def test_cached_path_second_live_probe_collapse_refuses_serial_no_executor(
     logs: list[str] = []
     _run(inp, out, _zconfig("1x1", "global_graph"), logs=logs, workers=2)
 
-    assert len(probe_calls) == 2
+    assert len(probe_calls) == 4
     assert len(decisions) == 1
     summary_lines = _summary_lines(logs)
     assert len(summary_lines) == 1
@@ -723,7 +741,14 @@ def test_cached_two_worker_driver_parity_resource_guarded(
         assert pair_selection["phase"] == "pair_selection"
         assert pair_selection["cache_ready"] == "1"
         assert pair_selection["fallback"] == "none"
-        assert pair_selection["direct_reads"] == "4"
+        # ZM-550-M3d7j10: with prefill active on the cached two-worker path,
+        # all projections are staged up front so the pair phase reads from
+        # cache (0 direct reads); the serial one-worker path still reads the
+        # four projections directly.
+        if workers == 1:
+            assert pair_selection["direct_reads"] == "4"
+        else:
+            assert pair_selection["direct_reads"] == "0"
         outputs[workers] = out
 
     man_serial = _manifest(outputs[1])

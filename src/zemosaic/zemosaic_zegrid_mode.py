@@ -24671,12 +24671,20 @@ def _pass1_projection_reuse_request(cache_root, worker_limit, on_status):
         return None, "insufficient_budget"
     from .core.zegrid import photometric_provider as _zpp
 
+    legacy_limit = max(1, int(worker_limit))
+    # ZM-550-M3d7j10: activate the explicit one-shot J5 projection prefill for
+    # fresh plans whose effective parallelism ceiling is > 1. A ceiling <= 1
+    # keeps the historical lazy read path (no prefill attempt). The helper
+    # signature and all disk-budget/root rules are unchanged; the provider and
+    # its live CPU/RAM/Legacy admission still decide (never a new admission
+    # rule here).
     request = _zpp.ProjectionReuseRequest(
         root=root,
         max_bytes=max_bytes,
         reserve_bytes=reserve,
-        legacy_worker_limit=max(1, int(worker_limit)),
+        legacy_worker_limit=legacy_limit,
         on_status=on_status,
+        prefill=legacy_limit > 1,
     )
     return request, None
 
@@ -29353,6 +29361,55 @@ def _run_single(
                                     if _fallback is None
                                     else str(_fallback)
                                 )
+                                if _phase == "prefill":
+                                    # ZM-550-M3d7j10: dedicated prefill line.
+                                    # mode=parallel when workers>0 and the full
+                                    # lot is staged; lazy when the cache is
+                                    # admitted but not filled; direct on refusal
+                                    # or stage_failed. Counters only, no path.
+                                    _pw = int(
+                                        _status.get("prefill_workers", 0)
+                                        or 0
+                                    )
+                                    _preason = str(
+                                        _status.get("prefill_reason",
+                                                    "unknown")
+                                        or "unknown"
+                                    )
+                                    _pstaged = int(
+                                        _status.get("staged_bytes", 0) or 0
+                                    )
+                                    _prequired = int(
+                                        _status.get("required_bytes", 0) or 0
+                                    )
+                                    _effective_pw = (
+                                        _pw if _pw > 0 else 1
+                                    )
+                                    if _fallback is not None or not _cache_ready:
+                                        _pmode = "direct"
+                                    elif _pw > 0 and (
+                                        _prequired <= 0
+                                        or _pstaged >= _prequired
+                                    ):
+                                        _pmode = "parallel"
+                                    elif _cache_ready:
+                                        _pmode = "lazy"
+                                    else:
+                                        _pmode = "direct"
+                                    _prefill_line = (
+                                        "ZeGrid: Pass-1 projection prefill "
+                                        f"mode={_pmode} "
+                                        f"workers={_effective_pw} "
+                                        f"reason={_preason} "
+                                        f"staged_bytes={_pstaged} "
+                                        f"required_bytes={_prequired}"
+                                    )
+                                    if len(_prefill_line) > 320:
+                                        _prefill_line = (
+                                            _prefill_line[:317] + "..."
+                                        )
+                                    _pass1_emit_summary(_prefill_line)
+                                    return
                                 _reuse_line = (
                                     "ZeGrid: Pass-1 projection reuse "
                                     f"phase={_phase} "

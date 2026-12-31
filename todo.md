@@ -1,3 +1,293 @@
+# ZeMosaic — feuille de route
+
+## Audit M45 — reprise du 28 décembre 2026
+
+**ZM-ZEGRID-PHOTOMETRIC-SUPPORT-AUDIT-20261226** · D3 documentaire ACCEPT par Tristan et Senior. Expérimentation comparative autorisée ; aucune modification du défaut sans qualification et décision humaine.
+
+**Phase 0 terminée : 5.4.0 sur main (495cf2d).** [Reprise 5.5.0 beta — contrat commun et témoin synthétique RGB](docs/qualification/ZM-550-REPRISE-20261228.md). La beta locale est au niveau de main, un commit devant origin/beta. D2 contrôle minimal, D2 bis candidate, legacy par défaut. Ne pas refaire l’audit.
+
+- [x] **A–C : diagnostic géométrique acquis.** M45, 6 833 acquisitions retenues, halo 128 px. Pertes après halo : 23 × 14 (12 Gio disponibles simulés) : 0 px ; 14 × 8 (témoin, ≈19,04 Gio disponibles) : 28 203 px ; 8 × 4 (48 Gio disponibles simulés) : 50 675 px. Ce ne sont ni trois empilements réels ni des mesures du SNR. Pas de loi monotone déduite.
+- [x] **D1 — géométrie locale (r136).** 57/63 cas avec chemin dont 38/38 dans l’encoche ; six indéterminés hors encoche. Remplace r123. Ni transfert photométrique ni indépendance du découpage démontrés.
+- [x] **D2 — faisabilité géométrique conditionnelle (r134–135).** 38 508 paires + 30 secours, 6 833 poses reliées sous hypothèse de routage. Robustesse photométrique, coûts mesurés et conditionnement ouverts.
+
+### D2 bis — Étude d'une architecture photométrique hybride en deux passes
+
+[Schéma fourni par Tristan — les originaux alimentent aussi directement la passe 2](docs/qualification/M45-D2bis-deux-passes.png)
+
+**Hypothèse à tester :** la RAM peut déterminer comment traiter les pixels, mais pas les relations photométriques entre les acquisitions.
+
+- [x] **Étude D2 bis A** : inventaire fait ; 35/36 zones liées aux 6 833 poses, Z0005 indéterminée. Transport des coefficients figés testé sur 512 pixels CPU et biais de réduction étudié sur ciel synthétique. Les cases ci-dessous concernent la qualification encore ouverte, pas des calculs à relancer.
+
+- [ ] **Passe 1 — construire le référentiel.** Projeter les empreintes, mesurer les recouvrements et former des références provisoires spatialement distribuées, éventuellement à résolution réduite. Définir leur géométrie en coordonnées célestes avec des critères reproductibles, indépendants du découpage mémoire final. Étudier l’effet de la réduction de résolution.
+- [ ] Harmoniser ces références par recouvrement en un modèle commun. Déterminer pour chaque acquisition des coefficients photométriques et des poids indépendants du layout ; prévoir leur traçabilité, leur incertitude et leur réemploi. Signaler les composantes non rattachables et étudier leur traitement séparé, sans identité fictive.
+- [ ] Distinguer une mesure photométrique locale insuffisante d’une contribution scientifique valide. Une pose étalonnée ailleurs doit pouvoir apporter ses pixels valides même si elle en a moins de 256 dans ce patch. Ne pas abaisser `min_common`, réintroduire de support nul, ni interpoler les trous.
+- [ ] **Passe 2 — empiler les originaux.** Repartir des 6 833 acquisitions originales, jamais des références intermédiaires comme signal scientifique. Appliquer une seule fois les corrections et les poids définis en passe 1, avec normalisation avant rejet statistique. Conserver toutes les contributions valides à chaque position avant rejet. Vérifier l’absence de double comptage d’une même acquisition dans les halos.
+- [ ] **Contrôles scientifiques.** Examiner ce que l’on peut réemployer de la gauge, de la correction intercellulaire et du Two Pass legacy. Distinguer contrôle des raccords résiduels et correction ; tester le risque de double correction, de biais des couleurs et d’absorption des nébulosités diffuses ou des gradients astrophysiques réels.
+- [ ] **Invariance.** À entrées et réglages scientifiques identiques, comparer pour chaque pixel les *identifiants* des acquisitions admises avant rejet, pas seulement leurs nombres, entre 14 × 8, 23 × 14 et 8 × 4 à H128. Comparer les coefficients et poids à acquisition identique ; isoler ensuite les effets du rejet, des halos et des raccords. Si seules des cartes de profondeur existent, marquer cette invariance **non démontrée**.
+- [ ] **Coûts.** Chiffrer par passe et au total CPU, GPU, pics RAM/VRAM, disque temporaire, lectures/écritures, reprojections additionnelles et possibilités de mutualisation. Séparer mesures, estimations et inconnues.
+
+### D3 — Comparaison et décision
+
+- [x] **Comparaison documentaire D1 / D2 / D2 bis** : preuves, limites, estimations et contrôle proposé dans la synthèse D3. Correction 14 × 8 : 998 poses touchées pour recouvrement insuffisant, 1 116 en incluant les supports nuls. Aucune solution qualifiée sur les trois grilles.
+- [x] Synthèse examinée par Tristan et Senior. Accord pour l’expérimentation sur beta ; l’adoption par défaut reste une décision distincte.
+
+Relais local depuis la racine du workspace : `.a2a-reports/ZM-ZEGRID-PHOTOMETRIC-SUPPORT-AUDIT-20261226.handoff-plan.md`. Preuves : `review-bundles/M45-ZeGrid-20261228-Revue.zip` et `review-bundles/M45-ZeGrid-20261228-Cartes.zip`. Les archives précèdent cet ajout et n’ont pas été modifiées.
+
+---
+
+**Point du 21 décembre 2026 · 5.3.2** · références locales au passage de relais : `origin/beta` : `58d86e8` · `origin/main` : `335006e` · 25 commits d’écart.
+
+**[GPU-03](#gpu-03) — pilote isolé clos, sans activation.** Sur le [témoin synthétique MX150](docs/qualification/ZM-GPU-03-20261221.md), 768 vs 690 : −50,77 % en réduction et −43,67 % par cellule. Prochaine décision : essai réel isolé, non lancé. M45 inchangé.
+
+**[GPU-05](docs/qualification/ZM-GPU-05-NATIVE-REDUCTION-20261222.md) — prochaine mission, dossier prêt, non commencée.** Réductions GPU natives en option, désactivée par défaut. Mesure GPU-04 sur RTX 3070 (M45 `r0011c0005`, 6/25 blocs, Kappa) : réduction 255 → 104 s, science et rejets identiques, somme des poids à 4,73e-15 près. Gain sur la cellule entière et Winsor non mesurés.
+
+**M45 Windows · 21/12 à 00 h 12 Paris : 138/192 (137 restaurées + 1 nouvelle).** Index et 138 manifestes concordants ; `r0011c0005` COMPLETE, 7/7 fichiers vérifiés en taille et SHA-256, 25/25 blocs GPU sans repli CPU. `r0011c0006` en écriture, 2 304/6 555. Relevé daté, pas un suivi en direct. [Historique](docs/qualification/ZM-M45-REPRISE-20261220.md).
+
+**PERF-F1/F3 publiés sur beta** (`f3ce5f2` puis `58d86e8`), slot actif Windows confirmé par Tristan. Préparation −19,8 %, préparation + réduction −13,5 % par contribution sur cette cellule vs médianes de 11 cellules antérieures ; pas un A/B contrôlé. Réduction seule −2,9 % dans la dispersion historique. [Protocole PERF-E/D/F r8](docs/qualification/ZM-PERF-EDF-PROFILE-20261220.md) accepté en préparation seulement : réutiliser ce qui convient, sans relancer la campagne générale.
+
+**RAM-01 — publié sur beta `2d305c4`, premier témoin Windows positif.** A1 borné en jauge globale explicite, cellule entière et checkpoints compatibles. Cumul publié sur beta : `af46087` + `9669f8c` + `e09c731`. 167 tests ciblés, Nono ACCEPT, version inchangée.
+
+[Priorités](#priorites) · [Débit](#debit) · [Interface](#interface) · [Machines et délais](#capacite) · [Qualification](#qualification) · [Acquis](#acquis) · [Archives](#archives)
+
+Une case cochée signifie que le résultat décrit est démontré **dans le périmètre indiqué**. Une alerte à diagnostiquer n’est pas un défaut confirmé. Les jalons sont proposés, pas des versions décidées. Une publication sur `beta` ne vaut ni validation générale ni promotion sur `main`.
+
+<a id="priorites"></a>
+## 1. Stabiliser A1 et vérifier la science — jalons proposés 5.3.3 / 5.3.4
+
+<a id="gpu-03"></a>
+### GPU-03 — accélérer la réduction GPU A1, une seule cellule à la fois
+
+**Mission `ZM-GPU-03-20261221` · pilote isolé, pas d’activation produit.** Objectif : réduire le temps réel de réduction en utilisant mieux la VRAM disponible, pas atteindre un taux d’occupation arbitraire. Conserver un seul propriétaire GPU, une cellule en vol, les 1–2 préparateurs actuels, les blocs de 128 × 128 et tous les contributeurs de chaque pixel. Ni parallélisation intercellule, ni mutualisation, ni changement scientifique.
+
+**Étalon** : `D:\M45\OUT\full_A1_imported` en lecture seule, `r0011c0005`, 532 × 534 RGB, N=6 250. Cache 42,07 s, empilement 2 462,07 s dont écriture 1 383,86 s et réduction 1 076,92 s. VRAM carte échantillonnée : pic 1 225/8 192 Mio, pas une preuve du pic instantané ni de la charge de calcul. Preuve locale hors dépôt : `.a2a-reports/ZM-M45-REPRISE-20261221.etalonnage-138-pid50908.json` dans le workspace.
+
+- [x] **A — premier geste de la nouvelle session.** Vérifier branche, HEAD, diff préexistant, matériel et budgets ; relire le relevé et les consignes privées du 21/12 (même ID). Reproduire la géométrie sur le code de `beta` : `external_stream.py` (`batch_positions_for`, préparation et réduction A1), `gpu_external.py`, `run_resume.py`, checkpoints et tests GPU-02. Distinguer demande 690, ligne pleine 128 × 3 = 384 et maximum observé 660 au bord. Reproduire **2 182** micro-lots avant de comparer.
+- [x] **B — pilote hors production.** Même entrée et mêmes réglages, référence 690 puis 768 et 1 536 positions si admissibles (1/2/4 lignes pleines ; 2 182/1 114/557 micro-lots théoriques). Commencer petit, témoin réel borné si possible. Mesurer le lot exécuté, pas seulement demandé ; ordre alterné, échauffement, répétitions et dispersion. Chronométrer réduction et cellule, préparation CPU, transferts et calcul GPU synchronisé si mesurables, RAM/VRAM, refus, replis et OOM. Distinguer calcul géométrique, simulation et CUDA réel ; ne pas extrapoler la MX150 à la RTX 3070 Laptop. Aucun essai concurrent sur le Windows de Tristan.
+- [x] **C — critères de décision.** Sept plans strictement identiques, pixels, masques, couverture, poids et rejet ; cas de bords, kappa et Winsor. Budgets hôte **et** GPU réévalués, marges conservées, baisse sous pression, verrou après OOM, aucun repli CPU déguisé. Vérifier arrêt/reprise sur témoin séparé, y compris blocs partiels. Recommander le plus petit lot donnant un gain reproductible au-delà de la dispersion sans régression globale ; sinon HOLD chiffré. Vérification Junior et revue indépendante Nono avant verdict.
+- [x] **D — proposer la suite, sans la déployer.** M45 a `column_batch=690` gelé dans `state.json` ; la reprise actuelle ne permet qu’une baisse, GPU-02 ne dépasse pas l’admission. Pour les essais, nouvelles admissions isolées uniquement. Décrire une éventuelle croissance dynamique bornée et la compatibilité avec les anciens checkpoints ; demander l’accord avant évolution du contrat. **Ne pas éditer M45, arrêter, relancer, installer, committer ou publier.** Bilan de nuit : résultats, limites, preuves, recommandation et prochaine décision.
+
+### M45 — correction publiée, validation terrain en cours
+
+**Historique du blocage à 90/192** : 58 restaurées + 32 nouvelles, 630/630 références de plans conformes en taille et SHA-256. Après `r0007c0005` (9 180 contributions), le stockage GPU avait refusé le résultat CPU de `r0007c0006`. Le run a depuis dépassé ce point ; le compteur ne suffit pas à prouver comment chaque bloc a été récupéré.
+
+- [x] **QA-01b — Relevé Windows des cellules 103 à 112** (20/12, bêta `e09c731`, 32 Gio installés, jauge globale). Dix manifestes COMPLETE, 49 231 contributions cumulées (pas des FITS distincts), 240/240 blocs GPU vérifiés, aucun repli CPU ni échec d’écriture de checkpoint signalé. Cellule 103 `r0008c0006` : 9 450 contributions, 25 blocs. Ce n’est pas une validation de la mosaïque finale.
+
+- [x] **CHECKPOINT-WIN — Écriture binaire** (`cccadb9`). Empêcher la conversion LF → CRLF des blocs sous Windows avec `O_BINARY`, sans changer le format ni l’identité de reprise. Test du comportement Windows par simulation.
+- [x] **VRAM-01 — Pool CuPy** (`cccadb9`). Libérer les blocs inutilisés entre cellules externes, avant la sonde VRAM et sur erreur GPU. Vérifié sur MX150 ; ce test ne garantit pas le pic sur la RTX 3070 Laptop.
+- [x] **RESUME-01a — Contrat GPU durable** (`cccadb9`). Ne pas restaurer un bloc CPU comme GPU. Recalculer ou refuser selon la politique ; réduire le lot GPU sous pression et échouer explicitement si nécessaire, sans produire de résultat CPU impossible à enregistrer. Reprise avec conservation des commits antérieurs vérifiée sur témoin.
+- [x] **QA-01a — résultat de l’ancien blocage.** `r0007c0006` est le 91e manifeste par date, COMPLETE, 9 111 contributions, 25 blocs GPU, 0 CPU, aucun repli déclaré ; 7/7 fichiers contrôlés. Même contrôle positif sur `r0006c0005` à 8 313 contributions.
+- [ ] **QA-01a — historique.** Distinguer, si les traces le permettent, les 90 restaurations de l’époque et les blocs alors recalculés ou réutilisés ; VRAM entre cellules et réductions de lot. Le manifeste final seul ne donne pas cette chronologie.
+- [ ] **QA-01 — M45 complet.** Compléter les relevés à 8 313 et 9 450 contributions avec les refus et replis éventuels sur le run entier. Exiger 192 identifiants distincts attendus, assemblage réussi, état finalisé et contrôles des FITS science/couverture, du WCS, du manifeste et des sorties demandées. Un compteur à 100 % ne suffit pas.
+- [x] **GUI-01a — Progression pondérée** (`4a001fc`). Compteur restauré, activité des cellules longues et progression selon le travail estimé ; tests Qt et de reprise dans la [suite dédiée](tests/core/test_core_zegrid_weighted_progress.py).
+- [x] **GUI-01b — Suivi d’activité publié sur beta `46d8285`** (ZM-GUI01-20261220, base `d1832fb`). Résoudre l’index de `pmap` dans le lot courant quand l’identifiant manque. Seul le signal du worker donne RUNNING ; une soumission seule ne crédite rien. Linux, GPU simulé : 57 tests ciblés réussis, activité 6/6 des cellules externes après lecture, reprise après 2 validations, échec de la 3e correctement attribué. Revue Nono acceptée.
+- [x] **STOP-01 / RESUME-01 — M45 Windows, reprise entre cellules.** À 13:00:13, arrêt coopératif à 123/192 après enregistrement de `r0010c0002`. Relance 14:18:46, même run et même canevas. 123/123 identifiants attendus, index et manifestes COMPLETE GPU concordants, antérieurs à la relance. 21/21 fichiers conformes en taille et SHA-256 sur trois cellules témoins. Ni bloc partiel en cours ni erreur terminale à cette frontière.
+- [x] **GUI-01c — activité M45 côté moteur.** 123 restaurées + 0 nouvelle ; `r0010c0003` SUBMITTED puis RUNNING, cache puis écriture à deux préparateurs (256 → 512 → 768/5 185), `running=1` et battement `in_flight=1`, 68 en attente. Aucun crédit anticipé.
+- [ ] **GUI-01 — suite Windows.** Passage à 124/192 et jusqu’à 138/192 confirmé côté moteur. Restent le compteur visible Qt, l’ETA comparée au temps réel et la fin sans faux progrès. Tester la réutilisation partielle des blocs sur témoin isolé.
+
+### RAM — distinguer lecture et écriture
+
+- [x] **RAM-02a — Recyclage en lecture** (`37240c8`). Déclenchement sous pression, compteurs internes et trace DEBUG des recyclages réussis. Contrôle actif sans DEBUG, sans journal supplémentaire, avec parité des sept plans sur le [témoin de pression](tests/core/test_core_zegrid_prepare_once.py).
+- [x] **RAM-02 — Rotation préventive et compteurs, publié beta** (`af46087`). A1 vérifié : cible logique 4 Gio entre rangées réellement réduites, jamais un plafond RSS ; pression conservée. Bilan RAM-02 CELL et manifeste. Banc réduit Linux : maximum RSS en fin de bloc 470,12 → 388,96 Mio pour une cible de test ramenée à 30 Mio ; sept plans identiques. [Tests](tests/core/test_core_zegrid_ram02.py).
+- [x] **PERF-INTEGRITY — publié beta** (`9669f8c`). Lecture ligne par ligne sans copie, SHA-256 inchangé. M106 sur Linux, une paire : vérification 3,83 → 2,36 s, ensemble cellule hors sondes 75,35 → 73,71 s ; sept plans et deux NPY identiques. [Tests](tests/core/test_core_zegrid_integrity_views.py).
+- [x] **GPU-02 — publié beta** (`e09c731`). Réévaluer un lot temporairement réduit en VRAM sur A1 vérifié GPU durable, dans la limite du lot admis. Pas de remontée après OOM. Compteurs increases/decreases limités aux réévaluations ; lire aussi final et oom_locked. MX150 sous VRAM simulée, 7 plans identiques pour kappa et Winsor. [Tests](tests/core/test_core_zegrid_gpu02.py).
+- [x] **RAM-02 / intégrité — premier relevé Windows.** Sur les 10 nouvelles cellules, 39 réouvertures sans erreur. Entre les cellules 102 et 103 (9 338 → 9 450 contributions, lot effectif 384), pic résident en réduction 18,90 → 10,86 Gio ; écriture 0,69 → 1,03 Gio. Vérification pondérée : 54,0 → 40,8 ms/contribution (4 cellules avant, 10 après ; coût inclus dans la réduction). Cellules différentes, préparation passée de 1 à 2 workers sur la paire : pas un A/B contrôlé, ni une garantie de gain global.
+- [ ] **GPU-02 — qualification Windows restante.** Aucun événement de réadaptation observé sur ces dix cellules. Vérifier si le cas se présente naturellement : baisse initiale, réévaluation, lot effectivement exécuté, plafond et absence de repli illégitime. Ne pas provoquer de panne sur M45.
+- [ ] **RAM-03 — en réserve, hors chemin critique.** Ne pas réduire la taille des bandes pour tenir arbitrairement 4 Gio. À 9 450 contributions, une seule bande logique RGB + poids (533 × 128) atteint 9,61 Gio, sans être un minimum de RAM physique. Réouvrir seulement sur refus injustifié, échec mémoire, pagination pénalisante mesurée ou blocage de concurrence démontré. Exiger alors un gain utile, parité scientifique, intégrité et reprise inchangées.
+- [x] **RAM-01a — Restauration locale** (`95611d9`, inclus dans beta). Reconstruction fonctionnelle W1/W2 : 171 tests réussis sur la base antérieure, puis 176 avec les 5 contrôles M45 sur `cccadb9`. Huit fichiers sauvegardés par commit local. Aucun raccord R2b2 dans ce commit.
+- [x] **RAM-01b — Intégration locale W2 / R2b2** (`044ed94`, inclus dans beta, alors désactivé par défaut). Contrôles avant réduction, deux préparateurs, budget, quarantaine, reprise et retour arrière : 198 tests ciblés, 5 couples de reprise synthétique dont la bêta `cccadb9` dans les deux sens, revue indépendante favorable. [Tests d’intégration](tests/core/test_core_zegrid_a1_r2_integration.py).
+- [x] **RAM-01c — Réservation locale** (`9364acd`, inclus dans beta). Plan initial et réduction R55 de 414 à 362 : réserve de 65 767 octets comptée une fois, sans relever le plafond. Déficit de 63 173 octets résolu. [Seuil exact et refus A1 à −1 octet](tests/core/test_core_zegrid_ram01c_reservation.py), 288 tests réussis, 3 reprises croisées synthétiques, revue indépendante favorable.
+- [x] **RAM-01d — Refus des replis non vérifiés** (`6238e0f`, inclus dans beta). Quand la vérification est explicitement demandée, refuser la sélection incompatible, la jauge par cellule et les checkpoints incompatibles au lieu de passer au traitement historique. Sans demande, comportement inchangé. [Tests de refus](tests/core/test_core_zegrid_ram01d_fail_closed.py) ; 295 tests distincts en deux passes, 3 reprises croisées synthétiques, revue indépendante favorable.
+- [x] **RAM-01 — M106 Linux** (`6238e0f`). Une cellule de 66 brutes, un passage CPU par mode : 7 plans et 2 NPY identiques. RSS écriture 859,07 → 443,29 Mio (−48,4 %), pic global à la réduction 889,97 → 887,83 Mio (−0,24 %), durée 70,80 → 76,99 s (+8,74 %).
+- [x] **RAM-01 — Raccord produit local.** [Test produit](tests/core/test_core_zegrid_ram01_product.py) : fenêtre de rotation de 8 Mio ou une contribution si plus grande, réserve comptée une fois, journal PLAN/CELL. 299 tests puis 16 ciblés après ajout du dernier test ; trois reprises croisées synthétiques Linux avec pixels identiques. Revue Nono acceptée. Sous le plafond requis, refus explicite sans perte silencieuse des contrôles.
+- [x] **RAM-01 — Publication beta.** `2d305c4` vérifié, cinq commits depuis `cccadb9`, main inchangée.
+- [x] **RAM-01 — Premier témoin Windows.** 98 cellules restaurées ; `r0008c0002` N=5056, 25 blocs GPU vérifiés, cellule durable, RSS écriture 1,02 Gio et réduction 16,19 Gio. Ne pas extrapoler à l'achèvement de M45.
+
+**Repères RAM.** Sur M45 le 18/12, cellule 67 (7 101 contributions) : pic résident 21,71 Gio à l’écriture contre 15,51 Gio à la réduction ; RAM disponible minimale 0,39 et 6,62 Gio. Sur M106 Linux CPU (W2 avant RAM-01c, 19/12, une cellule, 66 FITS, un passage par mode), historique → fenêtres + R2 : écriture 885,53 → 483,49 Mio ; pic global 885,53 → 857,64 Mio ; durée 72,34 → 78,26 s. Les 2 NPY et les 7 plans sont identiques. Pas de garantie Windows ; gain global limité par la réduction.
+
+### Alertes à instruire avant une promotion stable
+
+Source : [problèmes connus](KNOWN_ISSUES.md). Faire les essais d’arrêt et de panne sur des témoins isolés, **jamais sur le M45 en cours**.
+
+- [x] **STOP-01 CLI Linux — SIGTERM après premier commit durable.** Rejeu indépendant sur corpus synthétique : sortie coopérative 3, `STOPPED_RESUMABLE`, deux cellules valides sur quatre à la frontière d’arrêt, état non finalisé et aucune publication. Pas une validation Qt ou Windows.
+- [x] **STOP-01 Qt Linux — gestionnaire d’arrêt puis reprise, témoin r5.** 7 tests passés dont un parcours hors écran après observation du premier manifeste. ACK, 2 cellules conservées, les 2 manquantes calculées une fois sur le chemin observé (`stack`), publication finale du même run. Pas un clic physique ni une validation Windows. [Suivi et limites](docs/qualification/ZM-RELIABILITY-20261220.md).
+- [x] **Stop simple Qt Linux — témoin séparé.** Après première sauvegarde, 1 cellule conservée et 3 manquantes calculées une fois, sans ACK de sauvegarde. Pas une preuve pour la terminaison forcée Windows. Pistes à discuter : clarifier les libellés et étudier l’arrêt coopératif après un bloc validé, sans retirer l’arrêt sûr.
+- [x] **RESUME-01b — diagnostic CPU et verrou, publié sur beta (`d1832fb` inclus dans `46d8285`).** Changement explicite d’identité CPU↔GPU refusé. Offre GPU simulée ignorée à la reprise d’un calcul CPU, trois cellules manquantes calculées une fois, mêmes FITS que le neuf. Correctif : libérer le verrou après erreur terminale même si l’appelant conserve l’exception. Revue et 33 contrôles ciblés réussis.
+- [ ] **RESUME-01 — pression mémoire.** Après correctif, trois enfants + coordinateur lors de l’injection ; reprise et parité démontrées sur ce cas, pas quatre enfants simultanés. Qualifier séparément la récupération après échec d’allocation hôte sur le chemin GPU. Ne pas déduire la concurrence du seul nombre de PID.
+- [x] **SCI-08 — cause de la divergence identifiée sur le témoin R53A.** Même géométrie, entrées, cellules et couverture ; `global` identique. Dans `per_cell`, le recentrage M1 (`bde712a`) explique à lui seul les deux résultats reconstruits exactement avant et après sérialisation. Ni calcul ni référence modifiés.
+- [ ] **SCI-08 — parité stricte brute toujours en échec.** Conserver l’oracle R53A. Avant toute évolution du contrat, distinguer parité absolue et invariance relative au point zéro ; le témoin 2×2 connecté à supports égaux ne qualifie pas les supports inégaux ou les composantes disjointes.
+
+<a id="debit"></a>
+## 2. Débit et cible de 20 000 images — jalons proposés 5.4 / 5.6
+
+Les leviers **A** (préparation unique) et **B** (jauge par cellule parallèle) existent. Décision après PERF-PREP et PERF-C : conserver un ou deux préparateurs selon les ressources et traiter les cellules A1 en série. Pour les prochains essais, chronométrer le traitement complet en plus de chaque phase. Sur M45, les trois grandes cellules 100–102 avec un préparateur puis 103–105 avec deux donnent 452 → 263 ms d’écriture par contribution. Comparaison indicative, pas une preuve causale.
+
+| Chantier | État ou travail restant | Condition de validation |
+|---|---|---|
+| PERF-PREP | [Premier A/B Linux](docs/qualification/ZM-PERF-PREP-20261220.md) : 1→2, temps cellule M106 −24,4 % (deux paires, sept plans identiques). Reprise des blocs 1↔2 validée (Nono r0). 3/4 hors budget à géométrie fixe ; 2→3 : −4,1 % sur la préparation seule de 41 découpes. Nono r1 ACCEPT ; ne pas étendre A1 sans gain global démontré. | Temps total et par phase, RAM disponible minimale, débit disque, parité des sept plans et reprise. Conserver le mode économique si le gain global est nul ou le budget insuffisant. |
+| PERF-C | [Faisabilité](docs/qualification/ZM-PERF-C-20261220.md) : préparation CPU suivante pendant réduction GPU, sans jauge. 10 cellules M45 : plafond idéal 31,2 % sur ces deux phases ; scénario filtré 16,3 % avant contention. Étude acceptée ; [pilote Linux](docs/qualification/ZM-PERF-C-PILOT-20261220.md) clos : gain moyen 4,02 % sur la paire, 1/8 à ≥10 %. | En réserve. Réexaminer seulement sur élément nouveau : ≥10 % de gain bout en bout reproductible sur lot représentatif, budget cumulé RAM/VRAM/disque respecté, retour au mode série sous pression. |
+| PERF-E | Au-delà du sous-découpage GPU de secours livré dans `cccadb9`, optimiser la taille initiale des lots par cellule et dimensionner la jauge selon les emprises réelles. | Comparer exécution mixte, reprise et référence CPU sur les sept plans ; refus explicite si incompatible. |
+| PERF-D | Le chemin GPU réutilise déjà les données transférées. Pour la moyenne, les sommes restent sur CPU par souci de parité. Mesurer leur coût avant d’étudier leur transfert sur GPU, sans modifier le sigma-clipping. | Parité exacte sur cas adverses et réels avant activation. Toute évolution des tolérances exige une décision scientifique séparée. |
+| PERF-F | Profiler les surcoûts fixes FITS/WCS/dématriçage si les petites fenêtres restent dominantes. | Optimiser seulement un coût mesuré, sans changer les pixels. |
+| QA-20K | Définir la machine, le profil de recouvrement et le délai cible avec [QA-CAPA](#capacite) avant un essai complet. | Mesurer de la jauge à la livraison FITS, y compris les pics de ressources. Une jauge importée ne mesure pas ce coût. |
+
+### PERF-C — à reconsidérer sur les traitements longs (20/12/2026)
+
+**En réserve, pas abandonné.** Le [pilote M106 sur MX150](docs/qualification/ZM-PERF-C-PILOT-20261220.md) mesure 4,02 % sur deux cellules, pas sur une mosaïque complète. À titre d’illustration, 4 % de temps en moins sur 200 h représenteraient **8 h** si tout le traitement en bénéficiait, **4 h** si seule la moitié en bénéficiait, à coût inchangé ailleurs. Ce n’est pas une prévision pour M45.
+
+Lors d’une future qualification [QA-CAPA](#capacite) ou QA-20K, relever la durée réellement éligible au recouvrement. Si le nombre d’heures potentiellement récupérables justifie un nouvel essai, comparer série et recouvrement sur la même charge et la même machine, en incluant la concurrence disque, le surcoût CPU, les pics mémoire, Stop/Resume et la parité scientifique. Présenter le gain net en heures et en pourcentage, ainsi que sa dispersion. Discuter alors de l’intérêt d’un gain inférieur à 10 % ; le seuil d’intégration actuel reste inchangé. Aucun essai lancé par cette note.
+
+<a id="interface"></a>
+## 3. Interface de préparation ZeGrid — jalon proposé 5.5
+
+La case ZeGrid du filtre existe ; la vue de préparation dédiée reste à construire. Le plan local de novembre (`docs/refactor/ZEGRID_FILTER_UI_FLIGHT_PLAN_20261105.md`, non suivi par Git à cette date) doit être réévalué sur la version courante.
+
+- [ ] **ZGF-0/1** — Définir le contrat aperçu/configuration/reprise et partager le calcul du plan avec le moteur, sans écrire dans la sortie.
+- [ ] **ZGF-2/3** — Sélection des fichiers, Auto/Manuel, empreintes WCS et vraie grille ; aperçu asynchrone avec invalidation du cache. Conserver Classic et SDS.
+- [ ] **ZGF-4** — Comparer plan affiché et plan exécuté, tester la propagation Qt → moteur, la reprise et la réactivité sur 7 000 images.
+- [ ] **ZGF-5, facultatif** — Inspecteur au clic, contributions, carte de charge, estimation du disque et backend prévisionnel. Distinguer estimation et décision d’exécution.
+
+<a id="qualification"></a>
+## 4. Qualification et diffusion
+
+<a id="capacite"></a>
+### QA-CAPA — Que peut-on empiler, sur quelle machine et en combien de temps ?
+
+- [ ] **Guide utilisateur avant diffusion stable.** Publier dans le README une matrice par mode, machine et charge. Distinguer « terminé et contrôlé », « terminé mais hors délai cible », « refusé » (motif et phase), « échec » et « non testé ». Un plan admis ne garantit ni l’achèvement ni une durée raisonnable.
+- [ ] **Profils à qualifier avec les preuves existantes d’abord.** 8 Gio sans GPU dédié : commencer par un petit champ ; 16 Gio : charge intermédiaire ; 32 Gio avec GPU : M45 puis forte profondeur. Ce sont des cas d’essai, pas des minima. Une machine de 8 Gio reste candidate ; ni M45 sur 8 Gio ni une durée d’un mois ne sont démontrés.
+- [ ] **Mesures par ligne.** Version, OS, CPU, RAM installée et disponible au départ / minimum observé, GPU et VRAM, type de disque et espace temporaire maximal. Côté données : nombre de FITS distincts, résolution, type et canaux (mono, CFA, RGB), mélange de capteurs, recouvrement, contributions cumulées et maximum par cellule, dimensions de sortie, mode et réglages. Inclure S50 + S30 Pro et d’autres formats astro ; ne pas déduire la capacité du seul modèle de caméra.
+- [ ] **Délais.** Définir le délai acceptable par usage avant qualification (par exemple une nuit ou un week-end). Chronométrer du démarrage jusqu’aux FITS vérifiés, par phase et au total ; isoler pauses, reprises, jauge importée et échecs. Donner les durées réellement mesurées et leur dispersion si disponible. Ne pas extrapoler le temps d’une seule cellule à tout le champ.
+
+**Repère provisoire pour ZeGrid : viser environ 4 Gio de RAM disponible au lancement pour un premier essai, sans en faire un seuil bloquant ni une garantie.** La mémoire disponible inclut ce que le système peut récupérer, pas le swap. Dans le [contrat RAM de la bêta](src/zemosaic/core/zegrid/ram_contract.py), planification et admission utilisent chacune 90 % de leur propre mesure disponible (4 Gio disponibles → 3,6 Gio de budget). Le besoin dépend du plan et des phases ; ce n’est ni la RAM installée ni la cible de lecture RAM-02. Exemple historique du 03/12, CPU dense N=32, 587 × 390, tuile 48 : le plan demandait 3,92 **Go** disponibles (3,65 **Gio**) ; refus à 0,79 Go. Ce préflight n’est pas un essai réussi à 4 Gio et ne fixe aucun minimum général pour Classic, SDS ou ZeGrid.
+
+### Témoins et contrôles restants
+
+Le [suivi A0–A6](docs/refactor/ZEGRID_ADAPTIVE_RESOURCE_ENGINE_STATE_20261107.md) et la [matrice de qualification](docs/qualification/zegrid-adaptive-resources/05_QUALIFICATION_MATRIX.md) décrivent le programme de novembre. **Son A1 (admission) n’est pas l’A1 de décembre (préparation unique).** Les briques A0–A5 ont largement été livrées ; la qualification produit A6 reste partielle. Recenser les preuves récentes avant de redemander un essai.
+
+| Témoin | Question restante |
+|---|---|
+| M33 / Windows GPU | Cellules profondes, pression mémoire, conservation des résultats et reprise jusqu’à la fin. |
+| Caldwell 11 / halo 128 | Grand canevas sous budget contraint, assemblage sur disque, finition et FITS. Distinct de la recherche sur le damier. |
+| M106 / M16 | Non-régression CPU/GPU sur le périmètre modifié ; réutiliser les témoins M106 déjà validés. |
+| Veil | Mesurer le temps réellement gagné par phase à configuration et science constantes. |
+| M45 puis 20 000 images | QA-01 puis QA-20K ; ne pas extrapoler un petit témoin GPU à toute la mosaïque. |
+
+- [x] **QA-CORE — Bêta `cccadb9`.** [Suite produit](TESTING.md) : 838 réussites, 1 test ignoré, aucun échec. Les 5 tests M45 passent, dont CUDA réel sur MX150 (fichier publié : `tests/core/test_core_zegrid_m45_vram_checkpoints.py`). Revue indépendante acceptée. Les anciens tests restent archivés.
+- [ ] **QA-CORE — Candidat stable.** Terminer le parcours ZeAlfie sur Windows ; si le code change, rejouer la suite sur le candidat exact et expliquer chaque échec.
+
+- [ ] **RELEASE** — Actualiser README, limites, procédures de reprise et notes de version. Décider séparément promotion, version, tag, publication et installeur. Cible 6.0 indicative uniquement.
+
+### Hors chemin critique
+
+- **PERF-P3-AB / PERF-01** : A/B Phase 3 Windows GPU ; séparément, top-K Phase 5 Classic avec comparaison scientifique au graphe complet, sans réactiver les threads WCS Windows.
+- **WIN-DIAG / PLATFORM** : cause native de `BrokenProcessPool` si récidive ; macOS, PyInstaller et solveurs externes.
+- **ARCH-01 à 05 / SCI-07** : réévaluer Tk, CUDA, duplication Classic/SDS et helpers Phase 4.5 avant tout retrait. Pas de refonte préalable.
+- **Recherche** : qualification élargie des modèles mémoire ; damier photométrique Caldwell uniquement avec nouveau protocole, données indépendantes et décision explicite. Ne pas réactiver les modèles écartés.
+
+<a id="acquis"></a>
+## 5. Acquis à conserver
+
+- [x] Empilement canonique SCI-05, prise en charge des cubes RGB qualifiés et contrôle WCS par en-tête ; quarantaine et arrêt du rejeu série sur erreur de frame (`21b891e` à `d3f9aed`).
+- [x] Micro-blocs CPU/GPU, repli transactionnel, assemblage sur disque et écriture FITS par bandes. Ce n’est pas une garantie universelle de consommation.
+- [x] Import vérifié de jauge, réutilisation des coordonnées WCS et [budget disque dynamique 5.3.2](docs/releases/5.3.2-beta.md). Jauge par cellule parallèle (`392d33a`, IC 1396B : 6/6), copies hôte réduites pour la jauge globale (`93962b8`).
+- [x] A1 GPU, grille Auto et reprise durable (`6035b14` à `cb28cdf`) ; petit témoin RTX 3070 sur FITS M45 identique à la référence CPU pour science et couverture.
+- [x] Plafond de reprise et identité des checkpoints (`509cb77`, `b0f45f3`).
+- [x] Réévaluation RAM bornée après refus R55 (`93ff2aa`). Pour le recyclage en lecture et les garde-fous GPU, voir les [priorités A1](#priorites).
+
+**Mise à jour :** pour chaque clôture, noter le SHA, le témoin, le résultat et ses limites. Conserver les identifiants et distinguer validation locale, publication beta et validation réelle.
+
+<a id="archives"></a>
+## Archives — historique antérieur au 18 décembre 2026
+
+<details>
+<summary>Afficher les notes originales (statuts, branches et consignes historiques, non applicables au suivi courant)</summary>
+
+> Notes locales du 7 novembre conservées ci-dessous pour historique ; le code a été synchronisé sur `origin/beta` (`bb9a764`) le 30 novembre 2026. Les anciens statuts de planification ne décrivent pas nécessairement les fonctionnalités actuelles.
+
+# ZeMosaic 5.1.1 — tableau de bord courant
+
+_Dernière mise à jour documentaire : 2026-11-07. Aucun travail produit lancé par cette mise à jour._
+
+## Réévaluation prioritaire proposée — moteur adaptatif ZeGrid (2026-11-07)
+
+**ZM-ZEGRID-ADAPTIVE-RESOURCES-20261107 — PLAN PROPOSÉ, IMPLÉMENTATION NON LANCÉE.**
+
+[Plan de mission et corrections de la réévaluation](docs/refactor/ZEGRID_ADAPTIVE_RESOURCE_ENGINE_PLAN_20261107.md).
+
+**Contrat renforcé v2 — READY_NOT_STARTED.** [Fiche de reprise](docs/refactor/ZEGRID_ADAPTIVE_RESOURCE_ENGINE_STATE_20261107.md). Gates A0 obligatoires, matrice Q00–Q64, limites de modification et progression conditionnelle A0→A6 documentées. Lancement par Tristan encore attendu ; aucun worker lancé.
+
+- Baseline code inspectée : `origin/beta=5150040`, worktree `zemosaic-auto-external-streaming` propre ; `origin/main=f8acdbb`. Les références du 5 novembre ci-dessous restent historiques.
+- Objectif : 20 000 images et plus, budget moteur 1–32 Gio à qualifier, GPU utile, dégradation du débit avant refus, science inchangée.
+- Correction : les 24 B/échantillon de la référence sont heuristiques ; une ligne minimale ne garantit pas de tenir. Le spool beta est CPU-only et l'assemblage final reste un chantier mémoire distinct.
+- [x] Réévaluation des sources et plan durable ; aucune nouvelle validation du run Windows (outil : `Invalid system.run request: raw-command-mismatch`).
+- [ ] **A0** — preuve M33, mesure complète par phase, contrat mémoire et témoins scientifiques.
+- [ ] **A1** — plan scientifique séparé de l'exécution, budget commun et admission cohérente.
+- [ ] **A2** — préparation, cache et scratch par fenêtres bornées.
+- [ ] **A3** — réduction canonique CPU/GPU par micro-blocs spatiaux.
+- [ ] **A4** — assemblage, finition et FITS bornés de bout en bout.
+- [ ] **A5** — adaptation sous pression, reprise, prefetch et débit.
+- [ ] **A6** — M33 complet, grands canevas, faible mémoire et GPU physique.
+
+**Priorité recommandée : ce moteur avant ZGF/interface**, sans lancement implicite.
+Conserver les acquis M0–M6. Pas de baisse automatique du halo/rejet/précision,
+pas de refonte globale du dépôt et pas de publication autorisée par ce plan.
+
+---
+
+## État de référence (bilan du 5 novembre)
+
+- Version publiée : **5.1.1**, `origin/beta` = `origin/main` =
+  `f8acdbb0ec34bef7dd21e69deadf9352103fdc3c` (refs locales constatées).
+- Run Windows M45 `WCSfix_2` réussi, reprise ZeGrid et correctifs WCS/IO intégrés.
+  Aucun P0/P1 produit bloquant identifié dans le bilan du 5 novembre ; cela ne
+  constitue pas une qualification exhaustive de toutes les plateformes.
+- Checkout local toujours en arrière de 29 commits ; modifications documentaires
+  préservées. Toute future implémentation partira d’une beta qualifiée en worktree isolé.
+- L’historique ci-dessous est conservé intégralement. Ses mentions anciennes
+  « WCS-01 non diagnostiqué », « non publié » ou « reste à faire » ne remplacent
+  pas cet état courant. Ne pas relancer des missions closes sur leur seule lecture.
+
+## Prochaine mission proposée — interface de préparation ZeGrid
+
+**ZM-ZEGRID-FILTER-UI — PLANIFIÉE, IMPLÉMENTATION NON LANCÉE.**
+
+Plan de vol et critères :
+[ZEGRID_FILTER_UI_FLIGHT_PLAN_20261105](docs/refactor/ZEGRID_FILTER_UI_FLIGHT_PLAN_20261105.md).
+
+- [x] Rédiger le plan de vol et l’ajouter à la TODO (documentation uniquement).
+- [ ] **ZGF-0** — baseline 5.1.1, archéologie ciblée, contrat aperçu/config/reprise.
+- [ ] **ZGF-1** — façade de préplanification partagée, fidèle et sans effets de bord.
+- [ ] **ZGF-2** — vue ZeGrid, sélection de fichiers, Auto/Manuel, configuration unique.
+- [ ] **ZGF-3** — overlay WCS exact, calcul asynchrone, cache, invalidation, charge 7 000 images.
+- [ ] **ZGF-4** — tests de propagation et non-régression, reprise, témoins interactifs, revue et acceptation.
+- [ ] **ZGF-5 (facultatif, après acceptation du socle)** — inspecteur de cellule au clic.
+
+**Ordre recommandé : ZGF-0 → ZGF-1 → ZGF-2 → ZGF-3 → ZGF-4.**
+Pas de toilettage global préalable ; seules les extractions nécessaires au contrat
+seront admises, caractérisées et revues. Un défaut critique nouveau sur les chemins
+touchés reste prioritaire. Aucun changement scientifique ni publication implicite.
+
+## Backlog indépendant — ne bloque pas la mission d’interface
+
+| ID de suivi | Reste réel / posture |
+| --- | --- |
+| PERF-P3-AB | A/B Windows/GPU Phase 3 `off/auto/auto/off` ; aucun gain revendiqué avant mesure |
+| WIN-DIAG | Cause native du `BrokenProcessPool` : forensic WER/minidump séparé, pas d’attribution sans preuve |
+| PLATFORM | Qualification complémentaire macOS, frozen/PyInstaller, solveurs externes et GPU physique |
+| PERF-01 (historique) | Top-K inter-tile séquentiel ; recherche/performance séparée avec comparaison scientifique |
+| ARCH-01…05 / SCI-07 | Dettes historiques à requalifier avant action ; aucun retrait global Tk/Phase 4.5 ni refonte monolithique préalable |
+| SCI-RESEARCH | Caldwell/R42–R45/calibration : recherche différée, protocole et données indépendantes nécessaires |
+| RELEASE | Tag, GitHub Release et installeur Windows : décision séparée |
+
+Les identifiants historiques sont conservés : l’A/B Phase 3 n’est pas renommé
+PERF-01, déjà utilisé pour le top-K dans ce fichier.
+
+---
+
+## Archive historique — état daté des missions précédentes
+
+Les sections suivantes gardent leur contenu original, leurs références et leurs
+preuves ; elles ne constituent pas la liste active à solder avant ZGF-0.
+
 # ZeMosaic — Architectural Cleanup R0–R3
 
 ## Statut et autorisation
@@ -483,3 +773,5 @@ fichiers » ni « moins de lignes à tout prix ».
   pendantes, artefacts/hash préservés). La cause native de la mort du process
   enfant Windows reste NON prouvée (voir
   `docs/zegrid_p0_resume_integrity_20261105.md`).
+
+</details>

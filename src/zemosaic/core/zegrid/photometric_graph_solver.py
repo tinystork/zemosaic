@@ -51,7 +51,9 @@ from zemosaic.core.zegrid.photometric_plan import (
     plan_sha256,
     validate_photometric_plan,
 )
+from zemosaic.core.zegrid.photometric_packed_mask import PackedPhotometricMask
 from zemosaic.core.zegrid.photometric_progress import Pass1Progress
+from zemosaic.core.zegrid.photometric_stream_edges import StreamingEdgeSelector
 from zemosaic.core.zegrid.photometric_weight_pass import measure_historical_weight_pass
 
 __all__ = ["solve_global_graph_photometric_plan"]
@@ -230,7 +232,7 @@ def solve_global_graph_photometric_plan(
     # Per-frame support, photometric mask and noise weights (full resolution).
     # ------------------------------------------------------------------
     support_px = np.zeros(n, dtype=np.int64)
-    phot_valid: list[np.ndarray] = []
+    phot_valid: list[PackedPhotometricMask] = []
 
     if prog_enabled:
         progress.start(
@@ -238,11 +240,11 @@ def solve_global_graph_photometric_plan(
             detail="A frames read/processed (exclusions included)",
         )
     zero_support_count = 0
-    data = valid = valid_i = None
+    data = valid = valid_i = pv = None
     for i in range(n):
         # Release every previous-frame plane reference BEFORE the next Step-A
         # read (including when the previous frame had zero support).
-        data = valid = valid_i = None
+        data = valid = valid_i = pv = None
         data, valid = _read_a(i, bboxes[i])
         if _stream is not None:
             _src_agg_h.update(str(frame_ids[i]).encode("utf-8"))
@@ -259,8 +261,9 @@ def solve_global_graph_photometric_plan(
         support_px[i] = int(np.count_nonzero(valid_i))
         if support_px[i] == 0:
             zero_support_count += 1
-            phot_valid.append(np.zeros_like(valid_i))
-            data = valid = valid_i = None
+            pv = np.zeros_like(valid_i)
+            phot_valid.append(PackedPhotometricMask(pv, bboxes[i]))
+            pv = data = valid = valid_i = None
             if prog_enabled:
                 progress.progress(
                     "frames", i + 1, total=n, item=i,
@@ -272,7 +275,8 @@ def solve_global_graph_photometric_plan(
             pv = valid_i & np.all(data < sat, axis=-1)
         else:
             pv = valid_i
-        phot_valid.append(pv)
+        phot_valid.append(PackedPhotometricMask(pv, bboxes[i]))
+        pv = None
         if prog_enabled:
             progress.progress(
                 "frames", i + 1, total=n, item=i,
@@ -287,7 +291,7 @@ def solve_global_graph_photometric_plan(
         )
 
     # NIT-2: release the final full-resolution frame plane references.
-    data = valid = valid_i = None
+    data = valid = valid_i = pv = None
 
     # ------------------------------------------------------------------
     # Sky/canvas bbox candidate overlaps: certified >= min_common (>= 256).
@@ -296,7 +300,9 @@ def solve_global_graph_photometric_plan(
     def _min_common(u: int, v: int) -> int:
         return _compute_min_common(int(support_px[u]), int(support_px[v]))
 
-    candidates: list[tuple[int, int, int, int, int, int, int]] = []
+    selector = StreamingEdgeSelector(
+        n, top_k, block_size=max(4096, n),
+    )
     if prog_enabled:
         _n_supported = int(np.count_nonzero(support_px > 0))
         _cand_total = _n_supported * (_n_supported - 1) // 2
@@ -328,54 +334,23 @@ def solve_global_graph_photometric_plan(
             min_req = _min_common(u, v)
             if (iy1 - iy0) * (ix1 - ix0) < min_req:
                 continue
-            common_uv = (phot_valid[u][iy0 - uy0:iy1 - uy0, ix0 - ux0:ix1 - ux0]
-                         & phot_valid[v][iy0 - vy0:iy1 - vy0, ix0 - vx0:ix1 - vx0])
-            n_common = int(np.count_nonzero(common_uv))
+            n_common = phot_valid[u].intersection_count(
+                phot_valid[v], (iy0, iy1, ix0, ix1),
+            )
             if n_common >= min_req:
-                candidates.append((n_common, u, v, iy0, iy1, ix0, ix1))
+                selector.add((n_common, u, v, iy0, iy1, ix0, ix1))
+    _n_certified = selector.candidates_added
     if prog_enabled:
         progress.end(
             "graph_candidates", done=_cand_done, total=_cand_total,
-            detail=f"certified_candidates={len(candidates)}",
+            detail=f"certified_candidates={_n_certified}",
         )
 
-    # Parsimonious top-k pruning: up to top_k incident candidates per frame
-    # (ties broken by (u, v)), largest n_common first.
-    incident: dict[int, list[tuple[int, int, int, int, int, int, int]]] = {}
-    for cand in candidates:
-        incident.setdefault(cand[1], []).append(cand)
-        incident.setdefault(cand[2], []).append(cand)
-    selected: set[tuple[int, int]] = set()
-    for lst in incident.values():
-        lst.sort(key=lambda c: (-c[0], c[1], c[2]))
-        for cand in lst[:top_k]:
-            selected.add((cand[1], cand[2]))
-
-    # Union-Find over the selected edges, then rescue: any remaining certified
-    # candidate (descending n_common) merging two distinct sets is added, so
-    # top-k pruning can never disconnect two acquisitions with a certified link.
-    parent = list(range(n))
-    rank = [0] * n
-
-    def find(a: int) -> int:
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]
-            a = parent[a]
-        return a
-
-    def union(a: int, b: int) -> bool:
-        ra, rb = find(a), find(b)
-        if ra == rb:
-            return False
-        if rank[ra] < rank[rb]:
-            ra, rb = rb, ra
-        parent[rb] = ra
-        if rank[ra] == rank[rb]:
-            rank[ra] += 1
-        return True
-
-    for (u, v) in selected:
-        union(u, v)
+    # Streaming top-k selection plus union-find rescue: finish() returns the
+    # selected candidates ordered by (u, v), then the rescue candidates in
+    # strict priority order. No O(E) candidate list/pair set is retained.
+    selected, rescue = selector.finish()
+    del selector
 
     used_edges: list[tuple[int, int, int, int, int, int, int]] = []
     if prog_enabled:
@@ -384,44 +359,36 @@ def solve_global_graph_photometric_plan(
             "graph_select", total=len(selected),
             detail="B top-k edge selection",
         )
-    for (u, v) in sorted(selected):
+    for cand in selected:
         if prog_enabled:
             _select_done += 1
             progress.progress(
                 "graph_select", _select_done,
-                total=len(selected), item=(u, v),
+                total=len(selected), item=(cand[1], cand[2]),
             )
-        for cand in candidates:
-            if cand[1] == u and cand[2] == v:
-                used_edges.append(cand)
-                break
+        used_edges.append(cand)
     if prog_enabled:
         progress.end(
             "graph_select", done=_select_done, total=len(selected),
             detail=f"selected_edges={len(selected)}",
         )
-    remaining = [c for c in candidates if (c[1], c[2]) not in selected]
-    remaining.sort(key=lambda c: (-c[0], c[1], c[2]))
     if prog_enabled:
         _rescue_done = 0
         progress.start(
-            "graph_rescue", total=len(remaining),
+            "graph_rescue", total=len(rescue),
             detail="B union-find rescue",
         )
-    for cand in remaining:
+    for cand in rescue:
         if prog_enabled:
             _rescue_done += 1
             progress.progress(
                 "graph_rescue", _rescue_done,
-                total=len(remaining), item=(cand[1], cand[2]),
+                total=len(rescue), item=(cand[1], cand[2]),
             )
-        n_common, u, v = cand[0], cand[1], cand[2]
-        if find(u) != find(v):
-            union(u, v)
-            used_edges.append(cand)
+        used_edges.append(cand)
     if prog_enabled:
         progress.end(
-            "graph_rescue", done=_rescue_done, total=len(remaining),
+            "graph_rescue", done=_rescue_done, total=len(rescue),
             detail=f"used_edges={len(used_edges)}",
         )
 
@@ -441,15 +408,14 @@ def solve_global_graph_photometric_plan(
     def _pair_observation(cand):
         """Measure one pair on its exact intersection; release crops on exit."""
         n_common, u, v, iy0, iy1, ix0, ix1 = cand
-        uy0, _uy1, ux0, _ux1 = bboxes[u]
-        vy0, _vy1, vx0, _vx1 = bboxes[v]
         u_data = u_valid = v_data = v_valid = None
         common = None
         try:
             u_data, u_valid = _read_c(u, (iy0, iy1, ix0, ix1))
             v_data, v_valid = _read_c(v, (iy0, iy1, ix0, ix1))
-            common = (phot_valid[u][iy0 - uy0:iy1 - uy0, ix0 - ux0:ix1 - ux0]
-                      & phot_valid[v][iy0 - vy0:iy1 - vy0, ix0 - vx0:ix1 - vx0])
+            common = phot_valid[u].intersection_mask(
+                phot_valid[v], (iy0, iy1, ix0, ix1),
+            )
             return measure_pair_observation(u_data, v_data, common, n_common)
         finally:
             u_data = u_valid = v_data = v_valid = None
@@ -572,7 +538,7 @@ def solve_global_graph_photometric_plan(
         # self-support satisfies common_support_px >= 256; otherwise it is a
         # clean disconnected singleton (insufficient photometric support).
         if support_px[0] > 0:
-            n_unsat = int(np.count_nonzero(phot_valid[0]))
+            n_unsat = phot_valid[0].count()
             if n_unsat >= MIN_PHOTOMETRIC_COMMON_PX:
                 max_common_px[0] = n_unsat
             else:
@@ -671,62 +637,92 @@ def solve_global_graph_photometric_plan(
                 queue.append(v)
 
         for c in range(3):
-            w_c = np.array([edge_weight[(cand[1], cand[2])][c] for cand in comp_edges], dtype=np.float64)
-            delta_c = np.array([edge_delta[(cand[1], cand[2])][c] for cand in comp_edges], dtype=np.float64)
+            try:
+                w_c = np.array([edge_weight[(cand[1], cand[2])][c] for cand in comp_edges], dtype=np.float64)
+                delta_c = np.array([edge_delta[(cand[1], cand[2])][c] for cand in comp_edges], dtype=np.float64)
 
-            W_c = diags(w_c, format="csc")
-            L_c = (A.T @ W_c @ A).tocsc()
-            lu = splu(L_c)
-            rhs = A.T @ (w_c * delta_c)
-            if nf > 0:
-                sol = lu.solve(rhs)
-                for j, i in enumerate(free):
-                    comp_offsets[node_position[i], c] = float(sol[j])
-            # anchor row stays exactly 0.0
+                W_c = diags(w_c, format="csc")
+                L_c = (A.T @ W_c @ A).tocsc()
+                lu = splu(L_c)
+                rhs = A.T @ (w_c * delta_c)
+                if nf > 0:
+                    sol = lu.solve(rhs)
+                    for j, i in enumerate(free):
+                        comp_offsets[node_position[i], c] = float(sol[j])
+                # anchor row stays exactly 0.0
 
-            # Uncertainty: diagonal of the RECENTERED covariance T Sigma_0 T^T
-            # (F1). Sigma_0 is the anchor-eliminated covariance (0 on anchor,
-            # L_c^{-1} on free); T = I - 1 p^T. Exact O(1)-extra-solve formula:
-            #   diag(T Sigma_0 T^T)_free = diag(Sigma_0)_free - 2 u_free + s_quad
-            #   diag(T Sigma_0 T^T)_anchor = s_quad
-            # with u_free = (Sigma_0 p)_free = lu.solve(p_free) and
-            # s_quad = p^T Sigma_0 p = p_free^T u_free.
-            if nf == 0:
-                sigma_global[anchor, c] = 0.0
-                uncertainty_method = "single_frame_exact_zero"
-            else:
-                u_free = lu.solve(p_free)
-                s_quad = float(np.dot(p_free, u_free))
-                if nf <= 512:
-                    inv_cols = lu.solve(np.eye(nf, dtype=np.float64))
-                    diag_inv = np.diag(inv_cols)
-                    uncertainty_method = "exact_recentered_splu"
+                # Uncertainty: diagonal of the RECENTERED covariance T Sigma_0 T^T
+                # (F1). Sigma_0 is the anchor-eliminated covariance (0 on anchor,
+                # L_c^{-1} on free); T = I - 1 p^T. Exact O(1)-extra-solve formula:
+                #   diag(T Sigma_0 T^T)_free = diag(Sigma_0)_free - 2 u_free + s_quad
+                #   diag(T Sigma_0 T^T)_anchor = s_quad
+                # with u_free = (Sigma_0 p)_free = lu.solve(p_free) and
+                # s_quad = p^T Sigma_0 p = p_free^T u_free.
+                if nf == 0:
+                    sigma_global[anchor, c] = 0.0
+                    uncertainty_method = "single_frame_exact_zero"
                 else:
-                    rng = np.random.default_rng(_RADEMACHER_SEED)
-                    Z = rng.choice([-1.0, 1.0], size=(nf, 32))
-                    X = lu.solve(Z)
-                    ldiag = np.maximum(L_c.diagonal(), 1e-12)
-                    diag_inv = np.maximum(np.mean(Z * X, axis=1), 1.0 / ldiag)
-                    uncertainty_method = "rademacher_32_recentered"
-                var_anchor = max(s_quad, 0.0)
-                var_free = np.maximum(diag_inv - 2.0 * u_free + s_quad, 0.0)
-                sigma_global[anchor, c] = float(np.sqrt(var_anchor))
-                for j, i in enumerate(free):
-                    sigma_global[i, c] = float(np.sqrt(var_free[j]))
+                    u_free = lu.solve(p_free)
+                    s_quad = float(np.dot(p_free, u_free))
+                    if nf <= 512:
+                        inv_cols = lu.solve(np.eye(nf, dtype=np.float64))
+                        diag_inv = np.diag(inv_cols)
+                        uncertainty_method = "exact_recentered_splu"
+                    else:
+                        rng = np.random.default_rng(_RADEMACHER_SEED)
+                        Z = rng.choice([-1.0, 1.0], size=(nf, 32))
+                        X = lu.solve(Z)
+                        ldiag = np.maximum(L_c.diagonal(), 1e-12)
+                        diag_inv = np.maximum(np.mean(Z * X, axis=1), 1.0 / ldiag)
+                        uncertainty_method = "rademacher_32_recentered"
+                    var_anchor = max(s_quad, 0.0)
+                    var_free = np.maximum(diag_inv - 2.0 * u_free + s_quad, 0.0)
+                    sigma_global[anchor, c] = float(np.sqrt(var_anchor))
+                    for j, i in enumerate(free):
+                        sigma_global[i, c] = float(np.sqrt(var_free[j]))
 
-            # Weighted edge residual RMS.
-            if m > 0 and nf > 0:
-                # pred[r] = b_v - b_u for edge r (anchor column is zero).
-                resid = np.zeros(m, dtype=np.float64)
-                wsum = float(np.sum(w_c))
-                for r, (n_common, u, v, _y0, _y1, _x0, _x1) in enumerate(comp_edges):
-                    bv = 0.0 if v == anchor else comp_offsets[node_position[v], c]
-                    bu = 0.0 if u == anchor else comp_offsets[node_position[u], c]
-                    resid[r] = (bv - bu) - delta_c[r]
-                if wsum > 0.0:
-                    weighted_rms_rgb[c] = float(np.sqrt(float(np.sum(w_c * resid * resid)) / wsum))
-                else:
-                    weighted_rms_rgb[c] = 0.0
+                # Release the per-channel LU factor and covariance temporaries so
+                # the next channel cannot overlap this channel's buffers.
+                lu = None
+                inv_cols = None
+                diag_inv = None
+                Z = None
+                X = None
+                ldiag = None
+                L_c = None
+                W_c = None
+
+                # Weighted edge residual RMS.
+                if m > 0 and nf > 0:
+                    # pred[r] = b_v - b_u for edge r (anchor column is zero).
+                    resid = np.zeros(m, dtype=np.float64)
+                    wsum = float(np.sum(w_c))
+                    for r, (n_common, u, v, _y0, _y1, _x0, _x1) in enumerate(comp_edges):
+                        bv = 0.0 if v == anchor else comp_offsets[node_position[v], c]
+                        bu = 0.0 if u == anchor else comp_offsets[node_position[u], c]
+                        resid[r] = (bv - bu) - delta_c[r]
+                    if wsum > 0.0:
+                        weighted_rms_rgb[c] = float(np.sqrt(float(np.sum(w_c * resid * resid)) / wsum))
+                    else:
+                        weighted_rms_rgb[c] = 0.0
+                w_c = None
+                delta_c = None
+            finally:
+                lu = None
+                inv_cols = None
+                diag_inv = None
+                Z = None
+                X = None
+                ldiag = None
+                L_c = None
+                W_c = None
+                w_c = None
+                delta_c = None
+                rhs = None
+                sol = None
+                u_free = None
+                var_free = None
+                resid = None
 
         # Cycle closure residuals over spanning-tree chords.
         chord_pairs = []
@@ -942,7 +938,7 @@ def solve_global_graph_photometric_plan(
         "top_k": int(top_k),
         "n_frames": int(n),
         "n_frames_with_support": int(len(nodes_with_support)),
-        "n_certified_candidates": int(len(candidates)),
+        "n_certified_candidates": int(_n_certified),
         "n_selected_edges": int(len(selected)),
         "n_used_edges": int(len(kept_edges)),
         "n_components": int(len(diag_components)),

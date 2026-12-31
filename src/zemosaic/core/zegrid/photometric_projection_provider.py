@@ -63,6 +63,7 @@ import numpy as np
 from zemosaic.core.zegrid.photometric_projection_store import (
     ProjectionRef,
     ProjectionStore,
+    ProjectionStoreError,
     _attach_secondary,
     projection_nbytes,
     read_projection_crop,
@@ -120,6 +121,116 @@ def _check_bbox(bbox, footprint) -> tuple[int, int, int, int]:
             f"({fy0}, {fy1}, {fx0}, {fx1})"
         )
     return (y0, y1, x0, x1)
+
+
+class _PrefillStoreProxy:
+    """Synchronous store proxy for one explicit prefill attempt.
+
+    Enforces, before every stage, that free space at the context root is at
+    least ``nbytes + reserve_bytes``, checks index/bbox/no-duplicate, stages
+    only into the real parent store and keeps the produced refs by index until
+    the caller verifies the complete tuple.
+    """
+
+    __slots__ = (
+        "_store",
+        "_bboxes",
+        "_root",
+        "_reserve_bytes",
+        "_on_staged",
+        "_n",
+        "_disk_error",
+        "_zemosaic_projection_pool_stopped",
+        "staged",
+    )
+
+    def __init__(
+        self, store, *, bboxes, root, reserve_bytes, on_staged=None
+    ) -> None:
+        if on_staged is not None and not callable(on_staged):
+            raise TypeError(
+                f"on_staged must be callable or None, got {on_staged!r}"
+            )
+        self._store = store
+        self._bboxes = bboxes
+        self._root = root
+        self._reserve_bytes = reserve_bytes
+        self._on_staged = on_staged
+        self._n = len(bboxes)
+        # Exact exception object raised by this proxy for a disk probe,
+        # reserve or real store.stage OSError only. Cleared by the caller.
+        self._disk_error = None
+        # Positive stop witness: no pool error path ran yet.
+        self._zemosaic_projection_pool_stopped = True
+        self.staged: dict[int, ProjectionRef] = {}
+
+    def stage(self, index, bbox, rgb, valid):
+        if isinstance(index, bool) or not isinstance(index, (int, np.integer)):
+            raise ProjectionStoreError(
+                f"prefill stage index must be an integer, got {index!r}"
+            )
+        index = int(index)
+        if index < 0 or index >= self._n:
+            raise ProjectionStoreError(
+                f"prefill stage index {index} out of range (0 <= index < {self._n})"
+            )
+        if (
+            not isinstance(bbox, (tuple, list))
+            or len(bbox) != 4
+            or any(
+                isinstance(v, bool) or not isinstance(v, (int, np.integer))
+                for v in bbox
+            )
+        ):
+            raise ProjectionStoreError(
+                f"prefill stage bbox must be a 4-tuple of plain ints, got {bbox!r}"
+            )
+        bbox = tuple(int(v) for v in bbox)
+        expected = self._bboxes[index]
+        if bbox != expected:
+            raise ProjectionStoreError(
+                f"prefill stage bbox {bbox!r} does not match expected "
+                f"{expected!r} for index {index}"
+            )
+        if index in self.staged:
+            raise ProjectionStoreError(
+                f"prefill stage index {index} already staged"
+            )
+        nbytes = projection_nbytes(expected)
+        try:
+            free = shutil.disk_usage(self._root).free
+        except OSError as exc:
+            self._disk_error = exc
+            raise
+        if free < nbytes + self._reserve_bytes:
+            exc = OSError(
+                f"insufficient free disk {free} bytes at {self._root!r} for "
+                f"prefill stage {index} ({nbytes} bytes + reserve "
+                f"{self._reserve_bytes} bytes)"
+            )
+            self._disk_error = exc
+            raise exc
+        try:
+            ref = self._store.stage(index, expected, rgb, valid)
+        except OSError as exc:
+            self._disk_error = exc
+            raise
+        if (
+            not isinstance(ref, ProjectionRef)
+            or ref.index != index
+            or tuple(int(v) for v in ref.bbox) != expected
+            or ref.nbytes != nbytes
+        ):
+            raise ProjectionStoreError(
+                f"prefill store returned an inconsistent ProjectionRef for "
+                f"index {index}: {ref!r}"
+            )
+        self.staged[index] = ref
+        # Parent-only notification strictly AFTER validation and real insertion
+        # into self.staged: (monotone written count, frame index).
+        if self._on_staged is not None:
+            self._on_staged(len(self.staged), index)
+        return ref
 
 
 class ProjectionReuseProvider:
@@ -186,6 +297,9 @@ class ProjectionReuseProvider:
         self._admitted = False
         self._bypass = False
         self._fallback_reason = None
+        self._prefill_attempted = False
+        self._prefill_in_progress = False
+        self._prefill_disk_failed = False
 
         # Read-only observable state (preserved after exit for diagnostics).
         self._refs: list = [None] * self._n
@@ -303,6 +417,10 @@ class ProjectionReuseProvider:
 
     def read_crop(self, index: int, bbox: tuple[int, int, int, int]):
         """Read a crop, staging each full frame plane at most once."""
+        if self._prefill_in_progress:
+            raise RuntimeError(
+                "read_crop is not reentrant while try_prefill is running"
+            )
         self.last_read_breakdown = None
         index = _check_index(index, self._n)
         bbox = _check_bbox(bbox, self._bboxes[index])
@@ -369,6 +487,305 @@ class ProjectionReuseProvider:
         self._staged_bytes = self._store.staged_bytes
         return data, valid
 
+    # -- explicit prefill (J5, inactive unless called) ------------------------
+
+    def try_prefill(
+        self,
+        *,
+        serial_peak_bytes,
+        ram_budget_bytes,
+        live_available_bytes_fn,
+        cpu_slots,
+        requested_workers,
+        legacy_worker_limit,
+        on_staged=None,
+    ):
+        """One explicit, opt-in prefill attempt through J4, before any read.
+
+        Only valid once in an active, fresh (no read yet) context. Returns the
+        J3 decision when J4 ran, or ``None`` when the initial disk admission
+        had already been refused (no J4 call, context stays direct). A serial
+        J4 decision leaves the lazy read path unchanged (no refs published).
+        On any error, stage failure, inconsistency or factor drift no ref is
+        exposed, the cache is bypassed with an explicit reason, the store is
+        abandoned via close (retryable) and the original exception propagates.
+        """
+        if self._prefill_in_progress:
+            raise RuntimeError("ProjectionReuseProvider.try_prefill is not reentrant")
+        if self._prefill_attempted:
+            raise RuntimeError(
+                "ProjectionReuseProvider.try_prefill is single-use per context"
+            )
+        if not self._active or self._closed:
+            raise RuntimeError(
+                "ProjectionReuseProvider.try_prefill requires an active context"
+            )
+        if (
+            self._direct_reads
+            or self._cache_hits
+            or self._staged_bytes
+            or any(ref is not None for ref in self._refs)
+        ):
+            raise RuntimeError(
+                "ProjectionReuseProvider.try_prefill requires a fresh context "
+                "before any read"
+            )
+        if on_staged is not None and not callable(on_staged):
+            raise TypeError(
+                f"on_staged must be callable or None, got {on_staged!r}"
+            )
+
+        # Single attempt, even when admission was already refused.
+        self._prefill_attempted = True
+        if not self._admitted or self._store is None:
+            # Initial disk admission refused: keep direct, never call J4.
+            return None
+
+        self._prefill_in_progress = True
+        proxy = None
+        try:
+            # Local imports: opt-in only, no import cycle.
+            from zemosaic import zemosaic_zegrid_mode as zz
+            from zemosaic.core.zegrid import geometry as zg
+            from zemosaic.core.zegrid import photometric_pair_runtime as ppr
+            from zemosaic.core.zegrid.photometric_provider import (
+                FitsWcsPhotometricProvider,
+            )
+            from zemosaic.core.zegrid.photometric_projection_dispatch import (
+                try_build_projection_batch,
+            )
+
+            provider = self._provider
+            if type(provider) is not FitsWcsPhotometricProvider:
+                raise ValueError(
+                    "projection prefill requires an exact "
+                    "FitsWcsPhotometricProvider (no custom provider)"
+                )
+            if getattr(provider, "_decode_fn", None) is not zz._gauge_decode:
+                raise ValueError(
+                    "projection prefill requires decode_fn is "
+                    "zemosaic_zegrid_mode._gauge_decode (no custom decoder)"
+                )
+
+            frames = tuple(provider._frames)
+            canvas = provider._canvas
+            self._verify_fits_identity(frames, canvas, zg)
+
+            snapshot = ppr._snapshot_parent_factors(frames)
+            if snapshot is None:
+                relative_factors = tuple(None for _ in range(self._n))
+            else:
+                converted = []
+                for fid in self._frame_ids:
+                    if fid not in snapshot:
+                        raise RuntimeError(
+                            "projection prefill: factor snapshot is missing "
+                            f"frame {fid!r}"
+                        )
+                    converted.append(snapshot[fid])
+                relative_factors = tuple(converted)
+
+            proxy = _PrefillStoreProxy(
+                self._store,
+                bboxes=tuple(self._bboxes),
+                root=self._root,
+                reserve_bytes=self._reserve_bytes,
+                on_staged=on_staged,
+            )
+            decision, refs = try_build_projection_batch(
+                frames=frames,
+                bboxes=tuple(self._bboxes),
+                relative_factors=relative_factors,
+                canvas=canvas,
+                store=proxy,
+                serial_peak_bytes=serial_peak_bytes,
+                ram_budget_bytes=ram_budget_bytes,
+                live_available_bytes_fn=live_available_bytes_fn,
+                cpu_slots=cpu_slots,
+                requested_workers=requested_workers,
+                legacy_worker_limit=legacy_worker_limit,
+            )
+
+            pool_workers = getattr(decision, "pool_workers", None)
+            if isinstance(pool_workers, bool) or not isinstance(
+                pool_workers, (int, np.integer)
+            ):
+                raise RuntimeError(
+                    "projection prefill: J4 returned a decision without a "
+                    f"valid pool_workers: {pool_workers!r}"
+                )
+            pool_workers = int(pool_workers)
+            if pool_workers == 0:
+                if refs is not None or proxy.staged or self._store.staged_bytes != 0:
+                    raise RuntimeError(
+                        "projection prefill: serial J4 decision with staged "
+                        "entries or refs"
+                    )
+                verified_refs = None
+            else:
+                verified_refs = self._verify_prefilled_refs(refs, proxy)
+
+            # Revalidate factors after J4 even when the decision is serial and
+            # before any ref is exposed.
+            ppr._verify_parent_factors(frames, snapshot)
+
+            if pool_workers != 0:
+                self._refs = list(verified_refs)
+                self._staged_bytes = self._store.staged_bytes
+            return decision
+        except BaseException as exc:
+            disk_attested = False
+            if proxy is not None:
+                disk_attested = (
+                    exc is proxy._disk_error
+                    and getattr(
+                        proxy, "_zemosaic_projection_pool_stopped", True
+                    ) is True
+                    and getattr(
+                        exc, "_zemosaic_projection_pool_stopped", True
+                    ) is True
+                )
+                proxy._disk_error = None
+            self._invalidate_prefill(exc)
+            if disk_attested and self._closed:
+                self._prefill_disk_failed = True
+            raise
+        finally:
+            self._prefill_in_progress = False
+
+    def _verify_fits_identity(self, frames, canvas, zg) -> None:
+        """Check provider frames/canvas/bboxes/shapes against the context."""
+        if len(frames) != self._n:
+            raise RuntimeError(
+                f"projection prefill: provider frames count {len(frames)} != "
+                f"{self._n}"
+            )
+        provider = self._provider
+        if tuple(provider.frame_ids) != tuple(self._frame_ids):
+            raise RuntimeError(
+                "projection prefill: provider frame_ids/order changed since "
+                "context entry"
+            )
+        provider_bboxes = tuple(
+            tuple(int(v) for v in bbox) for bbox in provider.bboxes
+        )
+        if provider_bboxes != tuple(self._bboxes):
+            raise RuntimeError(
+                "projection prefill: provider bboxes/order changed since "
+                "context entry"
+            )
+        provider_shapes = tuple(
+            (int(h), int(w)) for h, w in provider.source_shapes_hw
+        )
+        if provider_shapes != tuple(self._source_shapes_hw):
+            raise RuntimeError(
+                "projection prefill: provider source_shapes_hw changed since "
+                "context entry"
+            )
+        if not isinstance(canvas, zg.GlobalCanvas):
+            raise RuntimeError(
+                "projection prefill: provider canvas is not a "
+                "geometry.GlobalCanvas"
+            )
+        height, width = int(canvas.height), int(canvas.width)
+        if height <= 0 or width <= 0:
+            raise RuntimeError(
+                "projection prefill: provider canvas dimensions must be positive"
+            )
+        for position, frame in enumerate(frames):
+            logical_path = getattr(
+                getattr(frame, "frame_id", None), "logical_path", None
+            )
+            if logical_path != self._frame_ids[position]:
+                raise RuntimeError(
+                    "projection prefill: provider frame identity/order changed "
+                    f"at position {position}"
+                )
+            shape_hw = getattr(frame, "shape_hw", None)
+            if not isinstance(shape_hw, (tuple, list)) or len(shape_hw) != 2:
+                raise RuntimeError(
+                    "projection prefill: frame shape_hw is invalid at position "
+                    f"{position}"
+                )
+            frame_shape = (int(shape_hw[0]), int(shape_hw[1]))
+            if frame_shape != self._source_shapes_hw[position]:
+                raise RuntimeError(
+                    "projection prefill: frame shape_hw does not match the "
+                    f"context at position {position}"
+                )
+            y0, y1, x0, x1 = self._bboxes[position]
+            if not (0 <= y0 < y1 <= height and 0 <= x0 < x1 <= width):
+                raise RuntimeError(
+                    f"projection prefill: bbox {self._bboxes[position]!r} is "
+                    "not contained in canvas"
+                )
+
+    def _verify_prefilled_refs(self, refs, proxy):
+        """Verify the complete J4 ref tuple against the actually staged refs."""
+        if not isinstance(refs, tuple):
+            raise RuntimeError("projection prefill: J4 refs must be a tuple")
+        if len(refs) != self._n:
+            raise RuntimeError(
+                f"projection prefill: refs length {len(refs)} != {self._n}"
+            )
+        if len(proxy.staged) != self._n or set(proxy.staged) != set(range(self._n)):
+            raise RuntimeError(
+                "projection prefill: staged entries are incomplete or contain "
+                "duplicates"
+            )
+        total = 0
+        verified = []
+        for index, ref in enumerate(refs):
+            staged = proxy.staged.get(index)
+            if not isinstance(ref, ProjectionRef) or staged is None or ref != staged:
+                raise RuntimeError(
+                    "projection prefill: returned ref does not match the ref "
+                    f"actually staged for index {index}"
+                )
+            if ref.index != index:
+                raise RuntimeError(
+                    "projection prefill: ref index mismatch at index "
+                    f"{index}: {ref.index}"
+                )
+            if tuple(int(v) for v in ref.bbox) != self._bboxes[index]:
+                raise RuntimeError(
+                    "projection prefill: ref bbox mismatch at index "
+                    f"{index}: {ref.bbox!r}"
+                )
+            nbytes = projection_nbytes(self._bboxes[index])
+            if ref.nbytes != nbytes:
+                raise RuntimeError(
+                    "projection prefill: ref nbytes mismatch at index "
+                    f"{index}: {ref.nbytes} != {nbytes}"
+                )
+            total += ref.nbytes
+            verified.append(ref)
+        if total != self._required_bytes:
+            raise RuntimeError(
+                f"projection prefill: total refs bytes {total} != "
+                f"required_bytes {self._required_bytes}"
+            )
+        if self._store.staged_bytes != self._required_bytes:
+            raise RuntimeError(
+                f"projection prefill: store staged_bytes "
+                f"{self._store.staged_bytes} != required_bytes "
+                f"{self._required_bytes}"
+            )
+        return tuple(verified)
+
+    def _invalidate_prefill(self, exc) -> None:
+        """Bypass the cache, abandon the store and keep ``exc`` primary."""
+        self._bypass = True
+        self._fallback_reason = f"prefill failed: {exc}"
+        self._refs = [None] * self._n
+        self._staged_bytes = 0
+        if self._closed:
+            return
+        try:
+            self.close()
+        except BaseException as cleanup_exc:
+            _attach_secondary(exc, cleanup_exc)
+
     # -- read-only delegates --------------------------------------------------
 
     @property
@@ -410,6 +827,12 @@ class ProjectionReuseProvider:
     def is_closed(self) -> bool:
         """True once store cleanup has succeeded."""
         return self._closed
+
+    @property
+    def prefill_disk_failed(self) -> bool:
+        """Read-only: True only after an attested disk-stage OSError, with
+        successful cleanup and a confirmed pool stop."""
+        return self._prefill_disk_failed
 
     @property
     def direct_reads(self) -> int:

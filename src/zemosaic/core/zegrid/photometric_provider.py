@@ -38,7 +38,12 @@ LRU read cache (at most 4 entries, cached only for Step C). Step A reads go
 through ``_stream.read_frame`` and are never cached; Step C reads go through
 ``_stream.read_crop`` and are the only ones eligible for the cache. A
 conservative preflight raises ``MemoryError`` before any read when the estimated
-peak exceeds ``ram_budget_bytes``.
+peak exceeds ``ram_budget_bytes``. Exact ``FitsWcsPhotometricProvider``
+instances use the L9 serial planning budget (:func:`estimate_serial_budget`)
+with their authoritative source shapes, strategy and effective mesh; generic
+providers, including subclasses of the FITS provider, keep the conservative
+quadratic ``_estimate_peak_bytes`` preflight. The FITS boundary matches the
+exact-type guards used by the direct and reused pair pools.
 """
 
 from __future__ import annotations
@@ -56,7 +61,10 @@ from astropy.wcs import WCS
 from zemosaic.core.zegrid import execution as zxe
 from zemosaic.core.zegrid import geometry as zg
 from zemosaic.core.zegrid import photometric as zph
-from zemosaic.core.zegrid.photometric_progress import Pass1IoMetrics
+from zemosaic.core.zegrid.photometric_progress import (
+    Pass1IoMetrics,
+    Pass1Progress,
+)
 from zemosaic.core.zegrid.photometric_graph_solver import (
     solve_global_graph_photometric_plan,
 )
@@ -65,6 +73,9 @@ from zemosaic.core.zegrid.photometric_hybrid_solver import (
     solve_hybrid_two_pass_photometric_plan,
 )
 from zemosaic.core.zegrid.photometric_plan import PhotometricPlan
+from zemosaic.core.zegrid.photometric_serial_budget import (
+    estimate_serial_budget,
+)
 
 __all__ = [
     "solve_provider_photometric_plan",
@@ -144,6 +155,8 @@ class ProjectionReuseRequest:
     A limit of one selects serial execution for cached pairs.
     ``on_status`` is an optional callable receiving plain-dict status reports
     (counters only, never path data).
+    ``prefill`` (strict ``bool``, default ``False``) opts into one explicit J5
+    prefill attempt through the private M3d7 batch dispatch before any read.
     """
 
     root: object
@@ -151,6 +164,7 @@ class ProjectionReuseRequest:
     reserve_bytes: object
     legacy_worker_limit: object
     on_status: object = None
+    prefill: bool = False
 
     def __post_init__(self) -> None:
         root = self.root
@@ -193,6 +207,11 @@ class ProjectionReuseRequest:
             raise TypeError(
                 f"on_status must be callable or None, got {on_status!r}"
             )
+        prefill = self.prefill
+        if type(prefill) is not bool:
+            raise ValueError(
+                f"prefill must be a bool, got {prefill!r}"
+            )
         object.__setattr__(self, "root", os.fspath(root))
         object.__setattr__(self, "max_bytes", max_bytes)
         object.__setattr__(self, "reserve_bytes", reserve_bytes)
@@ -209,6 +228,11 @@ def _estimate_peak_bytes(
     solver_kwargs: dict,
 ) -> int:
     """Conservative upper bound of the solver's transient peak (bytes).
+
+    This is the generic provider preflight for providers without confirmed
+    FITS provenance. ``FitsWcsPhotometricProvider`` is admitted through the
+    L9 serial planning budget (:func:`estimate_serial_budget`) instead; this
+    quadratic candidate/edge model is deliberately not used for it.
 
     Terms (all documented upper bounds, never a universal RSS promise):
 
@@ -267,6 +291,85 @@ def _estimate_peak_bytes(
             n_zc = (W_sky + zone_step - 1) // zone_step
             zones = n_zr * n_zc * (_ZONE_FIXED_BYTES + _ZONE_BYTES_PER_FRAME * n)
     return decode + reproject + masks + candidates + dense + zones + cache_bytes
+
+
+def _validate_source_shapes_hw(source_shapes, n: int) -> list[tuple[int, int]]:
+    """Validate a provider's per-frame source shapes as plain positive ints."""
+    if len(source_shapes) != n:
+        raise ValueError(
+            f"provider.source_shapes_hw must have {n} entries, got "
+            f"{len(source_shapes)}"
+        )
+    validated = []
+    for shape in source_shapes:
+        if (not isinstance(shape, (tuple, list)) or len(shape) != 2
+                or any(isinstance(v, bool) for v in shape)
+                or any(not isinstance(v, (int, np.integer)) for v in shape)):
+            raise ValueError(
+                f"provider.source_shapes_hw entries must be 2-tuples of "
+                f"plain ints, got {shape!r}"
+            )
+        h, w = int(shape[0]), int(shape[1])
+        if h <= 0 or w <= 0:
+            raise ValueError(
+                f"provider.source_shapes_hw entries must be positive, got "
+                f"{shape!r}"
+            )
+        validated.append((h, w))
+    return validated
+
+
+def _fits_source_shapes_hw(provider, n: int) -> list[tuple[int, int]]:
+    """Return authoritative FITS source shapes from the descriptor shape_hw.
+
+    Missing, invalid or descriptor-inconsistent original shapes are refused;
+    FITS plans never substitute the projected bbox for the source shape.
+    The outer container must already be a concrete list or tuple: mappings
+    (including tuple-keyed mappings), generators, iterators, ndarrays,
+    strings, bytes and scalars are rejected without conversion or iteration.
+    """
+    raw_shapes = getattr(provider, "source_shapes_hw", None)
+    if raw_shapes is None:
+        raise ValueError(
+            "FITS provider source_shapes_hw is missing; refusing to "
+            "substitute bbox shapes"
+        )
+    if not isinstance(raw_shapes, (list, tuple)):
+        raise ValueError(
+            "FITS provider source_shapes_hw must be a list or tuple, got "
+            f"{type(raw_shapes).__name__}"
+        )
+    source_shapes = _validate_source_shapes_hw(raw_shapes, n)
+
+    frames = getattr(provider, "_frames", None)
+    if not isinstance(frames, (list, tuple)) or len(frames) != n:
+        raise ValueError(
+            "FITS provider descriptor frames are missing or inconsistent "
+            f"with frame_ids (expected {n})"
+        )
+    descriptor_shapes = []
+    for frame in frames:
+        shape = getattr(frame, "shape_hw", None)
+        if (not isinstance(shape, (tuple, list)) or len(shape) != 2
+                or any(isinstance(v, bool) for v in shape)
+                or any(not isinstance(v, (int, np.integer)) for v in shape)):
+            raise ValueError(
+                "FITS provider descriptor shape_hw must be a 2-tuple of "
+                f"plain ints, got {shape!r}"
+            )
+        h, w = int(shape[0]), int(shape[1])
+        if h <= 0 or w <= 0:
+            raise ValueError(
+                f"FITS provider descriptor shape_hw must be positive, got "
+                f"{shape!r}"
+            )
+        descriptor_shapes.append((h, w))
+    if source_shapes != descriptor_shapes:
+        raise ValueError(
+            "FITS provider source_shapes_hw is inconsistent with descriptor "
+            f"shape_hw: {source_shapes!r} != {descriptor_shapes!r}"
+        )
+    return descriptor_shapes
 
 
 class _ValidatingStream:
@@ -438,45 +541,65 @@ def solve_provider_photometric_plan(
     if len(set(frame_ids)) != n:
         raise ValueError("provider.frame_ids contains duplicate values")
     bboxes = [_validate_bbox(b) for b in bboxes]
-    source_shapes = getattr(provider, "source_shapes_hw", None)
-    if source_shapes is None:
-        source_shapes = [(b[1] - b[0], b[3] - b[2]) for b in bboxes]
+    # Match the exact-type provenance guards used by the pair pool paths:
+    # subclasses stay on the generic conservative preflight.
+    is_fits = type(provider) is FitsWcsPhotometricProvider
+    if is_fits:
+        source_shapes = _fits_source_shapes_hw(provider, n)
     else:
-        source_shapes = list(source_shapes)
-        if len(source_shapes) != n:
-            raise ValueError(
-                f"provider.source_shapes_hw must have {n} entries, got "
-                f"{len(source_shapes)}"
+        source_shapes = getattr(provider, "source_shapes_hw", None)
+        if source_shapes is None:
+            source_shapes = [(b[1] - b[0], b[3] - b[2]) for b in bboxes]
+        else:
+            source_shapes = _validate_source_shapes_hw(
+                list(source_shapes), n,
             )
-        validated = []
-        for shape in source_shapes:
-            if (not isinstance(shape, (tuple, list)) or len(shape) != 2
-                    or any(isinstance(v, bool) for v in shape)
-                    or any(not isinstance(v, (int, np.integer)) for v in shape)):
-                raise ValueError(
-                    f"provider.source_shapes_hw entries must be 2-tuples of "
-                    f"plain ints, got {shape!r}"
-                )
-            h, w = int(shape[0]), int(shape[1])
-            if h <= 0 or w <= 0:
-                raise ValueError(
-                    f"provider.source_shapes_hw entries must be positive, got "
-                    f"{shape!r}"
-                )
-            validated.append((h, w))
-        source_shapes = validated
 
     # Conservative preflight: refuse before any read when the estimate exceeds
-    # the budget (never allocate out of budget).
-    estimate = _estimate_peak_bytes(
-        n, bboxes, source_shapes, cache_bytes,
-        strategy=strategy, solver_kwargs=solver_kwargs,
-    )
-    if estimate > ram_budget_bytes:
-        raise MemoryError(
-            f"photometric provider preflight: estimated peak {estimate} bytes "
-            f"exceeds ram_budget_bytes {ram_budget_bytes}"
+    # the budget (never allocate out of budget). FITS/WCS plans use the L9
+    # serial planning budget (real source shapes, strategy and effective mesh);
+    # generic providers keep the conservative _estimate_peak_bytes model.
+    if is_fits:
+        fits_lower_bound = 2048 * n + cache_bytes
+        if fits_lower_bound > ram_budget_bytes:
+            raise MemoryError(
+                "photometric provider preflight: FITS lower bound "
+                f"{fits_lower_bound} bytes (preflight_scratch_bytes="
+                f"{2048 * n}, cache_bytes={cache_bytes}) exceeds "
+                f"ram_budget_bytes {ram_budget_bytes}"
+            )
+        serial_budget = estimate_serial_budget(
+            bboxes,
+            source_shapes,
+            cache_bytes,
+            strategy=strategy,
+            solver_kwargs=solver_kwargs,
         )
+        estimate = int(serial_budget.total_bytes)
+        if estimate > ram_budget_bytes:
+            raise MemoryError(
+                f"photometric provider preflight: estimated peak {estimate} "
+                f"bytes exceeds ram_budget_bytes {ram_budget_bytes} "
+                f"(FITS serial breakdown: retained="
+                f"{serial_budget.retained.subtotal_bytes}, source_decode="
+                f"{serial_budget.source_decode_bytes}, reprojection="
+                f"{serial_budget.reprojection_bytes}, cache="
+                f"{serial_budget.cache_bytes}, preflight_scratch="
+                f"{serial_budget.preflight_scratch_bytes}, sparse_assembly="
+                f"{serial_budget.sparse_assembly_bytes}, factorization="
+                f"{serial_budget.factorization_bytes}, covariance="
+                f"{serial_budget.covariance_bytes})"
+            )
+    else:
+        estimate = _estimate_peak_bytes(
+            n, bboxes, source_shapes, cache_bytes,
+            strategy=strategy, solver_kwargs=solver_kwargs,
+        )
+        if estimate > ram_budget_bytes:
+            raise MemoryError(
+                f"photometric provider preflight: estimated peak {estimate} "
+                f"bytes exceeds ram_budget_bytes {ram_budget_bytes}"
+            )
 
     # ------------------------------------------------------------------
     # Private opt-in: validated M3d7 projection cache + pair pool wiring.
@@ -595,6 +718,20 @@ def solve_provider_photometric_plan(
         _reuse_cm = contextlib.nullcontext()
 
     with _reuse_cm as reuse:
+        if reuse_request is not None and reuse_request.prefill:
+            # Explicit, private one-shot J5 prefill: before the stream exists,
+            # before any read and before any pair pool. Default (False) skips
+            # this block entirely: no probe, no status event.
+            _prefill_reuse_before_read(
+                reuse=reuse,
+                reuse_request=reuse_request,
+                pair_request=_pair_request,
+                pair_frames=pair_frames,
+                pair_factors=pair_factors,
+                serial_peak_bytes=estimate,
+                ram_budget_bytes=ram_budget_bytes,
+                pass1_progress=pass1_progress,
+            )
         stream_source = reuse if reuse is not None else provider
         stream = _ValidatingStream(stream_source, metrics=metrics)
         if cache_bytes > 0:
@@ -650,31 +787,204 @@ def solve_provider_photometric_plan(
         return plan
 
 
-def _fallback_code(reason: str | None) -> str | None:
+class _StageFailedDecision:
+    """Safe synthetic J3-style decision for the attested disk fallback."""
+
+    pool_workers = 0
+    reason = "stage_failed"
+
+
+_STAGE_FAILED_DECISION = _StageFailedDecision()
+
+
+def _fallback_code(reason: str | None, *, prefill_disk_failed: bool = False) -> str | None:
     """Map a raw fallback reason to a safe fixed code; never leak paths.
 
     ``None`` on success, ``"admission_refused"`` when admission was refused,
-    ``"stage_failed"`` when staging failed.
+    ``"stage_failed"`` when staging failed (including the attested prefill
+    disk fallback).
     """
     if reason is None:
         return None
+    if prefill_disk_failed:
+        return "stage_failed"
     if reason.startswith("stage failed"):
         return "stage_failed"
     return "admission_refused"
+
+
+def _prefill_reuse_before_read(
+    *,
+    reuse,
+    reuse_request,
+    pair_request,
+    pair_frames,
+    pair_factors,
+    serial_peak_bytes: int,
+    ram_budget_bytes: int,
+    pass1_progress=None,
+):
+    """Run one explicit J5 prefill attempt before the first read.
+
+    Verifies the initial parent factors, calls ``reuse.try_prefill`` exactly
+    once (single attempt, no retry; a J5 error propagates unchanged and the
+    enclosing context exit abandons the cache) then reports the optional
+    ``prefill`` status event and re-verifies the parent factors before any
+    read, even when no callback is installed.
+
+    When an observer is installed, the existing Pass-1 progress contract gets
+    a ``prefill`` stage (auto-prefixed ``gauge:pass1:prefill``): ``start``
+    before J4 with the real frame total, parent-side ``progress`` samples from
+    actually staged refs (monotone written count, frame index as item), and a
+    single truthful ``end`` after the lot is validated. The final N/N sample
+    is never emitted as progress before validation: the last notification is
+    retained for ``end``. Without callable progress no ``on_staged`` keyword
+    is passed to J5 and no event is emitted. The final factor guard runs
+    after the ``end`` callback and before any read.
+    """
+    from zemosaic.core.zegrid import (  # local: opt-in only, no cycle
+        photometric_pair_runtime as ppr,
+    )
+
+    ppr._verify_parent_factors(pair_frames, pair_factors)
+    observer = pass1_progress if callable(pass1_progress) else None
+    progress = Pass1Progress(observer) if observer is not None else None
+    total = len(pair_frames)
+    if progress is not None:
+        progress.start("prefill", total=total, detail="projection prefill")
+        # Re-verify after the start callback and before J5/J4.
+        ppr._verify_parent_factors(pair_frames, pair_factors)
+
+    prefill_kwargs = dict(
+        serial_peak_bytes=serial_peak_bytes,
+        ram_budget_bytes=ram_budget_bytes,
+        live_available_bytes_fn=lambda: ppr._read_live_available_bytes(
+            pair_request
+        ),
+        cpu_slots=pair_request.cpu_slots,
+        requested_workers=pair_request.requested_workers,
+        legacy_worker_limit=reuse_request.legacy_worker_limit,
+    )
+    if progress is not None:
+        retained = {"last": None}
+
+        def _on_staged(written, index):
+            # Parent-side: written is the monotone count of refs actually
+            # inserted into the proxy; index follows completion order. Hold
+            # the final N/N sample for the validated ``end`` event.
+            if written >= total:
+                retained["last"] = (written, index)
+                return
+            progress.progress("prefill", written, total=total, item=index)
+
+        prefill_kwargs["on_staged"] = _on_staged
+
+    disk_fallback = False
+    try:
+        decision = reuse.try_prefill(**prefill_kwargs)
+    except BaseException:
+        if not getattr(reuse, "prefill_disk_failed", False):
+            raise
+        # Attested disk-only prefill failure: the J5 context already
+        # bypassed the cache, invalidated refs and closed its store. Keep
+        # this same reuse for a direct read path and the existing direct
+        # pair-pool fallback; no second prefill and no partial cache.
+        decision = _STAGE_FAILED_DECISION
+        disk_fallback = True
+    if callable(reuse_request.on_status):
+        _prefill_status_report(reuse_request.on_status, reuse, decision)
+    # Factor guard after the optional callback and before the first read.
+    ppr._verify_parent_factors(pair_frames, pair_factors)
+    if progress is not None:
+        if disk_fallback:
+            progress.end(
+                "prefill",
+                done=0,
+                total=total,
+                detail="code=stage_failed direct reason=stage_failed",
+            )
+        elif decision is None:
+            progress.end(
+                "prefill",
+                done=0,
+                total=total,
+                detail=(
+                    "code=disk_refused direct reason="
+                    f"{_prefill_reason_code(decision)}"
+                ),
+            )
+        elif int(decision.pool_workers) == 0:
+            progress.end(
+                "prefill",
+                done=0,
+                total=total,
+                detail=(
+                    "code=lazy reason="
+                    f"{_prefill_reason_code(decision)}"
+                ),
+            )
+        else:
+            progress.end(
+                "prefill",
+                done=total,
+                total=total,
+                detail=f"workers={int(decision.pool_workers)}",
+            )
+        # Final factor guard AFTER the end callback and before any read.
+        ppr._verify_parent_factors(pair_frames, pair_factors)
+    return decision
+
+
+def _prefill_reason_code(decision) -> str:
+    """Safe fixed prefill reason code, never a path or raw message."""
+    if decision is None:
+        # Initial disk admission was refused: direct fallback, no J4 call.
+        return "disk_refused"
+    reason = getattr(decision, "reason", None)
+    if not isinstance(reason, str) or not reason:
+        raise RuntimeError(
+            f"projection prefill: J3 decision has no reason code: {reason!r}"
+        )
+    return reason
+
+
+def _prefill_status_report(on_status, reuse, decision) -> None:
+    """Report the single ``prefill`` status event (counters and codes only)."""
+    workers = 0
+    if decision is not None:
+        workers = int(decision.pool_workers)
+    on_status({
+        "phase": "prefill",
+        "cache_ready": reuse.is_admitted and reuse.fallback_reason is None,
+        "fallback_reason": _fallback_code(
+            reuse.fallback_reason,
+            prefill_disk_failed=getattr(reuse, "prefill_disk_failed", False),
+        ),
+        "prefill_workers": workers,
+        "prefill_reason": _prefill_reason_code(decision),
+        "direct_reads": reuse.direct_reads,
+        "cache_hits": reuse.cache_hits,
+        "staged_bytes": reuse.staged_bytes,
+        "required_bytes": reuse.required_bytes,
+    })
 
 
 def _status_report(on_status, phase: str, reuse) -> None:
     """Report an optional plain-dict status update (counters only, no paths).
 
     ``phase`` is ``"pair_selection"`` (before pair selection: cache readiness
-    and fallback reason) or ``"after_solve"`` (post-solve counters).
+    and fallback reason) or ``"after_solve"`` (post-solve counters). The
+    opt-in prefill event is reported by :func:`_prefill_status_report`.
     ``fallback_reason`` is a safe fixed code (None / admission_refused /
     stage_failed), never a raw exception or path.
     """
     on_status({
         "phase": phase,
         "cache_ready": reuse.is_admitted and reuse.fallback_reason is None,
-        "fallback_reason": _fallback_code(reuse.fallback_reason),
+        "fallback_reason": _fallback_code(
+            reuse.fallback_reason,
+            prefill_disk_failed=getattr(reuse, "prefill_disk_failed", False),
+        ),
         "direct_reads": reuse.direct_reads,
         "cache_hits": reuse.cache_hits,
         "staged_bytes": reuse.staged_bytes,

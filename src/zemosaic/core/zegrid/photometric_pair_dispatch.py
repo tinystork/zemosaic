@@ -34,6 +34,8 @@ from __future__ import annotations
 import time
 from numbers import Integral
 
+from zemosaic.core.zegrid.photometric_packed_mask import PackedPhotometricMask
+
 __all__ = ["run_ordered_edges"]
 
 
@@ -44,12 +46,19 @@ def _is_plain_int(value) -> bool:
 def _iter_jobs(pack_pair_job, used_edges, bboxes, phot_valid):
     for ordinal, cand in enumerate(used_edges):
         n_common, u, v, iy0, iy1, ix0, ix1 = cand
-        uy0, _uy1, ux0, _ux1 = bboxes[u]
-        vy0, _vy1, vx0, _vx1 = bboxes[v]
-        common = (
-            phot_valid[u][iy0 - uy0:iy1 - uy0, ix0 - ux0:ix1 - ux0]
-            & phot_valid[v][iy0 - vy0:iy1 - vy0, ix0 - vx0:ix1 - vx0]
-        )
+        pu = phot_valid[u]
+        pv = phot_valid[v]
+        if isinstance(pu, PackedPhotometricMask) and isinstance(
+            pv, PackedPhotometricMask
+        ):
+            common = pu.intersection_mask(pv, (iy0, iy1, ix0, ix1))
+        else:
+            uy0, _uy1, ux0, _ux1 = bboxes[u]
+            vy0, _vy1, vx0, _vx1 = bboxes[v]
+            common = (
+                pu[iy0 - uy0:iy1 - uy0, ix0 - ux0:ix1 - ux0]
+                & pv[iy0 - vy0:iy1 - vy0, ix0 - vx0:ix1 - vx0]
+            )
         try:
             job = pack_pair_job(ordinal, cand, common)
         finally:
