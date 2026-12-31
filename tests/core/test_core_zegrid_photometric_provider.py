@@ -200,7 +200,23 @@ def test_provider_step_c_reads_are_exact_intersections(strategy):
 
     bboxes = provider.bboxes
     assert provider.calls[:n] == [(i, bboxes[i]) for i in range(n)]
-    c_calls = provider.calls[n:]
+
+    # Step-C flow with cache_bytes=0: full support A, pair intersections C,
+    # then one full-bbox weight re-read per eligible frame through
+    # measure_historical_weight_pass (ascending eligible index order, no
+    # cache, no intersection criterion). Eligibility verified in both
+    # solvers and photometric_weight_pass.py for this fixture
+    # (seed 20261228): support_px > 0 on all frames and no disconnected
+    # singleton, so every frame of the scene is eligible in both solvers;
+    # no call is truncated or filtered.
+    weight_indices = list(range(n))  # verified eligible set of this fixture
+    assert weight_indices, "fixture must expose at least one eligible frame"
+    weight_suffix = [(i, bboxes[i]) for i in weight_indices]
+    assert provider.calls[-len(weight_indices):] == weight_suffix
+
+    # Step C is strictly the middle segment between the Step-A prefix and the
+    # weight-re-read suffix.
+    c_calls = provider.calls[n:len(provider.calls) - len(weight_indices)]
     assert len(c_calls) > 0
     assert len(c_calls) % 2 == 0
     for k in range(0, len(c_calls), 2):

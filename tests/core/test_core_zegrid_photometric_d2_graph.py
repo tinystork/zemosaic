@@ -18,6 +18,7 @@ import pytest
 from zemosaic.core.zegrid.photometric_graph_solver import (
     solve_global_graph_photometric_plan,
 )
+from zemosaic.core.canonical_stacking import CanonicalStackFailure
 from zemosaic.core.zegrid.photometric_plan import (
     ADMISSION_ADMITTED,
     ADMISSION_EXCLUDED_DISCONNECTED,
@@ -443,17 +444,18 @@ def test_d2_recentered_uncertainty_analytical_two_frame_equal_and_unequal_suppor
 # ---------------------------------------------------------------------------
 
 def test_d2_lone_frame_and_strict_top_k_validation():
-    # Lone valid 32x32 frame (1024 >= 256 px): admitted with exact identity.
+    # Sufficient support but zero dispersion: reject rather than invent a weight.
+    # The measurable lone-frame case is covered in the solver_weights tests.
     lone = AlignedFrameCrop(
         frame_id="lone", bbox=(0, 32, 0, 32),
         data=np.full((32, 32, 3), 1000.0, dtype=np.float32),
         valid=np.ones((32, 32), dtype=bool),
     )
-    plan = solve_global_graph_photometric_plan((lone,))
-    e = _entry_by_frame(plan)["lone"]
-    assert e.admission_status == ADMISSION_ADMITTED
-    assert e.offset_rgb == (0.0, 0.0, 0.0)
-    assert e.uncertainty_rgb == (0.0, 0.0, 0.0)
+    with pytest.raises(
+        CanonicalStackFailure,
+        match="no frame remains after quality weighting",
+    ):
+        solve_global_graph_photometric_plan((lone,))
 
     # Tiny 10x10 frame (100 < 256 px): clean disconnected singleton.
     tiny = AlignedFrameCrop(

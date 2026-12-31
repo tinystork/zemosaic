@@ -11,6 +11,7 @@ credit serial behavior, and no Legacy/resume reuse attempts.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -368,56 +369,55 @@ def test_reuse_helper_disk_failures_and_budget_arithmetic(
     with pytest.raises(RuntimeError, match="PROBE_BUG"):
         zz._pass1_projection_reuse_request(cache_root, 4, None)
 
-    # free = 10 GiB -> reserve = max(1 GiB, free // 2) = 5 GiB,
-    # max_bytes = min(64 GiB, free - reserve) = 5 GiB.
+    # free = 10 GiB -> reserve = 1 GiB, max_bytes = free - reserve = 9 GiB.
     free_10 = 10 * GIB
     monkeypatch.setattr(
         zz.shutil, "disk_usage",
-        lambda path: SimpleNamespace(free=free_10),
+        lambda path: SimpleNamespace(free=free_10, total=free_10 * 2),
     )
     request, reason = zz._pass1_projection_reuse_request(
         cache_root, 4, None,
     )
     assert reason is None and request is not None
     assert request.root == str(cache_root)
-    assert request.reserve_bytes == 5 * GIB
-    assert request.max_bytes == 5 * GIB
+    assert request.reserve_bytes == 1 * GIB
+    assert request.max_bytes == 9 * GIB
     assert request.legacy_worker_limit == 4
     assert request.on_status is None
     assert sorted(p.name for p in cache_root.iterdir()) == ["keep.txt"]
 
-    # Huge free space: capped at 64 GiB; worker_limit 0 -> limit 1.
+    # Huge free space: reserve = 1 GiB, max_bytes = free - reserve = 399 GiB.
     free_big = 400 * GIB
     monkeypatch.setattr(
         zz.shutil, "disk_usage",
-        lambda path: SimpleNamespace(free=free_big),
+        lambda path: SimpleNamespace(free=free_big, total=free_big * 2),
     )
     request, reason = zz._pass1_projection_reuse_request(
         cache_root, 0, None,
     )
     assert reason is None and request is not None
-    assert request.reserve_bytes == free_big // 2
-    assert request.max_bytes == 64 * GIB
+    assert request.reserve_bytes == 1 * GIB
+    assert request.max_bytes == 399 * GIB
     assert request.legacy_worker_limit == 1
 
     # Small free space: reserve floor is 1 GiB.
     free_small = GIB + GIB // 4
     monkeypatch.setattr(
         zz.shutil, "disk_usage",
-        lambda path: SimpleNamespace(free=free_small),
+        lambda path: SimpleNamespace(free=free_small, total=free_small * 2),
     )
     request, reason = zz._pass1_projection_reuse_request(
         cache_root, 2, None,
     )
     assert reason is None and request is not None
-    assert request.reserve_bytes == GIB
-    assert request.max_bytes == free_small - GIB
+    assert request.reserve_bytes == 1 * GIB
+    assert request.max_bytes == GIB // 4
 
     # Shortfall (free <= 1 GiB): no positive budget -> safe bypass code.
     for tiny in (0, GIB // 2, GIB):
         monkeypatch.setattr(
             zz.shutil, "disk_usage",
-            lambda path, tiny=tiny: SimpleNamespace(free=tiny),
+            lambda path, tiny=tiny: SimpleNamespace(free=tiny, total=tiny * 2),
         )
         request, reason = zz._pass1_projection_reuse_request(
             cache_root, 2, None,
@@ -428,13 +428,50 @@ def test_reuse_helper_disk_failures_and_budget_arithmetic(
     assert sentinel.read_text(encoding="utf-8") == "untouched"
 
 
+def test_reuse_helper_low_disk_warning(tmp_path, monkeypatch, caplog):
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir()
+    caplog.set_level(logging.WARNING, logger="ZeMosaicWorker")
+
+    # 4% free (< 5%): WARNING logged, request still returned.
+    monkeypatch.setattr(
+        zz.shutil, "disk_usage",
+        lambda path: SimpleNamespace(free=4 * GIB, total=100 * GIB),
+    )
+    request, reason = zz._pass1_projection_reuse_request(
+        cache_root, 2, None,
+    )
+    assert reason is None and request is not None
+    assert any(
+        rec.levelno == logging.WARNING
+        and "low disk space" in rec.getMessage()
+        for rec in caplog.records
+    ), caplog.records
+
+    # 50% free (>= 5%): no warning.
+    caplog.clear()
+    monkeypatch.setattr(
+        zz.shutil, "disk_usage",
+        lambda path: SimpleNamespace(free=50 * GIB, total=100 * GIB),
+    )
+    request, reason = zz._pass1_projection_reuse_request(
+        cache_root, 2, None,
+    )
+    assert reason is None and request is not None
+    assert not any(
+        rec.levelno == logging.WARNING
+        and "low disk space" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
 def test_reuse_request_never_targets_tmp_or_raw_input(tmp_path, monkeypatch):
     """The store root is the existing ZeGrid cache_root passed by the driver."""
     cache_root = tmp_path / "zegrid-cache"
     cache_root.mkdir()
     monkeypatch.setattr(
         zz.shutil, "disk_usage",
-        lambda path: SimpleNamespace(free=8 * GIB),
+        lambda path: SimpleNamespace(free=8 * GIB, total=16 * GIB),
     )
     request, reason = zz._pass1_projection_reuse_request(
         cache_root, 3, None,
@@ -634,10 +671,13 @@ def test_cached_path_second_live_probe_collapse_refuses_serial_no_executor(
     monkeypatch.setattr(pool_mod, "OrderedPairPool", _ForbiddenPool)
     monkeypatch.setattr(pool_mod, "OrderedProjectionPairPool", _ForbiddenPool)
     # ZM-550-M3d7j10: the prefill's own double-probe admission consumes two
-    # live RAM reads before the pair pool runs its double-probe. The scripted
-    # iterator must provide four values so the pair pool still observes its
-    # second-probe collapse (10**12 -> 1) and refuses serial no-executor.
-    probes = iter([10 ** 12, 1, 10 ** 12, 1])
+    # live RAM reads before the pair pool runs its double-probe. K5 adds one
+    # cached-weight admission probe (live RAM read) after the pair pool. The
+    # scripted iterator must provide five values so the pair pool still
+    # observes its second-probe collapse (10**12 -> 1) and refuses serial
+    # no-executor; the fifth low value keeps the cached-weight admission
+    # serial (pool_workers == 0 -> series fallback).
+    probes = iter([10 ** 12, 1, 10 ** 12, 1, 1])
     probe_calls: list = []
 
     def scripted_probe(request):
@@ -653,7 +693,7 @@ def test_cached_path_second_live_probe_collapse_refuses_serial_no_executor(
     logs: list[str] = []
     _run(inp, out, _zconfig("1x1", "global_graph"), logs=logs, workers=2)
 
-    assert len(probe_calls) == 4
+    assert len(probe_calls) == 5
     assert len(decisions) == 1
     summary_lines = _summary_lines(logs)
     assert len(summary_lines) == 1

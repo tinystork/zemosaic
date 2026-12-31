@@ -363,6 +363,7 @@ def test_reader_read_crop_zero_breakdown_and_owned_copies(tmp_path):
 # 2. init_projection_pair_worker: invalid metadata rejected before any read
 # ---------------------------------------------------------------------------
 
+@_isolated_worker_state()
 def test_init_projection_pair_worker_rejects_invalid_metadata(tmp_path):
     descs, canvas, ids, bboxes, refs, nbytes, store, root = _valid_metadata(
         tmp_path
@@ -462,6 +463,7 @@ def test_init_projection_pair_worker_valid_publishes_snapshot_tuples(tmp_path):
 # 3. Failed re-init clears previously published state
 # ---------------------------------------------------------------------------
 
+@_isolated_worker_state()
 def test_failed_reinit_clears_cached_state(tmp_path):
     descs, canvas, ids, bboxes, refs, nbytes, store, root = _valid_metadata(
         tmp_path
@@ -787,6 +789,7 @@ def test_reader_read_crop_breakdown_reset_before_each_bad_index(tmp_path):
         _remove_tree(root)
 
 
+@_isolated_worker_state()
 def test_init_projection_pair_worker_rejects_bad_ref_metadata_after_valid_init(tmp_path):
     """Invalid reinit after valid data: relative path, bool/float index,
     float nbytes; all four worker globals None after each error."""

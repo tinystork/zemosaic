@@ -24605,11 +24605,10 @@ def _pass1_pair_cpu_slots() -> int:
 
 
 #: Validated M3d7 projection-reuse disk-budget arithmetic (explicit constants,
-#: no new CPU/RAM planner): reserve at least 1 GiB or half the free space and
-#: never stage more than 64 GiB.
+#: no new CPU/RAM planner): reserve a minimum 1 GiB, never stage more than
+#: the free space minus the reserve, log a WARNING below 5% free.
 _PASS1_REUSE_GIB = 1024 ** 3
 _PASS1_REUSE_RESERVE_MIN_BYTES = 1 * _PASS1_REUSE_GIB
-_PASS1_REUSE_MAX_BYTES = 64 * _PASS1_REUSE_GIB
 
 
 def _pass1_effective_pair_workers(workers, gauge_pairs_plan) -> int:
@@ -24644,8 +24643,9 @@ def _pass1_projection_reuse_request(cache_root, worker_limit, on_status):
     (never ``/tmp``, never a raw input/output folder). The disk budget derives
     from ``shutil.disk_usage(cache_root).free``:
 
-    * ``reserve = max(1 GiB, free // 2)`` spare bytes kept free;
-    * ``max_bytes = min(64 GiB, free - reserve)`` hard staging budget.
+    * ``reserve = 1 GiB`` spare bytes kept free;
+    * ``max_bytes = free - reserve`` staging budget (no hard cap);
+    * a WARNING is logged when ``free < 5%`` of the total disk space.
 
     Returns ``(request_or_None, reason_or_None)``. When the path is invalid,
     the OS probe fails or no positive budget is available, the request is
@@ -24662,13 +24662,21 @@ def _pass1_projection_reuse_request(cache_root, worker_limit, on_status):
     try:
         if not os.path.isdir(root):
             return None, "invalid_cache_root"
-        free = int(shutil.disk_usage(root).free)
+        usage = shutil.disk_usage(root)
+        free = int(usage.free)
+        total = int(usage.total)
     except OSError:
         return None, "disk_probe_failed"
-    reserve = max(_PASS1_REUSE_RESERVE_MIN_BYTES, free // 2)
-    max_bytes = min(_PASS1_REUSE_MAX_BYTES, free - reserve)
+    reserve = _PASS1_REUSE_RESERVE_MIN_BYTES
+    max_bytes = free - reserve
     if max_bytes <= 0:
         return None, "insufficient_budget"
+    if total > 0 and free < total * 0.05:
+        logger.warning(
+            "ZeGrid projection cache: low disk space — %.1f%% free on %r; "
+            "the stack may not finish, free some space",
+            100.0 * free / total, root,
+        )
     from .core.zegrid import photometric_provider as _zpp
 
     legacy_limit = max(1, int(worker_limit))

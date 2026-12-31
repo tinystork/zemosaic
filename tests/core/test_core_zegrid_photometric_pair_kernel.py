@@ -231,12 +231,15 @@ _CALLERS = (
     ("hybrid_two_pass", hybrid_solver, {"zone_step_px": 48, "zone_pad_px": 16}),
 )
 
+# Noisy DEV fixture 20261228: full post-M3e canonical_noise_variance_v1 SHAs,
+# rebuilt on bceb40f plans by changing only normalized weights and provenance
+# marker; protects plan identity, not rank qualification.
 _FROZEN_DEV_HASHES = {
     "global_graph": (
-        "fd5b822ba4c7c62a21720913c0920aae49b75ed15e4b2a0645675e861a6585f9"
+        "568b54206fca919142ed2c23de37a4e06960db987a857f72e100706f15b4cc2a"
     ),
     "hybrid_two_pass": (
-        "2bad5b14a3e5b0a8e9bcd30e0aa50609cee7784be524d461244048f464debfdf"
+        "8c412d6c470639e325939c7808013109521b4e92399bb7f32e4109323542743c"
     ),
 }
 

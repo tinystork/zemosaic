@@ -91,7 +91,7 @@ def test_reuse_helper_prefill_flag_tracks_effective_ceiling(
     cache_root.mkdir()
     monkeypatch.setattr(
         zz.shutil, "disk_usage",
-        lambda path: type("U", (), {"free": 20 * GIB})(),
+        lambda path: type("U", (), {"free": 20 * GIB, "total": 40 * GIB})(),
     )
     for worker_limit, expected_prefill in (
         (0, False),
@@ -345,7 +345,9 @@ def test_prefill_direct_on_disk_refusal_announced(tmp_path, monkeypatch):
     # returns a request whose initial disk admission is refused.
     monkeypatch.setattr(
         zz.shutil, "disk_usage",
-        lambda path: type("U", (), {"free": GIB + 1})(),
+        lambda path: type(
+            "U", (), {"free": GIB + 1, "total": 2 * (GIB + 1)}
+        )(),
     )
     monkeypatch.setattr(pool_mod, "OrderedPairPool", _ForbiddenPool)
     monkeypatch.setattr(pool_mod, "OrderedProjectionPairPool", _ForbiddenPool)

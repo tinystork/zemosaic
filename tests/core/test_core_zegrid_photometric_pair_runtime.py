@@ -844,10 +844,10 @@ def test_real_spawn_both_strategies_off_on_parity(tmp_path, monkeypatch):
                     "sky_origin_yx": (0, 0),
                     "sky_shape_hw": (canvas.height, canvas.width),
                 }
-            expected_estimate = zpp._estimate_peak_bytes(
-                len(descs), bboxes, source_shapes, 0,
+            expected_estimate = zpp.estimate_serial_budget(
+                bboxes, source_shapes, 0,
                 strategy=strategy, solver_kwargs=strategy_kwargs,
-            )
+            ).total_bytes
 
             for state in ("off", "on"):
                 factors = None if state == "off" else on_factors
@@ -920,9 +920,15 @@ def test_real_spawn_both_strategies_off_on_parity(tmp_path, monkeypatch):
                 assert 1 <= len(child_pids) <= 2
                 # Never force both PIDs to split the work.
 
-                # Parent did only Step A: exactly one full-bbox read per frame,
-                # no Step-C read in the parent process.
+                # Parent did Step A (one full-bbox read per pose) then the
+                # canonical weight pass re-read every eligible pose on its
+                # full bbox (measure_historical_weight_pass, ascending order).
+                # Verified for this fixture: all 4 poses eligible in both
+                # modes and both strategies; no Step-C read in the parent,
+                # zero reads beyond support + weights.
                 assert parent_reads == [
+                    (parent_pid, i, bboxes[i]) for i in range(len(descs))
+                ] + [
                     (parent_pid, i, bboxes[i]) for i in range(len(descs))
                 ]
 

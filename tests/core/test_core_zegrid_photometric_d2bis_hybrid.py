@@ -21,6 +21,7 @@ from zemosaic.core.zegrid.photometric_hybrid_solver import (
     measure_pair_offset_downsampled,
     solve_hybrid_two_pass_photometric_plan,
 )
+from zemosaic.core.canonical_stacking import CanonicalStackFailure
 from zemosaic.core.zegrid.photometric_plan import (
     ADMISSION_ADMITTED,
     ADMISSION_EXCLUDED_DISCONNECTED,
@@ -359,18 +360,18 @@ def test_d2bis_recentered_uncertainty_analytical_equal_unequal_reversal_and_lone
         assert e2r[fid].offset_rgb == e2[fid].offset_rgb
         assert e2r[fid].uncertainty_rgb == e2[fid].uncertainty_rgb
 
-    # Lone valid 32x32 frame (1024 >= 256 px): admitted, n_components == 1.
+    # Sufficient support but zero dispersion: reject rather than invent a weight.
+    # The measurable lone-frame case is covered in the solver_weights tests.
     lone = AlignedFrameCrop(
         frame_id="lone", bbox=(0, 32, 0, 32),
         data=np.full((32, 32, 3), 1000.0, dtype=np.float32),
         valid=np.ones((32, 32), dtype=bool),
     )
-    plan = solve_hybrid_two_pass_photometric_plan((lone,))
-    e = _entry_by_frame(plan)["lone"]
-    assert e.admission_status == ADMISSION_ADMITTED
-    assert e.offset_rgb == (0.0, 0.0, 0.0)
-    assert e.uncertainty_rgb == (0.0, 0.0, 0.0)
-    assert plan.provenance["solver_diagnostics"]["n_components"] == 1
+    with pytest.raises(
+        CanonicalStackFailure,
+        match="no frame remains after quality weighting",
+    ):
+        solve_hybrid_two_pass_photometric_plan((lone,))
 
     # Tiny 10x10 frame (100 < 256 px): clean disconnected singleton, n_components == 0.
     tiny = AlignedFrameCrop(

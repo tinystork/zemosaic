@@ -461,6 +461,11 @@ def test_total_gt_zero_noisy_admitted_identity_weight_one(strategy, solver, kwar
     assert e.offset_rgb == (0.0, 0.0, 0.0), (strategy, e.offset_rgb)
     assert float(e.weight) == 1.0, (strategy, e.weight)
     assert e.component_id == "comp_0000", (strategy, e.component_id)
+    assert e.uncertainty_rgb == (0.0, 0.0, 0.0), (strategy, e.uncertainty_rgb)
+    assert plan.provenance["solver_diagnostics"]["n_components"] == 1, (
+        strategy,
+        plan.provenance["solver_diagnostics"]["n_components"],
+    )
 
 
 @pytest.mark.parametrize(

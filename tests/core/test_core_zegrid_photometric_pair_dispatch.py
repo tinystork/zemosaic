@@ -332,7 +332,18 @@ def test_solvers_pool_path_matches_serial_plan_and_observations(
     assert stream.factory_calls == [edges]
     # No parent Step-C reads on the pool path.
     assert stream.read_crop_calls == []
-    assert len(stream.read_frame_calls) == len(frames)
+    # Step A reads every pose once on its full bbox; the canonical weight
+    # pass then re-reads every eligible pose on its full bbox
+    # (measure_historical_weight_pass, ascending eligible order). Verified for
+    # this fixture: all 4 poses are eligible (support > 0, no isolated
+    # component), so support_reads + weight_reads = 2 * len(frames) = 8.
+    n = len(frames)
+    support_reads = n
+    weight_reads = n  # verified eligible set of this fixture: every pose
+    assert len(stream.read_frame_calls) == support_reads + weight_reads
+    assert stream.read_frame_calls == [
+        (i, frames[i].bbox) for i in range(n)
+    ] + [(i, frames[i].bbox) for i in range(n)]
 
     # Lazy jobs: exactly one new mask packed before each consume, never a batch.
     assert [n for _o, n in pool.pack_counts_at_consume] == list(
@@ -350,7 +361,7 @@ def test_solvers_pool_path_matches_serial_plan_and_observations(
     )
     assert c_slot["decode_s"] == pytest.approx(0.002 * edges, abs=1e-12)
     assert c_slot["reproject_s"] == pytest.approx(0.003 * edges, abs=1e-12)
-    assert metrics.by_phase["A"]["reads"] == len(frames)
+    assert metrics.by_phase["A"]["reads"] == support_reads + weight_reads
 
     # Progress: parallel label, real total, kept/rejected, distinct timings.
     pair_events = [

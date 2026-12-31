@@ -1043,7 +1043,8 @@ def solve_hybrid_two_pass_photometric_plan(
                 )
 
         result = measure_historical_weight_pass(
-            _read_a, bboxes, b_global, eligible, on_measured=_on_measured
+            _read_a, bboxes, b_global, eligible, on_measured=_on_measured,
+            _try_cached=getattr(_stream, "cached_weight_hook", None),
         )
         # Any helper error (read, measure, normalization) propagates unchanged:
         # end is emitted only on success, below.

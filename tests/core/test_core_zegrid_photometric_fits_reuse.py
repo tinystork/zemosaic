@@ -399,7 +399,7 @@ def test_cached_serial_plan_matches_direct(tmp_path):
     assert len(decisions) == 1
     assert decisions[0].pool_workers == 0
     assert decisions[0].reason == "live_budget"
-    assert probe.calls == 1  # one probe, one probe only
+    assert probe.calls == 2  # pair admission + cached-weight admission probe
 
     assert len(events) == 2
     # pair_selection is reported after Step A / staging: direct reads = n,
@@ -529,7 +529,7 @@ def test_cached_admitted_real_spawn_plan_matches_direct(
     assert captured_events[0]["cache_hits"] == 0
     assert captured_events[1]["phase"] == "after_solve"
     assert captured_events[1]["direct_reads"] == n
-    assert captured_events[1]["cache_hits"] == n
+    assert captured_events[1]["cache_hits"] == 0
     assert captured_events[1]["staged_bytes"] > 0
     assert captured_events[1]["staged_bytes"] == captured_events[1][
         "required_bytes"]

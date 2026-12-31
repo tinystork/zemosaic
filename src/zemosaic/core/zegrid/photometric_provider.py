@@ -753,6 +753,33 @@ def solve_provider_photometric_plan(
                     direct_pair_pool_context=pair_factory,
                     on_status=reuse_request.on_status,
                 )
+                from zemosaic.core.zegrid.photometric_weight_pool import (  # noqa: PLC0415
+                    _try_run_cached_weight_jobs,
+                )
+
+                def _cached_weight_hook(*, bboxes, offsets_rgb, eligible, consume):
+                    if not reuse.is_admitted:
+                        return False
+                    refs = reuse.refs
+                    for i in range(len(eligible)):
+                        if eligible[i] and refs[i] is None:
+                            return False
+                    decision = _try_run_cached_weight_jobs(
+                        request=_pair_request,
+                        frame_ids=frame_ids,
+                        bboxes=bboxes,
+                        canvas=pair_canvas,
+                        refs=refs,
+                        eligible=eligible,
+                        offsets_rgb=offsets_rgb,
+                        serial_peak_bytes=estimate,
+                        ram_budget_bytes=ram_budget_bytes,
+                        legacy_worker_limit=reuse_request.legacy_worker_limit,
+                        consume=consume,
+                    )
+                    return decision.pool_workers > 0
+
+                stream.cached_weight_hook = _cached_weight_hook
             else:
                 stream.pair_pool_context = pair_factory
             # Re-check factor identity just before dispatch so Step A

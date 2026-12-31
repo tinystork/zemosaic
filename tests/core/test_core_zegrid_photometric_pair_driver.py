@@ -290,10 +290,51 @@ def test_pass1_pair_cpu_slots_affinity_and_safe_defaults(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+@pytest.fixture
+def direct_pair_path(monkeypatch):
+    # Tests the direct bridge, not the reuse path.
+    monkeypatch.setattr(
+        zz,
+        "_pass1_projection_reuse_request",
+        lambda cache_root, worker_limit, on_status: (None, "insufficient_budget"),
+    )
+
+
+@pytest.fixture
+def direct_pair_no_spawn(monkeypatch, direct_pair_path):
+    spawned: list = []
+
+    def _forbid_start(self,
+        *args, **kwargs):
+        spawned.append((self, args, kwargs))
+        raise AssertionError("FORBIDDEN_REAL_SPAWN")
+
+    monkeypatch.setattr(mp.process.BaseProcess, "start", _forbid_start)
+
+    orig_pmap = zz.zpar.pmap
+
+    def serial_cell_cache(worker, tasks, workers, *args, **kwargs):
+        return orig_pmap(
+            worker,
+            tasks,
+            1 if worker is zz._cell_cache_frame_worker else workers,
+            *args,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(zz.zpar, "pmap", serial_cell_cache)
+
+    yield
+
+    assert not spawned, (
+        "real process spawn attempted under simulated RAM: "
+        f"{len(spawned)}"
+    )
+
 # 2. Driver decision summary / serial path (real engine, no spawn)
 # ---------------------------------------------------------------------------
 
-def test_driver_workers_one_reports_serial_without_pool(tmp_path, monkeypatch):
+def test_driver_workers_one_reports_serial_without_pool(tmp_path, monkeypatch, direct_pair_no_spawn):
     monkeypatch.setattr(zz, "available_memory_bytes", lambda: _AVAILABLE_BYTES)
     monkeypatch.setattr(pool_mod, "OrderedPairPool", _ForbiddenPool)
     decisions = _spy_announce(monkeypatch)
@@ -323,7 +364,7 @@ def test_driver_workers_one_reports_serial_without_pool(tmp_path, monkeypatch):
 
 
 def test_driver_second_probe_ram_refusal_no_spawn_no_submit(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, direct_pair_no_spawn
 ):
     monkeypatch.setattr(zz, "available_memory_bytes", lambda: _AVAILABLE_BYTES)
     monkeypatch.setattr(pool_mod, "OrderedPairPool", _FakePool)
@@ -366,7 +407,7 @@ def test_driver_second_probe_ram_refusal_no_spawn_no_submit(
 
 
 def test_driver_bridge_error_propagates_once_without_replay(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, direct_pair_no_spawn
 ):
     monkeypatch.setattr(zz, "available_memory_bytes", lambda: _AVAILABLE_BYTES)
     monkeypatch.setattr(pool_mod, "OrderedPairPool", _ForbiddenPool)
@@ -400,7 +441,7 @@ def test_driver_bridge_error_propagates_once_without_replay(
     [("daemon", "daemon"), ("cpu_limit", "cpu_limit")],
 )
 def test_driver_daemon_or_cpu_limit_refuses_without_pool(
-    tmp_path, monkeypatch, refusal_kind, expected_reason
+    tmp_path, monkeypatch, refusal_kind, expected_reason, direct_pair_no_spawn
 ):
     monkeypatch.setattr(zz, "available_memory_bytes", lambda: _AVAILABLE_BYTES)
     monkeypatch.setattr(pool_mod, "OrderedPairPool", _ForbiddenPool)
@@ -534,7 +575,7 @@ def _wait_children_gone(child_pids, preexisting, timeout=30.0):
         time.sleep(0.05)
 
 
-def test_driver_pair_pool_real_witness(tmp_path, monkeypatch):
+def test_driver_pair_pool_real_witness(tmp_path, monkeypatch, direct_pair_path):
     available = int(psutil.virtual_memory().available)
     min_available = int(1.25 * 1024 ** 3)
     if available < min_available:
