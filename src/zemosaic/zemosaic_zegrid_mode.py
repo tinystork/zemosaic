@@ -25082,11 +25082,14 @@ def _pass1_pair_plan_binding(
 # the native Windows PDH counters used by the live pressure monitor are NOT
 # yet qualified (the reported PDH error 0xC0000BC8 was adding the counter,
 # NOT opening the query, on the target Windows host), and no native Windows
-# validation of the adaptive path has been performed. The literal True is set ONLY in isolated tests; there is no
-# user setting, environment variable or CLI flag to enable it. While False,
-# the driver runs no new probe/binding and passes no extra kwarg (preserving
-# existing mocks and behaviour exactly).
-_PASS1_ADAPTIVE_PAIRS_QUALIFIED = False
+# validation of the adaptive path has been performed. Opt-in for controlled
+# beta testing via ZEMOSAIC_ZEGRID_ADAPTIVE_PAIRS=1; isolated tests may set
+# the literal True directly. While False, the driver runs no new
+# probe/binding and passes no extra kwarg (preserving existing mocks and
+# behaviour exactly).
+_PASS1_ADAPTIVE_PAIRS_QUALIFIED = (
+    os.environ.get("ZEMOSAIC_ZEGRID_ADAPTIVE_PAIRS") == "1"
+)
 
 
 def _pass1_adaptive_pairs_platform_ok():
