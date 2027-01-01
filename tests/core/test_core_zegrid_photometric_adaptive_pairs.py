@@ -726,7 +726,6 @@ def test_timed_acquisition_healthy_ramp_8_10_12_14(env, monkeypatch):
 @pytest.mark.parametrize("mode,overrides", [
     ("low", dict(live=512 * MiB)),
     ("commit", dict(commit=1)),
-    ("pages", dict(pages=1001)),
 ])
 def test_timed_monitor_explicit_pressure_aborts_pre_consumer(
     env, monkeypatch, mode, overrides,
@@ -743,6 +742,21 @@ def test_timed_monitor_explicit_pressure_aborts_pre_consumer(
     assert len(env.executor.instances) == 1
     assert env.executor.instances[0].shutdown_calls == [(True, True)]
     assert env.executor.instances[0].submits <= 8
+    assert env.executor.active == 0
+
+
+def test_timed_monitor_rising_pages_is_diagnostic_not_blocking(env, monkeypatch):
+    _patch_timed_sensor(env, monkeypatch, 1_000_000)
+    env.sensor.modifier = lambda call, values: dict(
+        pages=1000 + call * 1000,
+    )
+    results = []
+    with adaptive_pair_context(**_kwargs(pair_count=512)) as facade:
+        assert facade.run_ordered(
+            _jobs(512), _consume_results(results),
+        ) == 512
+    assert len(results) == 512
+    assert [r[0] for r in results] == list(range(512))
     assert env.executor.active == 0
 
 

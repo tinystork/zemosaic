@@ -18,9 +18,12 @@ Scope and guarantees
   usage measure.
 * ``pages_out_total`` is the raw cumulative ``FirstValue`` of the English
   counter ``\\Memory\\Pages Output/sec`` (not a formatted rate). Pages
-  Output/sec is a pressure signal (writes to free RAM), NOT proof of
-  pagefile-only traffic; page reads and mapped-file faults are never used as
-  swap.
+  Output/sec is a NON-BLOCKING diagnostic only: writes to mapped projection
+  cache files also increment it, so a positive delta is never treated as a
+  pressure signal. ``pressure=True`` comes only from low physical or low
+  commit headroom; ``pressure=False`` (healthy_quiet) requires healthy
+  current AND previous headroom without requiring a zero delta. Page reads
+  and mapped-file faults are never used as swap.
 * On any unsupported platform, missing/bad status, failed callback or
   unavailable counter the sample carries an explicit unknown reason and
   ``None`` numeric fields where they are unknown. Failures are never imputed
@@ -507,10 +510,13 @@ def _comparable_delta(previous, current):
 def evaluate_pair_pressure(previous, current, *, now_ns) -> PairPressureDecision:
     """Return the pressure decision from two ordered nonoverlapping samples.
 
-    ``pressure`` is True for explicit low headroom or rising page output,
-    False only for zero page-output delta with healthy current AND prior
-    readings, and None for unknown/stale/malformed/unsupported telemetry.
-    Only ``pressure is False`` exposes separate live/commit headroom fields.
+    ``pressure`` is True only for explicit low physical/commit headroom
+    (``low_physical_headroom`` / ``low_commit_headroom``), False
+    (``healthy_quiet``) when current AND prior headroom are healthy without
+    requiring a zero page-output delta, and None for unknown/stale/malformed/
+    unsupported telemetry or a backwards page-output counter. A rising
+    page-output delta is preserved as a non-blocking diagnostic. Only
+    ``pressure is False`` exposes separate live/commit headroom fields.
     """
     def _none(reason, *, delta=None, interval=None):
         return PairPressureDecision(
@@ -575,26 +581,18 @@ def evaluate_pair_pressure(previous, current, *, now_ns) -> PairPressureDecision
     if delta < 0:
         return _none("pages_out_backwards")
 
-    if delta > 0:
-        return PairPressureDecision(
-            pressure=True,
-            reason="pages_out_rising",
-            live_available_bytes=None,
-            commit_available_bytes=None,
-            pages_out_delta=delta,
-            interval_ns=interval,
-        )
-
-    # Zero delta: False only when the previous readings were also healthy.
+    # Rising Pages Output/sec is diagnostic only (mmap cache writes can
+    # increment it); pressure=False requires healthy current AND prior
+    # headroom, not a zero page-output delta.
     if not _healthy_above_low(previous):
         return _none(
-            "previous_headroom_low", delta=0, interval=interval,
+            "previous_headroom_low", delta=delta, interval=interval,
         )
     return PairPressureDecision(
         pressure=False,
         reason="healthy_quiet",
         live_available_bytes=int(current.live_available_bytes),
         commit_available_bytes=int(current.commit_available_bytes),
-        pages_out_delta=0,
+        pages_out_delta=delta,
         interval_ns=interval,
     )

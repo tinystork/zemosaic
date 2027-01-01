@@ -305,18 +305,23 @@ def test_decreasing_clock_refuses_without_executor(monkeypatch, fake_executor):
     assert fake_executor.instances == []
 
 
-def test_explicit_pressure_raises_distinct_blocked(monkeypatch, fake_executor):
-    # Rising page output on the first sample.
+def test_rising_pages_is_diagnostic_and_opens_guarded_pool(
+    monkeypatch, fake_executor,
+):
     rising = _sample(
         start=SAMPLE1.start_monotonic_ns, end=SAMPLE1.end_monotonic_ns,
         pages=1001,
     )
     _patch_sensors(monkeypatch, [rising, SAMPLE2])
-    with pytest.raises(PairPressureBlocked):
-        with open_guarded_pair_pool(**_args()):
-            pass
-    assert fake_executor.instances == []
+    with open_guarded_pair_pool(**_args()) as opened:
+        assert opened is not None
+        pool, decision = opened
+        assert decision.reason == "cold_start"
+        assert pool._workers == 8
+    assert len(fake_executor.instances) == 1
 
+
+def test_explicit_pressure_raises_distinct_blocked(monkeypatch, fake_executor):
     # Low physical headroom on the second sample.
     low = _sample(
         start=SAMPLE2.start_monotonic_ns, end=SAMPLE2.end_monotonic_ns,

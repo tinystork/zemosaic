@@ -360,15 +360,25 @@ def test_healthy_quiet_returns_false_with_separate_headroom():
     assert dec.live_available_bytes + dec.commit_available_bytes != 20 * GiB
 
 
-def test_rising_pages_out_returns_true_without_headroom():
+def test_rising_pages_out_is_non_blocking_diagnostic_with_safe_headroom():
     prev, cur = _pair(pages_prev=1000, pages_cur=1001)
     dec = _eval(prev, cur)
-    assert dec.pressure is True
-    assert dec.reason == "pages_out_rising"
-    assert dec.live_available_bytes is None
-    assert dec.commit_available_bytes is None
+    assert dec.pressure is False
+    assert dec.reason == "healthy_quiet"
+    assert dec.live_available_bytes == 20 * GiB
+    assert dec.commit_available_bytes == 30 * GiB
     assert dec.pages_out_delta == 1
     assert dec.interval_ns == SEC
+
+
+def test_rising_pages_out_with_safe_headroom_reports_delta_without_pressure():
+    prev, cur = _pair(pages_prev=100, pages_cur=200)
+    dec = _eval(prev, cur)
+    assert dec.pressure is False
+    assert dec.reason == "healthy_quiet"
+    assert dec.pages_out_delta == 100
+    assert dec.live_available_bytes == 20 * GiB
+    assert dec.commit_available_bytes == 30 * GiB
 
 
 def test_low_physical_headroom_true_without_prior_or_pages():
@@ -611,16 +621,18 @@ def test_commit_cap_independently_lowers_p2_ceiling():
     assert ramp.state.workers == 5
 
 
-def test_rising_pages_or_low_headroom_prevents_adaptive_pool():
+def test_rising_pages_does_not_block_but_low_headroom_or_unknown_does():
     prev, cur = _pair(pages_prev=1000, pages_cur=1001)
     dec = _eval(prev, cur)
-    assert dec.pressure is True
+    assert dec.pressure is False
+    assert dec.reason == "healthy_quiet"
+    assert dec.pages_out_delta == 1
     ample_commit = PER_EST.reserve_bytes + 15 * PER_STEP
     ramp = plan_pair_epoch(
         state=RampState(), **_p2_ctx(dec.pressure, ample_commit),
     )
-    assert ramp.state.workers == 0
-    assert ramp.reason == "pressure"
+    assert ramp.state.workers == 8
+    assert ramp.reason == "cold_start"
 
     cur_low = _mk(start=SEC, end=2 * SEC, live=512 * MiB)
     dec_low = _eval(_mk(start=500_000_000, end=SEC, pages=1000), cur_low)
