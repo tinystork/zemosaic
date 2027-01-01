@@ -571,6 +571,11 @@ def project_frame_job(job) -> ProjectionResult:
                 f"{provider_bbox!r}, got {bbox!r}"
             )
 
+        # Chunked prefill reprojection on this worker instance only; keeps
+        # the projected-workspace bounded for large frames without loosening
+        # admission. Disabled by default elsewhere.
+        provider._prefill_chunked = True
+
         # Arm for this single frame only (or keep OFF); the real decoder
         # applies the factor exactly once.
         zz._arm_relative_photometry_factors(factors)

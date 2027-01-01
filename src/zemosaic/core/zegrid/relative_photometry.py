@@ -140,6 +140,18 @@ class UnderConstrainedError(RelativePhotometryError):
 # Star detection & photometry (ported from the qualified prototype)
 # ---------------------------------------------------------------------------
 
+_DEFAULT_SR_INT = int(APERTURE_SKY_R)
+_DEFAULT_YY, _DEFAULT_XX = np.mgrid[
+    -_DEFAULT_SR_INT:_DEFAULT_SR_INT + 1,
+    -_DEFAULT_SR_INT:_DEFAULT_SR_INT + 1,
+]
+_DEFAULT_RR = np.hypot(_DEFAULT_XX, _DEFAULT_YY)
+_DEFAULT_SKM = (_DEFAULT_RR >= APERTURE_R) & (_DEFAULT_RR <= APERTURE_SKY_R)
+_DEFAULT_CM = _DEFAULT_RR <= APERTURE_R
+_DEFAULT_SKM.setflags(write=False)
+_DEFAULT_CM.setflags(write=False)
+
+
 def aperture_flux(img2d, cx, cy, R: float = APERTURE_R,
                   sR: float = APERTURE_SKY_R):
     """Sky-subtracted aperture sum on ONE channel plane.
@@ -148,13 +160,28 @@ def aperture_flux(img2d, cx, cy, R: float = APERTURE_R,
     ``None`` when the annulus/aperture is too small locally.
     """
     H, W = img2d.shape
-    r = int(R)
     sr = int(sR)
-    x0 = max(0, int(cx) - sr)
-    x1 = min(W, int(cx) + sr + 1)
-    y0 = max(0, int(cy) - sr)
-    y1 = min(H, int(cy) + sr + 1)
-    box = img2d[y0:y1, x0:x1].copy()
+    icx = int(cx)
+    icy = int(cy)
+    x0 = max(0, icx - sr)
+    x1 = min(W, icx + sr + 1)
+    y0 = max(0, icy - sr)
+    y1 = min(H, icy + sr + 1)
+    box = img2d[y0:y1, x0:x1]
+    if (
+        R == APERTURE_R
+        and sR == APERTURE_SKY_R
+        and sr == _DEFAULT_SR_INT
+        and cx == icx
+        and cy == icy
+        and x0 == icx - sr
+        and x1 == icx + sr + 1
+        and y0 == icy - sr
+        and y1 == icy + sr + 1
+    ):
+        sky = float(np.median(box[_DEFAULT_SKM]))
+        return float((box[_DEFAULT_CM] - sky).sum())
+    r = int(R)
     yy, xx = np.mgrid[y0:y1, x0:x1]
     rr = np.hypot(xx - cx, yy - cy)
     skm = (rr >= r) & (rr <= sr)
@@ -200,17 +227,45 @@ def detect_stars(hwc, *, sat_frac: float = SATURATION_FRACTION,
     ) / np.sqrt(2.0)
     if noise <= 0.0 or not np.isfinite(noise):
         noise = 1.0e-12
-    # Local-maximum mask: value >= every 8-neighbour (shift minimum trick).
-    m = lum.copy()
-    for di in (-1, 0, 1):
-        for dj in (-1, 0, 1):
-            if di == 0 and dj == 0:
-                continue
-            m = np.minimum(m, lum - np.roll(np.roll(lum, di, 0), dj, 1))
-    cand = (m >= 0.0) & (lum > sky + det_sigma * noise)
-    ys, xs = np.nonzero(cand)
-    keep = (ys > margin) & (ys < H - margin) & (xs > margin) & (xs < W - margin)
-    ys, xs = ys[keep], xs[keep]
+    thresh = sky + det_sigma * noise
+    m_int = math.floor(float(margin))
+    if (
+        m_int >= 1
+        and float(margin) == m_int
+        and H > 2 * (m_int + 1)
+        and W > 2 * (m_int + 1)
+        and bool(np.isfinite(lum).all())
+    ):
+        # Zero-copy 2-D interior views: avoids 16 full-frame float64 np.roll
+        # allocations while keeping bit-identical candidates on (margin, H-margin).
+        # Historical m = lum.copy() + np.minimum(..., lum - neighbour) >= 0.0
+        # also requires c0 >= 0.0 (rejecting negative local maxima).
+        y0, y1 = m_int + 1, H - m_int
+        x0, x1 = m_int + 1, W - m_int
+        c0 = lum[y0:y1, x0:x1]
+        cand_in = (c0 >= 0.0) & (c0 > thresh)
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                if di == 0 and dj == 0:
+                    continue
+                cand_in &= (
+                    c0 >= lum[y0 + di:y1 + di, x0 + dj:x1 + dj]
+                )
+        ys, xs = np.nonzero(cand_in)
+        ys = ys + y0
+        xs = xs + x0
+    else:
+        # Local-maximum mask: value >= every 8-neighbour (shift minimum trick).
+        m = lum.copy()
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                if di == 0 and dj == 0:
+                    continue
+                m = np.minimum(m, lum - np.roll(np.roll(lum, di, 0), dj, 1))
+        cand = (m >= 0.0) & (lum > thresh)
+        ys, xs = np.nonzero(cand)
+        keep = (ys > margin) & (ys < H - margin) & (xs > margin) & (xs < W - margin)
+        ys, xs = ys[keep], xs[keep]
     order = np.argsort(-lum[ys, xs], kind="stable")
     ys, xs = ys[order], xs[order]
     gmax = float(img.max())

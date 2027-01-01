@@ -116,6 +116,79 @@ _DENSE_MATRIX_BYTES_PER_ENTRY = 24
 _ZONE_FIXED_BYTES = 256
 _ZONE_BYTES_PER_FRAME = 128
 
+# Maximum output pixels reprojected in one shot during parallel prefill.
+# Above this, _reproject_prefill tiles the output deterministically so the
+# reprojection workspace stays bounded while keeping every output pixel
+# bit-identical to the full-shot computation.
+# Defined in photometric_projection_admission and re-imported below to link
+# execution and budget mechanically without import cycle.
+from zemosaic.core.zegrid.photometric_projection_admission import (
+    _PREFILL_CHUNK_PX,
+)
+
+
+def _reproject_prefill(
+    chw,
+    source_wcs,
+    patch_wcs,
+    patch_shape_hw,
+    *,
+    max_pixels=_PREFILL_CHUNK_PX,
+):
+    """Reproject (C,H,W) source to patch shape with bounded workspace.
+
+    When H*W <= max_pixels, delegates to zxe.reproject_cropped unchanged.
+    Otherwise allocates one HWC float32 output and one HxW bool mask, tiles
+    the output into deterministic half-open rectangles
+    (dx=min(W,max_pixels), dy=max(1,max_pixels//dx)), loops y then x bounded
+    by H/W, and calls zxe.reproject_cropped with window=(y0,y1,x0,x1) for
+    each tile, copying each result into the corresponding output slice.
+
+    Same WCS and total shape are passed for every tile; no WCS or math is
+    rewritten. Errors propagate unchanged; no retry.
+    """
+    h, w = int(patch_shape_hw[0]), int(patch_shape_hw[1])
+    if h <= 0 or w <= 0:
+        raise ValueError(
+            f"patch_shape_hw must be positive, got {patch_shape_hw!r}"
+        )
+    if h * w <= max_pixels:
+        return zxe.reproject_cropped(
+            chw, source_wcs, patch_wcs, patch_shape_hw,
+        )
+    dx = min(w, max_pixels)
+    dy = max(1, max_pixels // dx)
+    out = np.empty((h, w, chw.shape[0]), dtype=np.float32)
+    geom = np.zeros((h, w), dtype=np.bool_)
+    # Pre-convert once to contiguous float64 when the plain-TAN fast path is
+    # eligible so reproject_cropped_fast's ascontiguousarray(..., float64) is a
+    # zero-copy no-op across all tiles instead of repeating per tile.
+    chw_src = chw
+    try:
+        if (
+            zxe.fast_path_eligible(source_wcs, patch_wcs)
+            and not zxe._REPROJECT_FORCE_FALLBACK
+        ):
+            chw_src = np.ascontiguousarray(chw, dtype=np.float64)
+        y0 = 0
+        while y0 < h:
+            y1 = min(y0 + dy, h)
+            x0 = 0
+            while x0 < w:
+                x1 = min(x0 + dx, w)
+                sub_rgb, sub_geom = zxe.reproject_cropped(
+                    chw_src, source_wcs, patch_wcs, patch_shape_hw,
+                    window=(y0, y1, x0, x1),
+                )
+                out[y0:y1, x0:x1, :] = sub_rgb
+                geom[y0:y1, x0:x1] = sub_geom
+                del sub_rgb, sub_geom
+                x0 = x1
+            y0 = y1
+    finally:
+        chw_src = None
+    return out, geom
+
 
 @dataclass(frozen=True)
 class _StreamFrameDescriptor:
@@ -1516,7 +1589,14 @@ class FitsWcsPhotometricProvider:
     using the sub-box WCS from :func:`zemosaic.core.zegrid.photometric._bbox_wcs_header`.
     The returned ``data`` is HWC float32 with ``NaN`` outside the geometric
     support, and ``valid`` is the raw geometric support mask (footprint > 0).
+
+    When the private class attribute ``_prefill_chunked`` is ``True``,
+    :meth:`read_crop` routes through :func:`_reproject_prefill` which tiles
+    large outputs into bounded rectangles instead of one full-shot
+    reprojection. The output pixels are bit-identical either way.
     """
+
+    _prefill_chunked = False
 
     def __init__(self, frames: Sequence[zg.FrameDescriptor],
                  canvas: zg.GlobalCanvas,
@@ -1558,9 +1638,14 @@ class FitsWcsPhotometricProvider:
         bbox_wcs_header = zph._bbox_wcs_header(self._canvas, bbox)
         patch_shape = (bbox[1] - bbox[0], bbox[3] - bbox[2])
         t_reproj = time.monotonic()
-        rgb, geom = zxe.reproject_cropped(
-            chw, f.wcs(), WCS(bbox_wcs_header), patch_shape,
-        )
+        if self._prefill_chunked:
+            rgb, geom = _reproject_prefill(
+                chw, f.wcs(), WCS(bbox_wcs_header), patch_shape,
+            )
+        else:
+            rgb, geom = zxe.reproject_cropped(
+                chw, f.wcs(), WCS(bbox_wcs_header), patch_shape,
+            )
         reproject_s = time.monotonic() - t_reproj
         self.last_read_breakdown = {
             "decoded": 1,

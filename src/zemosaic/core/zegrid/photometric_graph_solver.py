@@ -240,30 +240,52 @@ def solve_global_graph_photometric_plan(
             detail="A frames read/processed (exclusions included)",
         )
     zero_support_count = 0
-    data = valid = valid_i = pv = None
+    data = valid = data_arr = valid_i = pv = None
     for i in range(n):
         # Release every previous-frame plane reference BEFORE the next Step-A
         # read (including when the previous frame had zero support).
-        data = valid = valid_i = pv = None
+        data = valid = data_arr = valid_i = pv = None
         data, valid = _read_a(i, bboxes[i])
         if _stream is not None:
             _src_agg_h.update(str(frame_ids[i]).encode("utf-8"))
             _src_agg_h.update(struct.pack(
                 "<4i", bboxes[i][0], bboxes[i][1], bboxes[i][2], bboxes[i][3],
             ))
-            _src_agg_h.update(
-                np.ascontiguousarray(np.asarray(data, dtype=np.float32)).tobytes()
+            _d_f32 = (
+                data
+                if (
+                    isinstance(data, np.ndarray)
+                    and data.dtype == np.dtype(np.float32)
+                    and data.flags.c_contiguous
+                )
+                else np.ascontiguousarray(np.asarray(data, dtype=np.float32))
             )
-            _masks_h.update(
-                np.ascontiguousarray(np.asarray(valid, dtype=np.bool_)).tobytes()
+            _src_agg_h.update(memoryview(_d_f32).cast("B"))
+            _d_f32 = None
+            _v_b = (
+                valid
+                if (
+                    isinstance(valid, np.ndarray)
+                    and valid.dtype == np.dtype(np.bool_)
+                    and valid.flags.c_contiguous
+                )
+                else np.ascontiguousarray(np.asarray(valid, dtype=np.bool_))
             )
-        valid_i = np.asarray(valid, dtype=bool) & np.all(np.isfinite(data), axis=-1)
+            _masks_h.update(memoryview(_v_b).cast("B"))
+            _v_b = None
+        data_arr = np.asarray(data)
+        valid_i = np.array(valid, dtype=bool, copy=True)
+        if data_arr.ndim == 3:
+            for _ch in range(data_arr.shape[2]):
+                valid_i &= np.isfinite(data_arr[..., _ch])
+        else:
+            valid_i &= np.all(np.isfinite(data_arr), axis=-1)
         support_px[i] = int(np.count_nonzero(valid_i))
         if support_px[i] == 0:
             zero_support_count += 1
             pv = np.zeros_like(valid_i)
             phot_valid.append(PackedPhotometricMask(pv, bboxes[i]))
-            pv = data = valid = valid_i = None
+            pv = data = valid = data_arr = valid_i = None
             if prog_enabled:
                 progress.progress(
                     "frames", i + 1, total=n, item=i,
@@ -272,11 +294,16 @@ def solve_global_graph_photometric_plan(
                 )
             continue
         if sat is not None:
-            pv = valid_i & np.all(data < sat, axis=-1)
+            if data_arr.ndim == 3:
+                pv = valid_i.copy()
+                for _ch in range(data_arr.shape[2]):
+                    pv &= data_arr[..., _ch] < sat
+            else:
+                pv = valid_i & np.all(data_arr < sat, axis=-1)
         else:
             pv = valid_i
         phot_valid.append(PackedPhotometricMask(pv, bboxes[i]))
-        pv = None
+        pv = data_arr = None
         if prog_enabled:
             progress.progress(
                 "frames", i + 1, total=n, item=i,
@@ -291,7 +318,7 @@ def solve_global_graph_photometric_plan(
         )
 
     # NIT-2: release the final full-resolution frame plane references.
-    data = valid = valid_i = pv = None
+    data = valid = data_arr = valid_i = pv = None
 
     # ------------------------------------------------------------------
     # Sky/canvas bbox candidate overlaps: certified >= min_common (>= 256).

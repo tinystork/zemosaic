@@ -22,10 +22,10 @@ Memory model (conservative, additive, NOT a measured RSS promise)
 ----------------------------------------------------------------
 Let A = max_bbox_px (largest projected plane pixels). One planned worker::
 
-    worker_peak_bytes = W = 512 MiB + 65536*frame_count + 256*A
+    worker_peak_bytes = W = 512 MiB + 65536*frame_count + 80*A
 
-(cached two 13 B/px crops, mapped inputs, float64 kernel, masks and
-statistics; no FITS decode/reproject -- documented assumption, NOT measured).
+(cached two 13 B/px crops, in-place sparse-RGB float64 difference + C sigma-clip
+kernel, masks and weight pass; calibrated with headroom over M16/NGC7023 RSS).
 
 One slot of parent-side IPC::
 
@@ -63,7 +63,7 @@ __all__ = ["CachedPairAdmission", "plan_cached_pair_admission"]
 _MiB = 2 ** 20
 _WORKER_FIXED_BYTES = 512 * _MiB
 _FRAME_METADATA_BYTES = 65536
-_CROP_BYTES_PER_PX = 256
+_CROP_BYTES_PER_PX = 80
 _IPC_FIXED_BYTES = 16 * _MiB
 _RESERVE_BYTES = 256 * _MiB
 _PORTABLE_SPAWN_CEILING = 61

@@ -809,3 +809,37 @@ def test_cached_two_worker_driver_parity_resource_guarded(
         assert sorted(p.name for p in cache_root.iterdir()) == [
             zz.CACHE_OWNER_FILENAME
         ]
+
+
+def test_auto_mode_cached_ceiling_escapes_legacy_gauge_cap(monkeypatch):
+    """Auto (user_workers=None) lifts cached ceiling to Auto CPU cap (14 on 16c)
+    even when legacy compute_global_gauge priced only 7 workers; explicit user
+    caps, zero/disabled plans and swap credit remain strictly enforced."""
+    monkeypatch.setattr(zz.zpar, "choose_workers", lambda w, n, b: 14)
+    monkeypatch.setattr(zz, "_pass1_accessible_cpu_slots", lambda: 16)
+
+    # Auto mode, no credit: legacy 7 -> lifted to 14.
+    assert zz._pass1_cached_worker_ceiling(
+        user_workers=None, effective_legacy_workers=7, credit_active=False,
+    ) == 14
+
+    # Affinity smaller than 14 binds Auto mode cleanly.
+    monkeypatch.setattr(zz, "_pass1_accessible_cpu_slots", lambda: 10)
+    assert zz._pass1_cached_worker_ceiling(
+        user_workers=None, effective_legacy_workers=7, credit_active=False,
+    ) == 10
+    monkeypatch.setattr(zz, "_pass1_accessible_cpu_slots", lambda: 16)
+
+    # Explicit user request, swap credit, and zero plan never expand.
+    assert zz._pass1_cached_worker_ceiling(
+        user_workers=1, effective_legacy_workers=1, credit_active=False,
+    ) == 1
+    assert zz._pass1_cached_worker_ceiling(
+        user_workers=5, effective_legacy_workers=5, credit_active=False,
+    ) == 5
+    assert zz._pass1_cached_worker_ceiling(
+        user_workers=None, effective_legacy_workers=7, credit_active=True,
+    ) == 1
+    assert zz._pass1_cached_worker_ceiling(
+        user_workers=None, effective_legacy_workers=0, credit_active=False,
+    ) == 0

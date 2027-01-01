@@ -303,6 +303,7 @@ def try_build_projection_batch(
             requested_workers=requested_workers,
             legacy_worker_limit=legacy_worker_limit,
             parent_daemon=parent_daemon,
+            prefill_chunked=True,
         )
 
     probe1 = live_available_bytes_fn()

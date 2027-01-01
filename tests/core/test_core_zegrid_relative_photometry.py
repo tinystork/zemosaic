@@ -1956,3 +1956,26 @@ def test_run_single_relative_photometry_enters_global_gauge_e2e(tmp_path):
     assert result_off is not None
     fits_off = list(out_off.glob("*.fits")) + list(out_off.glob("*.fit"))
     assert fits_off, f"no OFF FITS output produced in {out_off}"
+
+
+def test_detect_stars_negative_background_and_zero_margin_parity():
+    """Regression for negative local peaks (must require lum >= 0) and margin=0."""
+    import zemosaic.core.zegrid.relative_photometry as zrelph
+
+    neg = np.full((100, 100, 3), -10.0, dtype=np.float64)
+    neg[50, 50, :] = -1.0
+    neg[20, 20, :] = 10.0
+    p_fast, f_fast, pk_fast = zrelph.detect_stars(neg, margin=10)
+    p_ref, f_ref, pk_ref = zrelph.detect_stars(neg, margin=10.01)
+    assert p_fast.shape == (0, 2)
+    assert np.array_equal(p_fast, p_ref)
+    assert np.array_equal(f_fast, f_ref)
+    assert np.array_equal(pk_fast, pk_ref)
+
+    # margin=0 falls back cleanly without broadcast ValueError.
+    pos_img = np.full((64, 64, 3), 10.0, dtype=np.float32)
+    pos_img[32, 32, :] = 50.0
+    pos_img[10, 10, :] = 500.0
+    p0, f0, pk0 = zrelph.detect_stars(pos_img, margin=0)
+    assert p0.shape == (1, 2)
+    assert tuple(p0[0]) == (32.0, 32.0)

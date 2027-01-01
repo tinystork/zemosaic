@@ -183,13 +183,14 @@ def _weight_kwargs(serial, A, n, budget, live, requested, pairs):
 def test_weight_full_serial_plan_slots(
     name, serial, S, A, n, budget, live, requested, pairs,
 ):
-    expected = {"M16": 14, "NGC7023": 5}[name]
+    expected_slots = {"M16": 22, "NGC7023": 11}[name]
+    expected_pool = {"M16": 14, "NGC7023": 8}[name]
     result = cp_admission.plan_cached_pair_admission(**_weight_kwargs(
         serial, A, n, budget, live, requested, pairs,
     ))
     assert result.reason == "admitted"
-    assert result.pool_workers == expected
-    assert result.plan_slots == expected
+    assert result.pool_workers == expected_pool
+    assert result.plan_slots == expected_slots
 
 
 @pytest.mark.parametrize(
@@ -204,17 +205,16 @@ def test_weight_reduced_serial_plan_slots(
         reprojection_bytes=_reproj_bytes(A),
         max_bbox_px=A,
     )
-    expected_pool = {"M16": 14, "NGC7023": 6}[name]
+    expected_pool = {"M16": 14, "NGC7023": 8}[name]
     result = cp_admission.plan_cached_pair_admission(
         **_weight_kwargs(reduced, A, n, budget, live, requested, pairs),
     )
     assert result.reason == "admitted"
     assert result.pool_workers == expected_pool
     assert result.serial_peak_bytes == reduced
-    # NGC7023 plan_slots grows 5->6; M16 plan_slots grows 14->15 but is
-    # capped by requested_workers/legacy_worker_limit at pool_workers=14.
+    # NGC7023 plan_slots grows 11->14 (admitting 14 when Auto ceiling is 14).
     if name == "NGC7023":
-        assert result.plan_slots == 6
+        assert result.plan_slots == 14
 
 
 # ---------------------------------------------------------------------------

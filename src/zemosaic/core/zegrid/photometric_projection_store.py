@@ -378,28 +378,65 @@ def read_projection_crop(ref, bbox) -> tuple[np.ndarray, np.ndarray]:
         )
 
     crop_h, crop_w = y1 - y0, x1 - x0
+    plane_h = ry1 - ry0
     plane_w = rx1 - rx0
     # Crop origin expressed inside the stored plane (file starts at ref origin).
     plane_y0 = y0 - ry0
     x_off = x0 - rx0
-    rgb = np.empty((crop_h, crop_w, 3), dtype=np.float32)
-    valid = np.empty((crop_h, crop_w), dtype=bool)
-    mask_off = (ry1 - ry0) * plane_w * 12
+    rgb = None
+    valid = None
+    mask_off = plane_h * plane_w * 12
 
     fd = os.open(ref.path, os.O_RDONLY)
     mm = None
+    mv = None
+    plane_rgb = None
+    plane_valid = None
     primary = None
     try:
         mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
-        for r in range(crop_h):
-            off = ((plane_y0 + r) * plane_w + x_off) * 12
-            row = np.frombuffer(mm[off:off + crop_w * 12], dtype=np.float32)
-            rgb[r] = row.reshape(crop_w, 3)
-        for r in range(crop_h):
-            off = mask_off + (plane_y0 + r) * plane_w + x_off
-            valid[r] = np.frombuffer(mm[off:off + crop_w], dtype=bool).reshape(crop_w)
+        if type(mm) is mmap.mmap:
+            mv = memoryview(mm)
+            plane_rgb = np.ndarray(
+                (plane_h, plane_w, 3), dtype=np.float32, buffer=mv, offset=0,
+            )
+            plane_valid = np.ndarray(
+                (plane_h, plane_w), dtype=bool, buffer=mv, offset=mask_off,
+            )
+            rgb = np.array(
+                plane_rgb[plane_y0:plane_y0 + crop_h, x_off:x_off + crop_w, :],
+                dtype=np.float32,
+                copy=True,
+                order="C",
+            )
+            valid = np.array(
+                plane_valid[plane_y0:plane_y0 + crop_h, x_off:x_off + crop_w],
+                dtype=bool,
+                copy=True,
+                order="C",
+            )
+        else:
+            rgb = np.empty((crop_h, crop_w, 3), dtype=np.float32)
+            valid = np.empty((crop_h, crop_w), dtype=bool)
+            for r in range(crop_h):
+                off = ((plane_y0 + r) * plane_w + x_off) * 12
+                row = np.frombuffer(
+                    mm[off:off + crop_w * 12], dtype=np.float32,
+                )
+                rgb[r] = row.reshape(crop_w, 3)
+            for r in range(crop_h):
+                off = mask_off + (plane_y0 + r) * plane_w + x_off
+                valid[r] = np.frombuffer(
+                    mm[off:off + crop_w], dtype=bool,
+                ).reshape(crop_w)
     except BaseException as exc:
         primary = exc
+    finally:
+        plane_rgb = None
+        plane_valid = None
+        if mv is not None:
+            mv.release()
+            mv = None
     # Cleanup: close the mmap then the fd, each exactly once, even if the
     # other close fails. Never let a cleanup error mask the primary read
     # error; attach secondary close errors in order instead.

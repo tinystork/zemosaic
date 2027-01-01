@@ -24648,6 +24648,37 @@ def _pass1_effective_pair_workers(workers, gauge_pairs_plan) -> int:
     return effective
 
 
+def _pass1_cached_worker_ceiling(
+    *,
+    user_workers,
+    effective_legacy_workers: int,
+    credit_active: bool,
+) -> int:
+    """Worker ceiling for cached D2/D2bis Pass-1 stages (prefill, pairs, weights).
+
+    When ``user_workers`` is ``None`` (Auto mode) and no swap credit is active,
+    cached Pass-1 stages are NOT bound by ``_initial_bundle.gauge_workers``
+    (which prices the unrelated legacy ``compute_global_gauge`` model at
+    ``340 MiB + 12*S + 196*A``); instead they receive the canonical Auto CPU
+    ceiling ``min(choose_workers(None), accessible_cpu_slots)`` (up to 14) and
+    let each stage's own calibrated RAM/live-probe admission decide safely.
+    Explicit caller ``workers`` (e.g. ``1`` or ``12``), disabled/zero plans and
+    swap-credit runs keep ``effective_legacy_workers`` unchanged.
+    """
+    legacy = max(0, int(effective_legacy_workers))
+    if legacy <= 0:
+        return 0
+    if credit_active:
+        return min(1, legacy)
+    if user_workers is not None:
+        return legacy
+    auto_cap = min(
+        int(zpar.choose_workers(None, None, None)),
+        int(_pass1_accessible_cpu_slots()),
+    )
+    return max(legacy, max(1, auto_cap))
+
+
 _BINDING_SENTINEL = object()
 
 
@@ -25087,9 +25118,7 @@ def _pass1_pair_plan_binding(
 # the literal True directly. While False, the driver runs no new
 # probe/binding and passes no extra kwarg (preserving existing mocks and
 # behaviour exactly).
-_PASS1_ADAPTIVE_PAIRS_QUALIFIED = (
-    os.environ.get("ZEMOSAIC_ZEGRID_ADAPTIVE_PAIRS") == "1"
-)
+_PASS1_ADAPTIVE_PAIRS_QUALIFIED = False
 
 
 def _pass1_adaptive_pairs_platform_ok():
@@ -26521,6 +26550,168 @@ def _resolve_relative_photometry_workers(workers) -> int:
     return max(1, min(base, max(1, cpu), _RELATIVE_PHOTOMETRY_MAX_WORKERS))
 
 
+#: REWORK-17: hard ceiling for the relative-photometry estimation pool when
+#: headroom-based admission allows expanding beyond the historical cap of 8.
+#: 14 is a conservative portable spawn/affinity ceiling for the estimation
+#: stage (decode + star detection, CPU-bound).
+_RELATIVE_PHOTOMETRY_MAX_WORKERS_EXTENDED = 14
+
+
+def _admit_relative_photometry_workers(workers, descs) -> int:
+    """REWORK-17: admit expanded relative-photometry workers on fresh runs.
+
+    Mirrors :func:`_resolve_relative_photometry_workers` for the historical
+    path (<= 8), but when the run requests "auto" (``workers is None``),
+    ``len(descs) > 8``, and the historical resolution is exactly 8, headroom
+    is evaluated to allow expansion up to :data:`_RELATIVE_PHOTOMETRY_MAX_WORKERS_EXTENDED`.
+
+    Rules:
+    * ``old = _resolve_relative_photometry_workers(workers)`` is computed first.
+    * If ``old < 8`` or ``len(descs) <= 8`` or an explicit request <= 8: keep
+      ``old`` unchanged.
+    * Only ``workers is None`` (auto) may exceed 8, and only when no explicit
+      cap was requested. ``bool`` or invalid requests never expand.
+    * An explicit request > 8 is never raised above the requested value.
+    * Hard bounds: max 14, ``os.cpu_count()``,
+      ``psutil.Process().cpu_affinity()`` when available, ``len(descs)``,
+      and daemon status (daemon parents keep serial).
+    * Memory gating via :func:`zho.read_windows_memory_status` (same import
+      as :mod:`zemosaic.core.zegrid.photometric_pair_pressure`). On
+      non-Windows, invalid status, error, or missing data: historical
+      behavior, no increase.
+    * Capacity = min(avail_phys, total_phys, avail_pagefile), never summed.
+      Reserve = max(2 GiB, capacity // 5). Slot = 384 MiB + 96*S where
+      S = max(h*w) over desc.shape_hw.
+      Slots = (capacity - reserve) // slot, limited to
+      max(1, min(slots, CPU/affinity/request/n/14)), including when < 8.
+    """
+    # Historical resolution first (always <= 8).
+    old = _resolve_relative_photometry_workers(workers)
+
+    # Determine whether the request is explicit (>0, not None, not bool).
+    explicit = False
+    if workers is not None and not isinstance(workers, bool):
+        try:
+            explicit_val = int(workers)
+            explicit = True
+        except (TypeError, ValueError):
+            explicit = False
+            explicit_val = None
+    if workers is not None and not explicit:
+        return old
+
+    # Fast paths: keep historical resolution.
+    if old < 8:
+        return old
+    if len(descs) <= 8:
+        return old
+    if explicit and explicit_val <= 8:
+        return old
+
+    # Compute bounds (CPU, affinity, n, extended max).
+    try:
+        cpu = int(os.cpu_count() or 1)
+    except Exception:
+        cpu = 1
+
+    try:
+        affinity = len(psutil.Process().cpu_affinity())
+    except Exception:
+        affinity = None
+
+    # Source shape bound: S = max(h * w) over descs.
+    s_max = 0
+    for d in descs:
+        try:
+            h = int(d.shape_hw[0])
+            w = int(d.shape_hw[1])
+        except (TypeError, ValueError, IndexError, AttributeError):
+            return old
+        if isinstance(d.shape_hw[0], bool) or isinstance(d.shape_hw[1], bool):
+            return old
+        if h <= 0 or w <= 0:
+            return old
+        area = h * w
+        if area > s_max:
+            s_max = area
+    if s_max <= 0:
+        return old
+
+    n = len(descs)
+
+    # Upper bounds before memory gating.
+    upper = max(1, min(cpu, _RELATIVE_PHOTOMETRY_MAX_WORKERS_EXTENDED, n))
+    if affinity is not None:
+        upper = max(1, min(upper, affinity))
+
+    # Explicit cap: explicit > 8 never exceeds the requested value.
+    explicit_cap = explicit_val if explicit else None
+
+    # Respect daemon: never expand on a daemon parent.
+    if mp.current_process().daemon:
+        if explicit_cap is not None:
+            return min(explicit_cap, old)
+        return old
+
+    # Memory gating via read_windows_memory_status.
+    try:
+        status = zho.read_windows_memory_status()
+    except Exception:
+        if explicit_cap is not None:
+            return min(explicit_cap, old)
+        return old
+    if not isinstance(status, dict):
+        if explicit_cap is not None:
+            return min(explicit_cap, old)
+        return old
+    reason = status.get("unavailable_reason")
+    if reason is not None:
+        if explicit_cap is not None:
+            return min(explicit_cap, old)
+        return old
+
+    total_phys = status.get("total_phys_bytes")
+    avail_phys = status.get("avail_phys_bytes")
+    avail_page = status.get("avail_pagefile_bytes")
+
+    # Validate: all must be non-None plain ints, total positive,
+    # 0 <= avail <= total, pagefile valid.
+    def _is_plain_int(v):
+        return isinstance(v, int) and not isinstance(v, bool)
+
+    if (
+        not _is_plain_int(total_phys) or total_phys <= 0
+        or not _is_plain_int(avail_phys) or avail_phys < 0 or avail_phys > total_phys
+        or not _is_plain_int(avail_page) or avail_page < 0
+    ):
+        if explicit_cap is not None:
+            return min(explicit_cap, old)
+        return old
+
+    # Capacity = min(live, physical available, avail_pagefile), never summed.
+    capacity = min(avail_phys, total_phys, avail_page)
+
+    # Reserve = max(2 GiB, capacity // 5).
+    reserve = max(2 * 2**30, capacity // 5)
+
+    # Slot = 384 MiB + 96 * S (calibrated for zero-copy 2-D detect_stars:
+    # decoded float32 12*S + float64 CHW 24*S + luminance/diff 24*S + margin).
+    slot = 384 * 2**20 + 96 * s_max
+
+    # Monotonic low-RAM degradation: genuine low physical/commit headroom
+    # reduces concurrency down to 1 worker instead of falling back to 8.
+    slots = 0 if capacity <= reserve else (capacity - reserve) // slot
+
+    # Limit to max(1, min(slots, CPU/affinity/n/14)).
+    admitted = max(1, min(slots, upper, n))
+
+    # Apply explicit cap if set.
+    if explicit_cap is not None:
+        admitted = min(admitted, explicit_cap)
+
+    return admitted
+
+
 def _relative_photometry_enabled(zconfig) -> bool:
     """Whether the opt-in relative photometric normalization is requested.
 
@@ -26615,7 +26806,7 @@ def _relative_photometry_plan_for_run(
     # worker count is resolved (CPU-capped) so the parallel path actually
     # engages, and a throttled STAGE emitter feeds the 3-int progress wire
     # ("zegrid:setup", current, total) so the GUI tile counter advances.
-    _relphot_workers = _resolve_relative_photometry_workers(workers)
+    _relphot_workers = _admit_relative_photometry_workers(workers, descs)
     _relphot_parallel = (
         _relphot_workers > 1
         and len(descs) >= zrelph.MIN_PARALLEL_FRAMES
@@ -30199,9 +30390,19 @@ def _run_single(
                         # selected bundle Legacy and the credit reductions; an
                         # enabled gauge pairs plan may only shrink, never grow,
                         # that number. Zero/invalid means no parallel.
-                        _reuse_requested_workers = (
+                        _legacy_effective_workers = (
                             _pass1_effective_pair_workers(
                                 workers, _gauge_pairs_plan
+                            )
+                        )
+                        _reuse_requested_workers = (
+                            _pass1_cached_worker_ceiling(
+                                user_workers=_plan_request.get("gauge_workers"),
+                                effective_legacy_workers=_legacy_effective_workers,
+                                credit_active=bool(
+                                    _gauge_credit_plan_applied
+                                    or _gauge_credit_open_event is not None
+                                ),
                             )
                         )
 
@@ -30307,7 +30508,7 @@ def _run_single(
                             # capped at 2, and never above the EFFECTIVE
                             # reduced count (a reduced 1 stays 1).
                             _pair_requested_workers = min(
-                                2, _reuse_requested_workers
+                                2, _legacy_effective_workers
                             )
                             _pair_cpu_slots = _pass1_pair_cpu_slots()
                             _bypass_line = (

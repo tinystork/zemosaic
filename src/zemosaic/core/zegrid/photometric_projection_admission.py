@@ -86,6 +86,20 @@ _RESERVE_FIXED_BYTES = 256 * _MiB
 _FRAME_METADATA_BYTES = 65536
 _PORTABLE_SPAWN_CEILING = 61
 
+# Maximum output pixels reprojected in one shot during parallel prefill.
+# Above this, _reproject_prefill tiles the output so the reprojection
+# workspace stays bounded. Shared with photometric_provider to link
+# execution and budget mechanically.
+_PREFILL_CHUNK_PX = 2 ** 20
+
+# Calibrated per-pixel provisions when prefill chunking is active (A > cap):
+# - source: decoded float32 (12B) + single shared float64 CHW upcast (24B) + margin -> 48B
+# - chunk workspace: bounded 1 MiPx window workspace (coords/interpolation) -> 256B
+# - output: full-bbox float32 RGB (12B) + bool mask (1B) + margin -> 16B
+_PREFILL_SOURCE_BYTES_PER_PX = 48
+_PREFILL_CHUNK_BYTES_PER_PX = 256
+_PREFILL_OUTPUT_BYTES_PER_PX = 16
+
 
 @dataclass(frozen=True)
 class ProjectionAdmission:
@@ -118,6 +132,7 @@ class ProjectionAdmission:
     requested_workers: int
     legacy_worker_limit: int
     cpu_slots: int
+    prefill_chunked: bool
 
 
 def _plain_int(value, name: str, *, minimum: int) -> int:
@@ -152,6 +167,7 @@ def plan_projection_admission(
     requested_workers,
     legacy_worker_limit,
     parent_daemon,
+    prefill_chunked: bool = False,
 ) -> ProjectionAdmission:
     """Return the deterministic projection-cache admission sizing decision.
 
@@ -181,6 +197,8 @@ def plan_projection_admission(
     )
     if not isinstance(parent_daemon, bool):
         raise ValueError(f"parent_daemon must be a strict bool, got {parent_daemon!r}")
+    if not isinstance(prefill_chunked, bool):
+        raise ValueError(f"prefill_chunked must be a strict bool, got {prefill_chunked!r}")
 
     # Budget checks fail closed before any selection, even for a daemon parent.
     ram_budget_bytes = _budget(ram_budget_bytes, "ram_budget_bytes")
@@ -194,9 +212,21 @@ def plan_projection_admission(
     s = max_source_px
     a = max_bbox_px
     n = frame_count
-    worker_bytes = (
-        _WORKER_FIXED_BYTES + _SOURCE_BYTES_PER_PX * s + _BBOX_BYTES_PER_PX * a
-    )
+    # Chunked prefill (P16b): when prefill_chunked and the bbox exceeds the
+    # chunk cap, bound the per-worker temp at _PREFILL_CHUNK_PX pixels plus a
+    # calibrated 16*A provision for the full worker output; otherwise keep the
+    # exact historical formula.
+    if prefill_chunked and a > _PREFILL_CHUNK_PX:
+        worker_bytes = (
+            _WORKER_FIXED_BYTES
+            + _PREFILL_SOURCE_BYTES_PER_PX * s
+            + _PREFILL_CHUNK_BYTES_PER_PX * _PREFILL_CHUNK_PX
+            + _PREFILL_OUTPUT_BYTES_PER_PX * a
+        )
+    else:
+        worker_bytes = (
+            _WORKER_FIXED_BYTES + _SOURCE_BYTES_PER_PX * s + _BBOX_BYTES_PER_PX * a
+        )
     slot_bytes = _SLOT_BYTES_PER_PX * a
     ipc_per_slot_bytes = _IPC_FIXED_BYTES
     step_bytes = worker_bytes + slot_bytes + ipc_per_slot_bytes
@@ -262,4 +292,5 @@ def plan_projection_admission(
         requested_workers=requested_workers,
         legacy_worker_limit=legacy_worker_limit,
         cpu_slots=cpu_slots,
+        prefill_chunked=prefill_chunked,
     )

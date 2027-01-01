@@ -25,8 +25,8 @@ BASELINE_A = 1_000
 BASELINE_FRAMES = 10
 BASELINE_SERIAL = 2_000_000
 
-BASELINE_WORKER = 512 * MiB + 65536 * BASELINE_FRAMES + 256 * BASELINE_A
-# 512 MiB + 65536*10 + 256*1000
+BASELINE_WORKER = 512 * MiB + 65536 * BASELINE_FRAMES + 80 * BASELINE_A
+# 512 MiB + 65536*10 + 80*1000
 BASELINE_IPC = BASELINE_A + 4 * ((BASELINE_A + 7) // 8) + 16 * MiB
 # 1000 + 4*125 + 16 MiB
 BASELINE_STEP = BASELINE_WORKER + BASELINE_IPC
@@ -61,13 +61,13 @@ def _baseline_kwargs():
 
 
 def test_oracle_literals_and_frozen_result():
-    assert BASELINE_WORKER == 537_782_272
+    assert BASELINE_WORKER == 537_606_272
     assert BASELINE_IPC == 16_778_716
-    assert BASELINE_STEP == 554_560_988
-    assert BASELINE_EXTRA_2 == 1_377_557_432
-    assert BASELINE_PEAK_2 == 1_379_557_432
-    assert BASELINE_EXTRA_12 == 6_923_167_312
-    assert BASELINE_PEAK_12 == 6_925_167_312
+    assert BASELINE_STEP == 554_384_988
+    assert BASELINE_EXTRA_2 == 1_377_205_432
+    assert BASELINE_PEAK_2 == 1_379_205_432
+    assert BASELINE_EXTRA_12 == 6_921_055_312
+    assert BASELINE_PEAK_12 == 6_923_055_312
 
     result = plan_cached_pair_admission(**_baseline_kwargs())
     assert isinstance(result, CachedPairAdmission)
@@ -432,7 +432,7 @@ def test_numpy_integer_admission_no_overflow():
         pair_count=np.int64(2),
         parent_daemon=False,
     )
-    expected_worker = 512 * MiB + 65536 * 3 + 256 * 10**16
+    expected_worker = 512 * MiB + 65536 * 3 + 80 * 10**16
     expected_ipc = 10**16 + 4 * ((10**16 + 7) // 8) + 16 * MiB
     expected_step = expected_worker + expected_ipc
     expected_extra = RESERVE + 2 * expected_step
