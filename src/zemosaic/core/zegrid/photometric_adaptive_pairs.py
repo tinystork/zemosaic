@@ -71,11 +71,13 @@ from .photometric_pair_epoch_pool import (
     PairPressureBlocked,
     _daemon_parent,
     _freeze_limit_inputs,
+    _is_plain_int,
     _positive_int,
     _strict_bool,
     _validate_projection_metadata,
     open_guarded_pair_pool,
 )
+from .photometric_pair_memory import MeasuredEpoch
 from .photometric_pair_epochs import EpochSummary, OrderedPairEpochs
 from .photometric_pair_limits import resolve_pair_ramp_limits
 from .photometric_pair_pressure import (
@@ -456,6 +458,7 @@ def adaptive_pair_context(
     live_available_bytes_fn,
     checkpoint=None,
     on_epoch=None,
+    _refusal_codes=None,
 ):
     """Yield None (no work) or a single-use run_ordered adaptive facade."""
     # ---- Structural validation (raises; no probes/executor). ----
@@ -491,14 +494,25 @@ def adaptive_pair_context(
     frozen_limit_inputs = _freeze_limit_inputs(limit_inputs)
 
     # ---- Eligibility and cheap gates before any probe or waiting. ----
-    if not qualified or pair_count < _MIN_PAIR_COUNT:
+    if not qualified:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('not_qualified')
+        yield None
+        return
+    if pair_count < _MIN_PAIR_COUNT:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('pair_count_low')
         yield None
         return
     if _daemon_parent():
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('adaptive_daemon')
         yield None
         return
     limits = resolve_pair_ramp_limits(**frozen_limit_inputs)
     if not limits.eligible:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('adaptive_limits')
         yield None
         return
 
@@ -511,6 +525,12 @@ def adaptive_pair_context(
         "monitor_unknown": False,
         "monitor_last_ns": None,
         "monitor_prev": None,
+        "monitor_healthy_count": 0,
+        "monitor_min_live": None,
+        "monitor_min_commit": None,
+        "monitor_anchor": None,
+        "monitor_invalid": False,
+        "measured_epoch": None,
         "epoch_index": 0,
         "last_decision": None,
         "last_finished": None,
@@ -573,6 +593,32 @@ def adaptive_pair_context(
         if decision.pressure is None:
             # Unknown during an active pool only inhibits further growth.
             state["monitor_unknown"] = True
+            state["monitor_invalid"] = True
+        else:
+            # pressure is False: count healthy active sample and update minima
+            live = sample.live_available_bytes
+            commit = sample.commit_available_bytes
+            anchor = state["monitor_anchor"]
+            if (
+                not _is_plain_int(live)
+                or not _is_plain_int(commit)
+                or sample.total_phys_bytes != anchor.total_phys_bytes
+                or sample.total_commit_bytes != anchor.total_commit_bytes
+            ):
+                # Missing/invalid or inconsistent total invalidates evidence
+                state["monitor_invalid"] = True
+            else:
+                state["monitor_healthy_count"] += 1
+                if (
+                    state["monitor_min_live"] is None
+                    or live < state["monitor_min_live"]
+                ):
+                    state["monitor_min_live"] = live
+                if (
+                    state["monitor_min_commit"] is None
+                    or commit < state["monitor_min_commit"]
+                ):
+                    state["monitor_min_commit"] = commit
         state["monitor_prev"] = sample
 
     def finish_epoch(start_ordinal, epoch_size, workers):
@@ -585,6 +631,35 @@ def adaptive_pair_context(
                 "P5 summary"
             )
         state["last_finished"] = stats
+        # Seal frozen MeasuredEpoch only for matching completed stats workers
+        # and >= 3 healthy samples; else None. Never throw on missing fields.
+        anchor = state["monitor_anchor"]
+        healthy_count = state["monitor_healthy_count"]
+        min_live = state["monitor_min_live"]
+        min_commit = state["monitor_min_commit"]
+        invalid = state["monitor_invalid"]
+        if (
+            anchor is not None
+            and not invalid
+            and healthy_count >= 3
+            and min_live is not None
+            and min_commit is not None
+            and stats["workers"] == workers
+            and type(workers) is int
+            and workers >= 2
+        ):
+            state["measured_epoch"] = MeasuredEpoch(
+                workers=workers,
+                total_phys_bytes=anchor.total_phys_bytes,
+                anchor_live=anchor.live_available_bytes,
+                anchor_commit=anchor.commit_available_bytes,
+                min_live=min_live,
+                min_commit=min_commit,
+                healthy_samples=healthy_count,
+                complete=True,
+            )
+        else:
+            state["measured_epoch"] = None
 
     def after_epoch_decision(decision, prev_stats):
         state["last_decision"] = decision
@@ -601,6 +676,11 @@ def adaptive_pair_context(
         )
         state["monitor_last_ns"] = None
         state["monitor_prev"] = anchor
+        state["monitor_anchor"] = anchor
+        state["monitor_healthy_count"] = 0
+        state["monitor_min_live"] = None
+        state["monitor_min_commit"] = None
+        state["monitor_invalid"] = False
 
     def call_on_epoch(start_ordinal, count, decision):
         if on_epoch is not None:
@@ -611,6 +691,8 @@ def adaptive_pair_context(
     # ---- First anchor + first guarded P6 entry BEFORE yielding the facade. ----
     first_anchor = sample_anchor_for_epoch()
     if first_anchor is None:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('first_anchor_unavailable')
         yield None
         return
 
@@ -630,6 +712,8 @@ def adaptive_pair_context(
         drained=True,
         anchor=first_anchor,
         live_available_bytes_fn=live_available_bytes_fn,
+        allow_single_step=True,
+        _refusal_codes=_refusal_codes,
     )
     try:
         entered = first_stack.enter_context(first_open)
@@ -729,6 +813,10 @@ def adaptive_pair_context(
                     "adaptive epoch telemetry unavailable after prior work"
                 )
             state["epoch_index"] = index + 1
+            # Consume measured evidence once for this epoch only; never
+            # pass evidence for cold start, never stale across epochs.
+            measured_for_epoch = state["measured_epoch"]
+            state["measured_epoch"] = None
             p6_cm = open_guarded_pair_pool(
                 frame_ids=ids,
                 bboxes=checked_bboxes,
@@ -746,6 +834,8 @@ def adaptive_pair_context(
                 live_available_bytes_fn=live_available_bytes_fn,
                 width=previous.width,
                 timestamps=previous.timestamps,
+                allow_single_step=True,
+                measured_epoch=measured_for_epoch,
             )
             return _LaterEpochContext(
                 facade=context_impl,

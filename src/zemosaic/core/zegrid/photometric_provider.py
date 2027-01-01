@@ -512,7 +512,7 @@ class _AdaptivePairRequest:
     checkpoint: object = None
 
     def __init__(self, limit_inputs, verify_binding, on_epoch,
-                 checkpoint=None):
+                 checkpoint=None, on_route=None):
         from .photometric_pair_epoch_pool import _freeze_limit_inputs
         snapshot = _freeze_limit_inputs(limit_inputs)
         if not callable(verify_binding):
@@ -521,10 +521,13 @@ class _AdaptivePairRequest:
             raise TypeError("on_epoch must be callable")
         if checkpoint is not None and not callable(checkpoint):
             raise TypeError("checkpoint must be callable or None")
+        if on_route is not None and not callable(on_route):
+            raise TypeError("on_route must be callable or None")
         object.__setattr__(self, "_limit_snapshot", copy.deepcopy(snapshot))
         object.__setattr__(self, "verify_binding", verify_binding)
         object.__setattr__(self, "on_epoch", on_epoch)
         object.__setattr__(self, "checkpoint", checkpoint)
+        object.__setattr__(self, "on_route", on_route)
 
     def _authoritative_limit_inputs(self) -> dict:
         return copy.deepcopy(self._limit_snapshot)
@@ -558,12 +561,12 @@ def _prepare_adaptive_pair_context(
     original cached context unchanged.
     """
     if pair_count < 512:
-        return None
+        return _adaptive_refusal(req, 'pair_count_low')
     if getattr(reuse, "_prefill_in_progress", False):
-        return None
+        return _adaptive_refusal(req, 'prefill_active')
     if not (getattr(reuse, "is_admitted", False)
             and getattr(reuse, "fallback_reason", "x") is None):
-        return None
+        return _adaptive_refusal(req, 'cache_not_ready')
     refs = tuple(reuse.refs)
     if (
         len(refs) != len(pair_frames)
@@ -571,17 +574,17 @@ def _prepare_adaptive_pair_context(
         or len(bboxes) != len(frame_ids)
         or len(frame_ids) == 0
     ):
-        return None
+        return _adaptive_refusal(req, 'frame_count')
     if any(ref is None for ref in refs):
-        return None
+        return _adaptive_refusal(req, 'refs_missing')
     if tuple(getattr(reuse, "frame_ids", ())) != tuple(frame_ids):
-        return None
+        return _adaptive_refusal(req, 'frame_ids')
     live_bboxes = tuple(
         tuple(int(v) for v in bbox)
         for bbox in getattr(reuse, "bboxes", ())
     )
     if live_bboxes != tuple(tuple(int(v) for v in b) for b in bboxes):
-        return None
+        return _adaptive_refusal(req, 'bboxes')
 
     canvas_snap = _CanvasSnapshot(
         width=int(pair_canvas.width), height=int(pair_canvas.height),
@@ -594,7 +597,7 @@ def _prepare_adaptive_pair_context(
         frame_ids, bboxes, canvas_snap, refs,
     )
     if len(checked_refs) != len(pair_frames):
-        return None
+        return _adaptive_refusal(req, 'projection_count')
 
     # ONE authoritative private snapshot for this preparation; everything
     # below derives from it and the request is never re-read after callbacks.
@@ -608,19 +611,19 @@ def _prepare_adaptive_pair_context(
         _strict_positive_plain_int(v)
         for v in (effective, req_workers, legacy_worker_limit, cpu_slots, req_cpu)
     ):
-        return None
+        return _adaptive_refusal(req, 'invalid_limits')
     if not (
         effective == req_workers == legacy_worker_limit >= 2
         and cpu_slots == req_cpu
     ):
-        return None
+        return _adaptive_refusal(req, 'worker_count_mismatch')
 
     from .photometric_pair_limits import resolve_pair_ramp_limits
     limits = resolve_pair_ramp_limits(
         **_freeze_limit_inputs(copy.deepcopy(snapshot)),
     )
     if not limits.eligible:
-        return None
+        return _adaptive_refusal(req, 'limits_ineligible')
 
     ppr._verify_parent_factors(pair_frames, pair_factors)
     callback_limits = _freeze_limit_inputs(copy.deepcopy(snapshot))
@@ -633,7 +636,7 @@ def _prepare_adaptive_pair_context(
     # Recheck factors after the callback even when binding is False.
     ppr._verify_parent_factors(pair_frames, pair_factors)
     if result is not True:
-        return None
+        return _adaptive_refusal(req, 'binding_failed')
 
     p7_limits = _freeze_limit_inputs(copy.deepcopy(snapshot))
     return (
@@ -1182,6 +1185,29 @@ def _prefill_reason_code(decision) -> str:
     return reason
 
 
+def _adaptive_refusal(req, reason: str) -> None:
+    """Best-effort route refusal event via req.on_route.
+
+    Returns None so call sites can do ``return _adaptive_refusal(req, ...)``.
+    Emits a single fixed-token route line when req.on_route is callable:
+    'ZeGrid: Pass-1 adaptive pair route stage=provider status=refused
+    reason=<internal token>' — no external text, paths, or exception data.
+    MemoryError propagates; ordinary logger exceptions are suppressed.
+    """
+    if not callable(getattr(req, "on_route", None)):
+        return None
+    try:
+        req.on_route(
+            "ZeGrid: Pass-1 adaptive pair route stage=provider "
+            f"status=refused reason={reason}"
+        )
+    except MemoryError:
+        raise
+    except Exception:
+        pass
+    return None
+
+
 def _prefill_status_report(on_status, reuse, decision) -> None:
     """Report the single ``prefill`` status event (counters and codes only)."""
     workers = 0
@@ -1350,6 +1376,8 @@ def _make_reuse_pair_pool_context(
                     pair_count=pair_count,
                     ppr=ppr,
                 )
+            elif _adaptive_pairs is not None:
+                _adaptive_refusal(_adaptive_pairs, 'invalid_pair_count')
             if adapted is not None:
                 (
                     adaptive_ids, adaptive_bboxes, adaptive_canvas,
@@ -1374,6 +1402,7 @@ def _make_reuse_pair_pool_context(
                         _adaptive_pairs.checkpoint()
                         ppr._verify_parent_factors(pair_frames, pair_factors)
 
+                refusal_codes = []
                 with adaptive_pair_context(
                     pair_count=pair_count,
                     frame_ids=adaptive_ids,
@@ -1389,11 +1418,14 @@ def _make_reuse_pair_pool_context(
                     ),
                     checkpoint=adaptive_checkpoint,
                     on_epoch=_adaptive_on_epoch,
+                    _refusal_codes=refusal_codes,
                 ) as adapted_facade:
                     if adapted_facade is not None:
                         ppr._verify_parent_factors(pair_frames, pair_factors)
                         yield adapted_facade
                         return
+                _reason = refusal_codes[0] if refusal_codes else 'guarded_entry_refused'
+                _adaptive_refusal(_adaptive_pairs, _reason)
                 ppr._verify_parent_factors(pair_frames, pair_factors)
             cm = cached_pair_pool_context(
                 request=pair_request,
@@ -1412,6 +1444,8 @@ def _make_reuse_pair_pool_context(
                 ppr._verify_parent_factors(pair_frames, pair_factors)
                 yield pool
         elif reuse.fallback_reason is not None:
+            if _adaptive_pairs is not None:
+                _adaptive_refusal(_adaptive_pairs, 'cache_fallback')
             # Refused disk/stage: existing direct factory (2 max), never
             # partial refs. Factor guard before entering the direct fallback
             # context.

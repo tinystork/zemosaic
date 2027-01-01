@@ -66,7 +66,11 @@ from typing import Mapping, Optional
 
 import numpy as np
 
-from .photometric_pair_memory import estimate_cached_pair_memory
+from .photometric_pair_memory import (
+    MeasuredEpoch,
+    estimate_cached_pair_memory,
+    measured_trial_ceiling,
+)
 
 __all__ = ["RampState", "PairRampDecision", "plan_pair_epoch"]
 
@@ -93,12 +97,16 @@ class RampState:
     default idle state, otherwise >= 2). ``baseline_rate`` is the stable
     min-rate of the stage before the pending trial (None when no trial is
     pending). ``locked`` means the ramp never regrows from this state.
+    ``trial_step`` is the last growth step actually taken (1 or 2); it is
+    preserved across an unstable retry and subtracted on rollback so a
+    single-worker trial rolls back exactly one worker.
     """
 
     workers: int = 0
     baseline_rate: Optional[float] = None
     locked: bool = False
     unstable_retries: int = 0
+    trial_step: int = 2
 
 
 @dataclass(frozen=True)
@@ -116,6 +124,7 @@ class PairRampDecision:
     rate_delta_pct: Optional[float] = field(default=None, compare=False)
     width: int = field(default=0, compare=False)
     timestamps: tuple = field(default=(), compare=False)
+    measured_slots: Optional[int] = field(default=None, compare=False)
 
 
 def _as_plain_int(value, name: str, *, minimum: int) -> int:
@@ -221,6 +230,11 @@ def _validate_state(state):
     unstable_retries = _as_plain_int(
         state.unstable_retries, "state.unstable_retries", minimum=0,
     )
+    trial_step = state.trial_step
+    if type(trial_step) is not int or trial_step not in (1, 2):
+        raise ValueError(
+            f"state.trial_step must be 1 or 2, got {trial_step!r}"
+        )
     baseline = state.baseline_rate
     if baseline is not None:
         baseline_f = _rate_float(baseline)
@@ -231,14 +245,18 @@ def _validate_state(state):
             )
         baseline = baseline_f
     if workers == 0:
-        if baseline is not None or state.locked or unstable_retries != 0:
+        if (
+            baseline is not None or state.locked
+            or unstable_retries != 0 or trial_step != 2
+        ):
             raise ValueError(
                 "workers=0 is only valid for the default RampState() "
-                "(baseline_rate=None, locked=False, unstable_retries=0)"
+                "(baseline_rate=None, locked=False, unstable_retries=0, "
+                "trial_step=2)"
             )
     elif workers == 1:
         raise ValueError("adaptive state requires workers == 0 or workers >= 2")
-    return workers, baseline, state.locked, unstable_retries
+    return workers, baseline, state.locked, unstable_retries, trial_step
 
 
 def _stable_min_rate(rates):
@@ -295,6 +313,8 @@ def plan_pair_epoch(
     rates=(),
     width=0,
     timestamps=(),
+    allow_single_step: bool = False,
+    measured_epoch=None,
 ) -> PairRampDecision:
     """Return the deterministic epoch proposal for the cached-pair stage.
 
@@ -303,7 +323,7 @@ def plan_pair_epoch(
     (which propagates ``ValueError``/``MemoryError``), commit bytes, then
     refusal rules, the resource ceiling and finally throughput logic.
     """
-    workers, baseline, locked, unstable_retries = _validate_state(state)
+    workers, baseline, locked, unstable_retries, trial_step = _validate_state(state)
     qualified = _strict_bool(qualified, "qualified")
     drained = _strict_bool(drained, "drained")
     legacy_ram_only = _strict_bool(legacy_ram_only, "legacy_ram_only")
@@ -335,6 +355,7 @@ def plan_pair_epoch(
                 "timestamps must be strictly increasing, "
                 f"got {timestamps!r}"
             )
+    allow_single_step = _strict_bool(allow_single_step, "allow_single_step")
 
     if not isinstance(memory_inputs, Mapping):
         raise ValueError(
@@ -358,13 +379,41 @@ def plan_pair_epoch(
     legacy_cap = None
     if not (legacy_ram_only and qualified):
         legacy_cap = legacy_workers
+    effective_plan_slots = memory.plan_slots
+    measured_slots = None
+    if (
+        type(measured_epoch) is MeasuredEpoch
+        and type(measured_epoch.workers) is int
+        and measured_epoch.workers == workers >= 2
+        and legacy_ram_only
+        and qualified
+        and drained
+        and pressure is False
+        and not parent_daemon
+        and memory.plan_slots >= 2
+    ):
+        measured_result = measured_trial_ceiling(
+            memory=memory,
+            workers=measured_epoch.workers,
+            total_phys_bytes=measured_epoch.total_phys_bytes,
+            anchor_live=measured_epoch.anchor_live,
+            anchor_commit=measured_epoch.anchor_commit,
+            min_live=measured_epoch.min_live,
+            min_commit=measured_epoch.min_commit,
+            healthy_samples=measured_epoch.healthy_samples,
+            complete=measured_epoch.complete,
+            require_fit=True,
+        )
+        if measured_result is not None:
+            effective_plan_slots = measured_result
+            measured_slots = measured_result
     ceiling_parts = [
         _HARD_WORKER_CEILING,
         cpu_limit,
         user_limit,
         policy_limit,
         remaining_pairs,
-        memory.plan_slots,
+        effective_plan_slots,
         memory.live_slots,
         commit_slots,
     ]
@@ -397,10 +446,24 @@ def plan_pair_epoch(
             rate_delta_pct=rate_delta_pct,
             width=width,
             timestamps=timestamps,
+            measured_slots=measured_slots,
         )
 
     def _refuse(reason):
-        return _decide(RampState(), reason)
+        return PairRampDecision(
+            state=RampState(),
+            reason=reason,
+            ceiling=ceiling,
+            plan_slots=memory.plan_slots,
+            live_slots=memory.live_slots,
+            commit_slots=commit_slots,
+            rates=rates_recorded,
+            rate_ratio=rate_ratio,
+            rate_delta_pct=rate_delta_pct,
+            width=width,
+            timestamps=timestamps,
+            measured_slots=None,
+        )
 
     # Global refusal rules: never bypassed by a hold or a lock.
     if not qualified:
@@ -459,6 +522,7 @@ def plan_pair_epoch(
                     RampState(
                         workers=workers, baseline_rate=baseline,
                         locked=False,
+                        trial_step=trial_step,
                         unstable_retries=unstable_retries + 1,
                     ),
                     "retry_unstable",
@@ -467,6 +531,7 @@ def plan_pair_epoch(
                 RampState(
                     workers=workers, baseline_rate=baseline,
                     locked=True,
+                    trial_step=trial_step,
                     unstable_retries=unstable_retries,
                 ),
                 "hold_unstable_rates",
@@ -477,33 +542,49 @@ def plan_pair_epoch(
     if baseline is not None and (
         20 * Fraction(str(rate)) < 21 * Fraction(str(baseline))
     ):
-        rolled_back = max(2, workers - _STEP)
+        rolled_back = max(2, workers - trial_step)
         return _decide(
             RampState(
                 workers=rolled_back, baseline_rate=baseline, locked=True,
-                unstable_retries=0,
+                trial_step=2, unstable_retries=0,
             ),
             "rollback_locked",
         )
 
     # Successful stage (or no pending trial): current rate becomes baseline.
     new_baseline = rate
-    if ceiling - workers >= _STEP:
+    room = ceiling - workers
+    trial_step_next = (
+        2 if room >= 2 else (1 if (allow_single_step and room == 1) else 0)
+    )
+    if trial_step_next == 2:
         return _decide(
             RampState(
-                workers=workers + _STEP,
+                workers=workers + 2,
                 baseline_rate=new_baseline,
                 locked=False,
+                trial_step=2,
                 unstable_retries=0,
             ),
             "trial_grow",
         )
-    # No room for a full two-worker step (e.g. odd ceiling): hold and clear
-    # the previous successful trial baseline instead of an ambiguous step.
+    if trial_step_next == 1:
+        return _decide(
+            RampState(
+                workers=workers + 1,
+                baseline_rate=new_baseline,
+                locked=False,
+                trial_step=1,
+                unstable_retries=0,
+            ),
+            "trial_grow",
+        )
+    # No room for a step (and single-step opt-in disabled or no room at all):
+    # hold and clear the previous successful trial baseline.
     return _decide(
         RampState(
             workers=workers, baseline_rate=None, locked=False,
-            unstable_retries=0,
+            trial_step=2, unstable_retries=0,
         ),
         "hold_no_room",
     )

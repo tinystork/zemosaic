@@ -25164,6 +25164,9 @@ def _pass1_adaptive_epoch_line(*, start_ordinal, count, decision):
         value = getattr(decision, key, None)
         if type(value) is int:
             caps.append(f"{key}={value}")
+    measured = getattr(decision, "measured_slots", None)
+    if type(measured) is int:
+        caps.append(f"measured_slots={measured}")
     if caps:
         line += " " + " ".join(caps)
     if len(line) > 320:
@@ -25187,6 +25190,7 @@ def _pass1_adaptive_pairs_kwargs(
     requested_workers,
     cpu_slots,
     emit_summary,
+    on_route=None,
 ):
     """Exact driver call boundary: {} or {'_adaptive_pairs': request}.
 
@@ -25194,6 +25198,9 @@ def _pass1_adaptive_pairs_kwargs(
     no binding and adds no kwarg. Any MemoryError from the handoff propagates.
     """
     if _PASS1_ADAPTIVE_PAIRS_QUALIFIED is not True:
+        _pass1_adaptive_route_emit(
+            on_route, status="disabled", reason="opt_in_off",
+        )
         return {}
     try:
         request = _pass1_adaptive_pair_request(
@@ -25211,12 +25218,37 @@ def _pass1_adaptive_pairs_kwargs(
             requested_workers=requested_workers,
             cpu_slots=cpu_slots,
             emit_summary=emit_summary,
+            on_route=on_route,
         )
     except MemoryError:
         raise
     if request is None:
         return {}
     return {"_adaptive_pairs": request}
+
+
+def _pass1_adaptive_route_emit(on_route, *, status, reason):
+    """Best-effort route diagnostic emitter.
+
+    Sends a single bounded fixed-token diagnostic line through ``on_route``
+    when callable. Never raises, never swallows MemoryError, suppresses
+    ordinary diagnostic exceptions. Line is capped at 320 chars and uses
+    only internal fixed tokens — no paths, env values, or exception text.
+    """
+    if not callable(on_route):
+        return
+    try:
+        line = (
+            "ZeGrid: Pass-1 adaptive pair route stage=driver "
+            f"status={status} reason={reason}"
+        )
+        if len(line) > 320:
+            line = line[:317] + "..."
+        on_route(line)
+    except MemoryError:
+        raise
+    except Exception:
+        pass
 
 
 def _pass1_adaptive_pair_request(
@@ -25235,6 +25267,7 @@ def _pass1_adaptive_pair_request(
     requested_workers,
     cpu_slots,
     emit_summary,
+    on_route=None,
 ):
     """Private guarded driver handoff building the P8 adaptive request.
 
@@ -25246,55 +25279,121 @@ def _pass1_adaptive_pair_request(
     """
     try:
         if _PASS1_ADAPTIVE_PAIRS_QUALIFIED is not True:
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="gate_off",
+            )
             return None
         if type(strategy) is not str or not _is_photometric_plan_strategy(
             strategy
         ):
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="strategy",
+            )
             return None
         if type(cache_bytes) is not int or cache_bytes != 0:
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="cache_bytes",
+            )
             return None
         if projection_reuse is None:
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="projection_reuse",
+            )
             return None
         if type(scheduler_mode) is not str:
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="scheduler_mode_type",
+            )
             return None
         if scheduler_mode != zsched.MODE_ACTIVE:
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="scheduler_mode",
+            )
             return None
         if type(credit_applied) is not bool or credit_applied:
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="credit_applied",
+            )
             return None
         if credit_open_event is not None:
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="credit_open",
+            )
             return None
         if not _binding_strict_pos_int(requested_workers):
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="requested_workers",
+            )
             return None
         if requested_workers < 2:
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="requested_workers_min",
+            )
             return None
         if not _binding_strict_pos_int(cpu_slots):
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="cpu_slots",
+            )
             return None
         if pair_request is None:
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="pair_request",
+            )
             return None
         pair_req_workers = getattr(pair_request, "requested_workers", None)
         if not _binding_strict_pos_int(pair_req_workers):
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="workers_mismatch",
+            )
             return None
         if pair_req_workers != requested_workers:
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="workers_mismatch",
+            )
             return None
         pair_req_slots = getattr(pair_request, "cpu_slots", None)
         if not _binding_strict_pos_int(pair_req_slots):
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="slots_mismatch",
+            )
             return None
         if pair_req_slots != cpu_slots:
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="slots_mismatch",
+            )
             return None
         if not callable(emit_summary):
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="summary_missing",
+            )
             return None
         if not _pass1_adaptive_pairs_platform_ok():
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="platform",
+            )
             return None
         if _pass1_adaptive_pairs_daemon_parent():
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="daemon_parent",
+            )
             return None
         if not _pass1_adaptive_pairs_no_child_pools():
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="child_pools",
+            )
             return None
         current_slots = _pass1_accessible_cpu_slots(
             _propagate_memory_error=True,
         )
         if not _binding_strict_pos_int(current_slots):
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="affinity_unavailable",
+            )
             return None
         if current_slots != cpu_slots:
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="affinity_changed",
+            )
             return None
         built = _pass1_pair_plan_binding(
             bundle=gauge_bundle,
@@ -25308,6 +25407,9 @@ def _pass1_adaptive_pair_request(
             cpu_slots=cpu_slots,
         )
         if built is None:
+            _pass1_adaptive_route_emit(
+                on_route, status="refused", reason="plan_binding",
+            )
             return None
         limits_snapshot, p9a_verify = built
 
@@ -25366,12 +25468,20 @@ def _pass1_adaptive_pair_request(
         from .core.zegrid.photometric_provider import (
             _AdaptivePairRequest,
         )
-        return _AdaptivePairRequest(
+        request = _AdaptivePairRequest(
             limits_snapshot, verify_binding, on_epoch,
+            on_route=on_route,
         )
+        _pass1_adaptive_route_emit(
+            on_route, status="candidate", reason="driver_ready",
+        )
+        return request
     except MemoryError:
         raise
     except Exception:
+        _pass1_adaptive_route_emit(
+            on_route, status="refused", reason="driver_exception",
+        )
         return None
 
 
@@ -30271,6 +30381,7 @@ def _run_single(
                                 requested_workers=_pair_requested_workers,
                                 cpu_slots=_pair_cpu_slots,
                                 emit_summary=_pass1_emit_summary,
+                                on_route=_pass1_emit_summary,
                             )
                         )
                         _fresh_plan = _zpp.build_fits_photometric_plan(

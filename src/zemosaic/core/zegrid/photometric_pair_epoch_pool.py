@@ -43,6 +43,7 @@ import multiprocessing
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Optional
 
 from .photometric_pair_limits import resolve_pair_ramp_limits
 from .photometric_pair_pool import (
@@ -54,6 +55,7 @@ from .photometric_pair_pressure import (
     evaluate_pair_pressure,
     sample_pair_pressure,
 )
+from .photometric_pair_memory import MeasuredEpoch
 from .photometric_pair_ramp import RampState, plan_pair_epoch
 from .photometric_projection_store import projection_nbytes
 
@@ -99,6 +101,8 @@ class _EpochPlanInputs:
     drained: bool
     width: int
     timestamps: tuple
+    allow_single_step: bool
+    measured_epoch: Optional[MeasuredEpoch] = None
 
 
 def _is_plain_int(value) -> bool:
@@ -219,6 +223,8 @@ class _GuardedProjectionPairPool(OrderedProjectionPairPool):
             rates=record.rates,
             width=record.width,
             timestamps=record.timestamps,
+            allow_single_step=record.allow_single_step,
+            measured_epoch=record.measured_epoch,
         )
         self._admission = decision
         if decision.state.workers < 2:
@@ -278,6 +284,40 @@ def _totals_ok(anchor, sample1, sample2):
     return True
 
 
+def _plan_refusal_code(decision, *, final: bool) -> str:
+    """Map a plan refusal decision to a fixed reason token.
+
+    For ``reason == 'ceiling_below_two'`` inspects cold ``plan_slots`` (or
+    ``measured_slots`` if present), ``live_slots`` and ``commit_slots``; the
+    first plain-int field below 2 wins with priority measured/cold-plan,
+    then live, then commit. No cap values or external data are formatted.
+    Pressure/unknown map to fixed pressure tokens. Any other reason keeps the
+    generic ``first_plan_refused`` / ``final_plan_refused``.
+    """
+    prefix = "final_" if final else "first_"
+    reason = decision.reason
+    if reason == "ceiling_below_two":
+        measured = getattr(decision, "measured_slots", None)
+        if measured is not None:
+            if type(measured) is int and measured < 2:
+                return prefix + "measured_budget"
+        plan_slots = getattr(decision, "plan_slots", None)
+        if type(plan_slots) is int and plan_slots < 2:
+            return prefix + "plan_budget"
+        live_slots = getattr(decision, "live_slots", None)
+        if type(live_slots) is int and live_slots < 2:
+            return prefix + "live_budget"
+        commit_slots = getattr(decision, "commit_slots", None)
+        if type(commit_slots) is int and commit_slots < 2:
+            return prefix + "commit_budget"
+        return prefix + "plan_refused"
+    if reason == "pressure":
+        return prefix + "plan_pressure"
+    if reason == "pressure_unknown":
+        return prefix + "plan_pressure_unknown"
+    return prefix + "plan_refused"
+
+
 @contextmanager
 def open_guarded_pair_pool(
     *,
@@ -297,6 +337,9 @@ def open_guarded_pair_pool(
     live_available_bytes_fn,
     width=0,
     timestamps=(),
+    allow_single_step: bool = False,
+    measured_epoch=None,
+    _refusal_codes=None,
 ):
     """Open ONE guarded cached-projection epoch; yield (pool, decision) or None."""
     # ---- Structural validation (raises; no samples, no executor). ----
@@ -346,15 +389,35 @@ def open_guarded_pair_pool(
         )
     if not callable(live_available_bytes_fn):
         raise ValueError("live_available_bytes_fn must be callable")
+    allow_single_step = _strict_bool(allow_single_step, "allow_single_step")
+    if measured_epoch is not None and not isinstance(measured_epoch, MeasuredEpoch):
+        raise ValueError(
+            f"measured_epoch must be None or a MeasuredEpoch, got "
+            f"{type(measured_epoch).__name__}"
+        )
     frozen_limits = _freeze_limit_inputs(limit_inputs)
 
     # ---- Policy refusals before samples/executor. ----
     daemon = _daemon_parent()
-    if daemon or not qualified or not drained:
+    if daemon:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('guarded_daemon')
+        yield None
+        return
+    if not qualified:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('not_qualified')
+        yield None
+        return
+    if not drained:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('not_drained')
         yield None
         return
     limits = resolve_pair_ramp_limits(**frozen_limits)
     if not limits.eligible:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('guarded_limits')
         yield None
         return
 
@@ -369,13 +432,19 @@ def open_guarded_pair_pool(
     )
     now1 = _checked_now_ns()
     if now1 is None:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('first_clock')
         yield None
         return
     pressure = _evaluate_both(anchor, sample1, sample2, now1)
     if pressure is None:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('first_pressure_unknown')
         yield None
         return
     if not _totals_ok(anchor, sample1, sample2):
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('first_totals')
         yield None
         return
 
@@ -404,8 +473,12 @@ def open_guarded_pair_pool(
         rates=rates,
         width=width,
         timestamps=timestamps,
+        allow_single_step=allow_single_step,
+        measured_epoch=measured_epoch,
     )
     if first.state.workers < 2:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append(_plan_refusal_code(first, final=False))
         yield None
         return
 
@@ -436,6 +509,8 @@ def open_guarded_pair_pool(
         rates=rates,
         width=width,
         timestamps=timestamps,
+        allow_single_step=allow_single_step,
+        measured_epoch=measured_epoch,
     )
     if final.state.workers > first.state.workers:
         # Honor BOTH ceilings: a lower first decision (e.g. rollback to 8)
@@ -460,8 +535,12 @@ def open_guarded_pair_pool(
             rates=rates,
             width=width,
             timestamps=timestamps,
+            allow_single_step=allow_single_step,
+            measured_epoch=measured_epoch,
         )
     if final.state.workers < 2:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append(_plan_refusal_code(final, final=True))
         yield None
         return
     if final.state.workers > first.state.workers:
@@ -489,6 +568,8 @@ def open_guarded_pair_pool(
         drained=True,
         width=width,
         timestamps=timestamps,
+        allow_single_step=allow_single_step,
+        measured_epoch=measured_epoch,
     )
 
     pool = _GuardedProjectionPairPool(
@@ -503,17 +584,30 @@ def open_guarded_pair_pool(
 
     # ---- Revalidate freshness/pressure and daemon immediately before entry. ----
     now2 = _checked_now_ns()
-    if now2 is None or now2 < now1:
+    if now2 is None:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('recheck_clock')
+        yield None
+        return
+    if now2 < now1:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('recheck_clock')
         yield None
         return
     pressure_again = _evaluate_both(anchor, sample1, sample2, now2)
     if pressure_again is None:
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('recheck_pressure_unknown')
         yield None
         return
     if not _totals_ok(anchor, sample1, sample2):
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('recheck_totals')
         yield None
         return
     if _daemon_parent():
+        if type(_refusal_codes) is list:
+            _refusal_codes.append('recheck_daemon')
         yield None
         return
 

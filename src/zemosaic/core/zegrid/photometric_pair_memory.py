@@ -64,7 +64,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
-__all__ = ["CachedPairMemory", "estimate_cached_pair_memory"]
+__all__ = [
+    "CachedPairMemory",
+    "MeasuredEpoch",
+    "estimate_cached_pair_memory",
+    "measured_trial_ceiling",
+]
 
 _MiB = 2 ** 20
 _WORKER_FIXED_BYTES = 512 * _MiB
@@ -242,3 +247,149 @@ def estimate_cached_pair_memory(
         plan_slots=plan_slots,
         live_slots=live_slots,
     )
+
+
+_GiB = 2 ** 30
+
+
+@dataclass(frozen=True)
+class MeasuredEpoch:
+    """Immutable post-drain measured evidence for a cached-pair epoch.
+
+    All fields are required plain values (no bool for integers).
+    ``workers`` is the worker count of the drained epoch; ``total_phys_bytes``
+    is the host physical RAM; ``anchor_live``/``anchor_commit`` are the live
+    and commit samples at epoch start; ``min_live``/``min_commit`` are the
+    minima of healthy active P3 samples over the epoch; ``healthy_samples``
+    is the count of healthy samples (>= 3); ``complete`` is True only when
+    the epoch was fully drained and coherent.
+    """
+
+    workers: int
+    total_phys_bytes: int
+    anchor_live: int
+    anchor_commit: int
+    min_live: int
+    min_commit: int
+    healthy_samples: int
+    complete: bool
+
+
+def _is_plain_positive_int(value, name: str) -> bool:
+    """True only for a genuine Python int (not bool) strictly > 0."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    return value > 0
+
+
+def measured_trial_ceiling(
+    *,
+    memory,
+    workers,
+    total_phys_bytes,
+    anchor_live,
+    anchor_commit,
+    min_live,
+    min_commit,
+    healthy_samples,
+    complete,
+    require_fit: bool = False,
+) -> int | None:
+    """Candidate upper bound on extra workers from a post-drain measured delta.
+
+    This helper is *not* an admission authority. It computes a candidate
+    ceiling from host deltas observed over a preceding drained epoch (the
+    minima of healthy active P3 pressure samples). Those deltas are a proxy
+    only: they do not supersede fresh live/commit checks, shrink/pressure,
+    CPU, throughput, user, policy, budget or provenance checks, and the
+    result must never be used to spawn directly.
+
+    Returns an int in [workers, 14] when all preconditions hold, 0 when
+    measured headroom is exhausted, or None when the inputs are missing,
+    malformed, or insufficiently healthy (no permission to relax static
+    planning).
+
+    Arithmetic (all integer):
+        GiB            = 2**30
+        low_phys       = max(GiB, ceil(total_phys_bytes / 20))
+        low_commit     = GiB
+        head           = min(min_live - low_phys, min_commit - low_commit)
+        if head <= 0: return 0
+        delta          = max(anchor_live - min_live, anchor_commit - min_commit)
+        used           = max(ceil(5*delta/4), workers * cold_per_worker)
+        free_plan      = ram_budget - parent_bytes - reserve_bytes - used
+        k              = max(0, min(2, free_plan // step_bytes, (head-1) // step_bytes))
+        return min(14, workers + k)
+
+    where cold_per_worker = 512 MiB + 65536*frame_count + ipc_bytes and
+    extra workers pay the FULL cold cost.
+    """
+    # ---- complete must be literal True ----
+    if complete is not True:
+        return None
+    # ---- require_fit: strict bool ----
+    if not isinstance(require_fit, bool):
+        return None
+
+    # ---- memory must be a real CachedPairMemory ----
+    if not isinstance(memory, CachedPairMemory):
+        return None
+
+    # ---- workers: plain int in 2..14 ----
+    if isinstance(workers, bool) or not isinstance(workers, int):
+        return None
+    if workers < 2 or workers > 14:
+        return None
+
+    # ---- positive plain ints (no bool) ----
+    for name, value in (
+        ("total_phys_bytes", total_phys_bytes),
+        ("anchor_live", anchor_live),
+        ("anchor_commit", anchor_commit),
+        ("min_live", min_live),
+        ("min_commit", min_commit),
+    ):
+        if not _is_plain_positive_int(value, name):
+            return None
+
+    # ---- healthy_samples: plain int >= 3 ----
+    if isinstance(healthy_samples, bool) or not isinstance(healthy_samples, int):
+        return None
+    if healthy_samples < 3:
+        return None
+
+    # ---- relational preconditions ----
+    if min_live >= anchor_live or min_commit >= anchor_commit:
+        return None
+    if anchor_live > total_phys_bytes:
+        return None
+
+    # ---- Formula ----
+    GiB = _GiB
+    low_phys = max(GiB, (total_phys_bytes + 19) // 20)  # ceil(total_phys/20)
+    low_commit = GiB
+    head = min(min_live - low_phys, min_commit - low_commit)
+    if head <= 0:
+        return 0
+
+    delta = max(anchor_live - min_live, anchor_commit - min_commit)
+    cold_per_worker = (
+        512 * (2 ** 20) + 65536 * memory.frame_count + memory.ipc_bytes
+    )
+    used = max((5 * delta + 3) // 4, workers * cold_per_worker)
+    free_plan = (
+        memory.ram_budget_bytes - memory.parent_bytes - memory.reserve_bytes - used
+    )
+    # With require_fit, an over-budget plan (free_plan < 0) is refused:
+    # do not retain a measured count above the static ceiling.
+    if require_fit and free_plan < 0:
+        return None
+    k = max(
+        0,
+        min(
+            2,
+            free_plan // memory.step_bytes,
+            (head - 1) // memory.step_bytes,
+        ),
+    )
+    return min(14, workers + k)
