@@ -722,13 +722,23 @@ def solve_provider_photometric_plan(
             # Explicit, private one-shot J5 prefill: before the stream exists,
             # before any read and before any pair pool. Default (False) skips
             # this block entirely: no probe, no status event.
+            # On an admitted complete cache the parent performs no reprojection;
+            # use the reduced parent serial peak for the prefill admission.
+            if reuse.is_admitted and reuse.fallback_reason is None:
+                prefill_parent = _cached_pair_parent_bytes(
+                    serial_peak_bytes=estimate,
+                    reprojection_bytes=int(serial_budget.reprojection_bytes),
+                    max_bbox_px=max_bbox_px,
+                )
+            else:
+                prefill_parent = estimate
             _prefill_reuse_before_read(
                 reuse=reuse,
                 reuse_request=reuse_request,
                 pair_request=_pair_request,
                 pair_frames=pair_frames,
                 pair_factors=pair_factors,
-                serial_peak_bytes=estimate,
+                serial_peak_bytes=prefill_parent,
                 ram_budget_bytes=ram_budget_bytes,
                 pass1_progress=pass1_progress,
             )
@@ -748,6 +758,7 @@ def solve_provider_photometric_plan(
                     bboxes=bboxes,
                     pair_canvas=pair_canvas,
                     serial_peak_bytes=estimate,
+                    reprojection_bytes=int(serial_budget.reprojection_bytes),
                     ram_budget_bytes=ram_budget_bytes,
                     legacy_worker_limit=reuse_request.legacy_worker_limit,
                     direct_pair_pool_context=pair_factory,
@@ -764,6 +775,23 @@ def solve_provider_photometric_plan(
                     for i in range(len(eligible)):
                         if eligible[i] and refs[i] is None:
                             return False
+                    # On an admitted complete cache with every ref present, the
+                    # parent performs no reprojection for weights either; use a
+                    # reduced parent serial peak. Never apply twice: full
+                    # estimate is used whenever any guard fails.
+                    weight_parent = estimate
+                    if (
+                        reuse.fallback_reason is None
+                        and len(refs) == n
+                        and all(ref is not None for ref in refs)
+                    ):
+                        weight_parent = _cached_pair_parent_bytes(
+                            serial_peak_bytes=estimate,
+                            reprojection_bytes=int(
+                                serial_budget.reprojection_bytes
+                            ),
+                            max_bbox_px=max_bbox_px,
+                        )
                     decision = _try_run_cached_weight_jobs(
                         request=_pair_request,
                         frame_ids=frame_ids,
@@ -772,7 +800,7 @@ def solve_provider_photometric_plan(
                         refs=refs,
                         eligible=eligible,
                         offsets_rgb=offsets_rgb,
-                        serial_peak_bytes=estimate,
+                        serial_peak_bytes=weight_parent,
                         ram_budget_bytes=ram_budget_bytes,
                         legacy_worker_limit=reuse_request.legacy_worker_limit,
                         consume=consume,
@@ -1019,6 +1047,41 @@ def _status_report(on_status, phase: str, reuse) -> None:
     })
 
 
+def _cached_pair_parent_bytes(
+    *,
+    serial_peak_bytes: int,
+    reprojection_bytes: int,
+    max_bbox_px: int,
+) -> int:
+    """Shared parent serial-peak allowance when reprojection does not occur
+    in the parent concurrently.
+
+    On the full cached path the parent performs no FITS decode or
+    reprojection -- prefill children perform it, and pairs/weights use the
+    complete preprojected cache -- so the obsolete serial reprojection term
+    (512 B/px of the largest bbox) must not be imputed to the parent
+    admission. Decode and every other serial term are kept, then substituted
+    by a conservative residual: a 512 MiB process allowance (same magnitude as
+    a cached worker) plus one largest RGB float32 plane and valid mask plane
+    slack (13 B/px of the largest bbox, A). The result never grows the serial
+    peak on small frames.
+
+    This is a planning allowance, not a measured RSS bound.
+
+    Unknown or inconsistent terms (nonpositive A,
+    reprojection_bytes != 512 * A, or reprojection_bytes > serial_peak_bytes)
+    leave serial_peak_bytes unchanged. Otherwise returns
+    min(serial_peak_bytes, serial_peak_bytes - reprojection_bytes +
+    512 * 1024**2 + 13 * A).
+    """
+    serial = int(serial_peak_bytes)
+    reproj = int(reprojection_bytes)
+    a = int(max_bbox_px)
+    if a <= 0 or reproj != 512 * a or reproj > serial:
+        return serial
+    return min(serial, serial - reproj + 512 * 1024**2 + 13 * a)
+
+
 def _make_reuse_pair_pool_context(
     *,
     reuse,
@@ -1029,6 +1092,7 @@ def _make_reuse_pair_pool_context(
     bboxes,
     pair_canvas,
     serial_peak_bytes: int,
+    reprojection_bytes: int | None = None,
     ram_budget_bytes: int,
     legacy_worker_limit: int,
     direct_pair_pool_context,
@@ -1069,13 +1133,24 @@ def _make_reuse_pair_pool_context(
             # Admitted, complete cache: cached pair pool over staged planes.
             # Factor guard before entering the cached context.
             ppr._verify_parent_factors(pair_frames, pair_factors)
+            serial_for_cache = serial_peak_bytes
+            if reprojection_bytes is not None:
+                max_bbox_px = max(
+                    (int(y1) - int(y0)) * (int(x1) - int(x0))
+                    for y0, y1, x0, x1 in bboxes
+                )
+                serial_for_cache = _cached_pair_parent_bytes(
+                    serial_peak_bytes=serial_peak_bytes,
+                    reprojection_bytes=reprojection_bytes,
+                    max_bbox_px=max_bbox_px,
+                )
             cm = cached_pair_pool_context(
                 request=pair_request,
                 frame_ids=frame_ids,
                 bboxes=bboxes,
                 canvas=pair_canvas,
                 refs=refs,
-                serial_peak_bytes=serial_peak_bytes,
+                serial_peak_bytes=serial_for_cache,
                 ram_budget_bytes=ram_budget_bytes,
                 legacy_worker_limit=legacy_worker_limit,
                 pair_count=pair_count,
