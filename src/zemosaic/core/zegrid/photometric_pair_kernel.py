@@ -23,6 +23,31 @@ from astropy.stats import sigma_clipped_stats
 __all__ = ["measure_pair_observation"]
 
 
+def _sparse_rgb_mask_eligible(u_data, v_data, common):
+    """True only for the exact cache shapes this kernel may specialise.
+
+    The fast path is limited to plain ``numpy.ndarray`` RGB stacks of
+    native float32 with a matching plain 2D boolean mask, i.e. the arrays
+    produced by the projection cache. Every other input keeps the generic
+    float64-promoting path.
+    """
+    if type(u_data) is not np.ndarray or type(v_data) is not np.ndarray:
+        return False
+    if type(common) is not np.ndarray:
+        return False
+    if u_data.dtype != np.float32 or v_data.dtype != np.float32:
+        return False
+    if common.dtype != np.bool_:
+        return False
+    if u_data.ndim != 3 or v_data.ndim != 3 or common.ndim != 2:
+        return False
+    if u_data.shape != v_data.shape or u_data.shape[2] != 3:
+        return False
+    if common.shape != u_data.shape[:2]:
+        return False
+    return True
+
+
 def measure_pair_observation(u_data, v_data, common, n_common):
     """Measure one pair's robust per-channel sky-difference observation.
 
@@ -33,24 +58,46 @@ def measure_pair_observation(u_data, v_data, common, n_common):
     including on error paths (the finally block clears every image-bearing
     local before the original exception propagates).
 
+    For cached float32 RGB stacks with a boolean mask, each channel's
+    valid pixels are selected first and subtracted directly in float64,
+    which avoids materialising two whole RGB float64 copies. All other
+    inputs use the original float64-promoting arithmetic. The result is
+    bit-identical to the generic path.
+
     Returns ``(delta, w, edge_var_value)`` with per-channel ``delta`` and
     noise-variance weights ``w`` (variance denominator floor ``1.0e-6``)
     plus the scalar mean per-channel diff variance, or ``None`` when a
     clipped statistic is non-finite (the edge is dropped by the caller).
     """
     u_crop = v_crop = diff = None
+    fast = _sparse_rgb_mask_eligible(u_data, v_data, common)
     try:
-        u_crop = np.asarray(u_data, dtype=np.float64)
-        v_crop = np.asarray(v_data, dtype=np.float64)
+        if fast:
+            u_crop = u_data
+            v_crop = v_data
+        else:
+            u_crop = np.asarray(u_data, dtype=np.float64)
+            v_crop = np.asarray(v_data, dtype=np.float64)
         delta = np.empty(3, dtype=np.float64)
         w = np.empty(3, dtype=np.float64)
         stds = np.empty(3, dtype=np.float64)
         ok = True
         for c in range(3):
-            diff = (u_crop[common, c] - v_crop[common, c]).astype(np.float64)
+            if fast:
+                diff = np.subtract(
+                    u_crop[..., c][common], v_crop[..., c][common],
+                    dtype=np.float64,
+                )
+            else:
+                diff = (u_crop[common, c] - v_crop[common, c]).astype(
+                    np.float64,
+                )
             mean, _med, std = sigma_clipped_stats(
                 diff, sigma_lower=3.0, sigma_upper=3.0, maxiters=5,
             )
+            # Release the difference buffer before the next channel so no
+            # stale 1D view survives an early return or an exception.
+            diff = None
             if not (np.isfinite(mean) and np.isfinite(std)):
                 ok = False
                 break

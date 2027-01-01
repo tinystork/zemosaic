@@ -49,7 +49,9 @@ exact-type guards used by the direct and reused pair pools.
 from __future__ import annotations
 
 import contextlib
+import copy
 import os
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -480,6 +482,166 @@ class _LruReadCache:
         return data, valid
 
 
+@dataclass(frozen=True)
+class _CanvasSnapshot:
+    """Immutable canvas dimensions snapshot for P9 binding verification."""
+
+    width: int
+    height: int
+
+
+def _strict_positive_plain_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+@dataclass(frozen=True, init=False)
+class _AdaptivePairRequest:
+    """Private opt-in request attaching P7 adaptive pairs to Step C.
+
+    The authoritative P4 facts are a detached construction snapshot kept
+    privately (nested plan data included); the public ``limit_inputs``
+    property always returns a fresh detached deep copy so mutable access can
+    never change the request. Callbacks receive independent copies. This is
+    an explicit P9 trust boundary: the later driver must prove the original
+    selected plan identity, actual input facts, cache/kernel qualification
+    and absence of overlapping pools through ``verify_binding``.
+    """
+
+    verify_binding: object
+    on_epoch: object
+    checkpoint: object = None
+
+    def __init__(self, limit_inputs, verify_binding, on_epoch,
+                 checkpoint=None):
+        from .photometric_pair_epoch_pool import _freeze_limit_inputs
+        snapshot = _freeze_limit_inputs(limit_inputs)
+        if not callable(verify_binding):
+            raise TypeError("verify_binding must be callable")
+        if not callable(on_epoch):
+            raise TypeError("on_epoch must be callable")
+        if checkpoint is not None and not callable(checkpoint):
+            raise TypeError("checkpoint must be callable or None")
+        object.__setattr__(self, "_limit_snapshot", copy.deepcopy(snapshot))
+        object.__setattr__(self, "verify_binding", verify_binding)
+        object.__setattr__(self, "on_epoch", on_epoch)
+        object.__setattr__(self, "checkpoint", checkpoint)
+
+    def _authoritative_limit_inputs(self) -> dict:
+        return copy.deepcopy(self._limit_snapshot)
+
+    @property
+    def limit_inputs(self) -> dict:
+        # Detached construct shape for mutable access: never the private
+        # authoritative snapshot.
+        from .photometric_pair_epoch_pool import _freeze_limit_inputs
+        return _freeze_limit_inputs(self._authoritative_limit_inputs())
+
+
+def _prepare_adaptive_pair_context(
+    *,
+    req,
+    reuse,
+    pair_request,
+    pair_frames,
+    pair_factors,
+    frame_ids,
+    bboxes,
+    pair_canvas,
+    legacy_worker_limit,
+    pair_count,
+    ppr,
+):
+    """Return validated adaptive facts or None when ineligible.
+
+    No P7 import happens here. Metadata corruption raises (fail closed);
+    policy/binding ineligibility returns None so the caller uses the
+    original cached context unchanged.
+    """
+    if pair_count < 512:
+        return None
+    if getattr(reuse, "_prefill_in_progress", False):
+        return None
+    if not (getattr(reuse, "is_admitted", False)
+            and getattr(reuse, "fallback_reason", "x") is None):
+        return None
+    refs = tuple(reuse.refs)
+    if (
+        len(refs) != len(pair_frames)
+        or len(refs) != len(frame_ids)
+        or len(bboxes) != len(frame_ids)
+        or len(frame_ids) == 0
+    ):
+        return None
+    if any(ref is None for ref in refs):
+        return None
+    if tuple(getattr(reuse, "frame_ids", ())) != tuple(frame_ids):
+        return None
+    live_bboxes = tuple(
+        tuple(int(v) for v in bbox)
+        for bbox in getattr(reuse, "bboxes", ())
+    )
+    if live_bboxes != tuple(tuple(int(v) for v in b) for b in bboxes):
+        return None
+
+    canvas_snap = _CanvasSnapshot(
+        width=int(pair_canvas.width), height=int(pair_canvas.height),
+    )
+    from .photometric_pair_epoch_pool import (
+        _freeze_limit_inputs,
+        _validate_projection_metadata,
+    )
+    ids, checked_bboxes, checked_refs = _validate_projection_metadata(
+        frame_ids, bboxes, canvas_snap, refs,
+    )
+    if len(checked_refs) != len(pair_frames):
+        return None
+
+    # ONE authoritative private snapshot for this preparation; everything
+    # below derives from it and the request is never re-read after callbacks.
+    snapshot = req._authoritative_limit_inputs()
+    frozen = snapshot
+    effective = frozen.get("effective_workers")
+    cpu_slots = frozen.get("accessible_cpu_slots")
+    req_workers = getattr(pair_request, "requested_workers", None)
+    req_cpu = getattr(pair_request, "cpu_slots", None)
+    if not all(
+        _strict_positive_plain_int(v)
+        for v in (effective, req_workers, legacy_worker_limit, cpu_slots, req_cpu)
+    ):
+        return None
+    if not (
+        effective == req_workers == legacy_worker_limit >= 2
+        and cpu_slots == req_cpu
+    ):
+        return None
+
+    from .photometric_pair_limits import resolve_pair_ramp_limits
+    limits = resolve_pair_ramp_limits(
+        **_freeze_limit_inputs(copy.deepcopy(snapshot)),
+    )
+    if not limits.eligible:
+        return None
+
+    ppr._verify_parent_factors(pair_frames, pair_factors)
+    callback_limits = _freeze_limit_inputs(copy.deepcopy(snapshot))
+    result = req.verify_binding(
+        frame_ids=tuple(ids),
+        bboxes=tuple(tuple(b) for b in checked_bboxes),
+        canvas=canvas_snap,
+        limit_inputs=callback_limits,
+    )
+    # Recheck factors after the callback even when binding is False.
+    ppr._verify_parent_factors(pair_frames, pair_factors)
+    if result is not True:
+        return None
+
+    p7_limits = _freeze_limit_inputs(copy.deepcopy(snapshot))
+    return (
+        tuple(ids), tuple(checked_bboxes), canvas_snap, tuple(checked_refs),
+        p7_limits,
+    )
+
+
 def solve_provider_photometric_plan(
     provider,
     *,
@@ -490,6 +652,7 @@ def solve_provider_photometric_plan(
     pass1_progress=None,
     _pair_request=None,
     _projection_reuse=None,
+    _adaptive_pairs=None,
     **solver_kwargs,
 ) -> PhotometricPlan:
     """Solve a photometric plan from a bounded on-demand provider.
@@ -525,6 +688,17 @@ def solve_provider_photometric_plan(
         )
     ram_budget_bytes = _validate_budget(ram_budget_bytes, "ram_budget_bytes")
     cache_bytes = _validate_budget(cache_bytes, "cache_bytes")
+    if _adaptive_pairs is not None:
+        if type(_adaptive_pairs) is not _AdaptivePairRequest:
+            raise TypeError(
+                "_adaptive_pairs must be a private _AdaptivePairRequest, got "
+                f"{type(_adaptive_pairs).__name__}"
+            )
+        if _pair_request is None or _projection_reuse is None:
+            raise ValueError(
+                "_adaptive_pairs requires both _pair_request and "
+                "_projection_reuse"
+            )
 
     frame_ids = list(provider.frame_ids)
     bboxes = list(provider.bboxes)
@@ -749,7 +923,7 @@ def solve_provider_photometric_plan(
 
         if _pair_request is not None:
             if reuse is not None:
-                stream.pair_pool_context = _make_reuse_pair_pool_context(
+                _factory_kwargs = dict(
                     reuse=reuse,
                     pair_request=_pair_request,
                     pair_frames=pair_frames,
@@ -763,6 +937,11 @@ def solve_provider_photometric_plan(
                     legacy_worker_limit=reuse_request.legacy_worker_limit,
                     direct_pair_pool_context=pair_factory,
                     on_status=reuse_request.on_status,
+                )
+                if _adaptive_pairs is not None:
+                    _factory_kwargs["_adaptive_pairs"] = _adaptive_pairs
+                stream.pair_pool_context = _make_reuse_pair_pool_context(
+                    **_factory_kwargs
                 )
                 from zemosaic.core.zegrid.photometric_weight_pool import (  # noqa: PLC0415
                     _try_run_cached_weight_jobs,
@@ -1097,6 +1276,7 @@ def _make_reuse_pair_pool_context(
     legacy_worker_limit: int,
     direct_pair_pool_context,
     on_status,
+    _adaptive_pairs=None,
 ):
     """Build the lazy ``stream.pair_pool_context(pair_count)`` factory.
 
@@ -1118,8 +1298,18 @@ def _make_reuse_pair_pool_context(
         photometric_pair_runtime as ppr,
     )
 
+    _adaptive_entry_lock = (
+        threading.Lock() if _adaptive_pairs is not None else None
+    )
+
     @contextlib.contextmanager
     def pair_pool_context(pair_count: int):
+        if _adaptive_entry_lock is not None:
+            if not _adaptive_entry_lock.acquire(blocking=False):
+                raise RuntimeError(
+                    "adaptive pair context factory is single-use; nested or "
+                    "repeated entry is refused"
+                )
         # Step C: staging has completed; refs / fallback_reason are final.
         refs = reuse.refs
         if callable(on_status):
@@ -1144,6 +1334,67 @@ def _make_reuse_pair_pool_context(
                     reprojection_bytes=reprojection_bytes,
                     max_bbox_px=max_bbox_px,
                 )
+            adapted = None
+            if _adaptive_pairs is not None and isinstance(pair_count, int) \
+                    and not isinstance(pair_count, bool):
+                adapted = _prepare_adaptive_pair_context(
+                    req=_adaptive_pairs,
+                    reuse=reuse,
+                    pair_request=pair_request,
+                    pair_frames=pair_frames,
+                    pair_factors=pair_factors,
+                    frame_ids=frame_ids,
+                    bboxes=bboxes,
+                    pair_canvas=pair_canvas,
+                    legacy_worker_limit=legacy_worker_limit,
+                    pair_count=pair_count,
+                    ppr=ppr,
+                )
+            if adapted is not None:
+                (
+                    adaptive_ids, adaptive_bboxes, adaptive_canvas,
+                    adaptive_refs, adaptive_limits,
+                ) = adapted
+                from zemosaic.core.zegrid.photometric_adaptive_pairs import (  # noqa: PLC0415
+                    adaptive_pair_context,
+                )
+
+                def _adaptive_on_epoch(*, start_ordinal, count, decision):
+                    result = _adaptive_pairs.on_epoch(
+                        start_ordinal=start_ordinal,
+                        count=count,
+                        decision=decision,
+                    )
+                    ppr._verify_parent_factors(pair_frames, pair_factors)
+                    return result
+
+                adaptive_checkpoint = None
+                if _adaptive_pairs.checkpoint is not None:
+                    def adaptive_checkpoint():
+                        _adaptive_pairs.checkpoint()
+                        ppr._verify_parent_factors(pair_frames, pair_factors)
+
+                with adaptive_pair_context(
+                    pair_count=pair_count,
+                    frame_ids=adaptive_ids,
+                    bboxes=adaptive_bboxes,
+                    canvas=adaptive_canvas,
+                    refs=adaptive_refs,
+                    parent_bytes=serial_for_cache,
+                    ram_budget_bytes=ram_budget_bytes,
+                    limit_inputs=adaptive_limits,
+                    qualified=True,
+                    live_available_bytes_fn=(
+                        lambda: ppr._read_live_available_bytes(pair_request)
+                    ),
+                    checkpoint=adaptive_checkpoint,
+                    on_epoch=_adaptive_on_epoch,
+                ) as adapted_facade:
+                    if adapted_facade is not None:
+                        ppr._verify_parent_factors(pair_frames, pair_factors)
+                        yield adapted_facade
+                        return
+                ppr._verify_parent_factors(pair_frames, pair_factors)
             cm = cached_pair_pool_context(
                 request=pair_request,
                 frame_ids=frame_ids,
@@ -1298,6 +1549,7 @@ def build_fits_photometric_plan(
     pass1_progress=None,
     _pair_request=None,
     _projection_reuse=None,
+    _adaptive_pairs=None,
 ) -> PhotometricPlan:
     """Build a photometric plan from FITS/WCS frames via the bounded provider.
 
@@ -1321,8 +1573,7 @@ def build_fits_photometric_plan(
         raise ValueError(
             f"strategy must be 'global_graph' or 'hybrid_two_pass', got {strategy!r}"
         )
-    return solve_provider_photometric_plan(
-        provider,
+    _solve_kwargs = dict(
         strategy=strategy,
         ram_budget_bytes=ram_budget_bytes,
         cache_bytes=cache_bytes,
@@ -1330,5 +1581,11 @@ def build_fits_photometric_plan(
         pass1_progress=pass1_progress,
         _pair_request=_pair_request,
         _projection_reuse=_projection_reuse,
+    )
+    if _adaptive_pairs is not None:
+        _solve_kwargs["_adaptive_pairs"] = _adaptive_pairs
+    return solve_provider_photometric_plan(
+        provider,
+        **_solve_kwargs,
         **solver_kwargs,
     )

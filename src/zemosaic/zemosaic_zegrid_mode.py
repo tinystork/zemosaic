@@ -24553,7 +24553,7 @@ def _photometric_pass1_budget_bytes(*, plan_budget_bytes, gauge_bundle) -> int:
     return int(min(available_cap, plan_cap, envelope_cap))
 
 
-def _pass1_accessible_cpu_slots() -> int:
+def _pass1_accessible_cpu_slots(*, _propagate_memory_error: bool = False) -> int:
     """Accessible CPU slots for the opt-in Pass-1 pair pool (uncapped count).
 
     Combines ``os.cpu_count()`` with the length of
@@ -24568,6 +24568,10 @@ def _pass1_accessible_cpu_slots() -> int:
     """
     try:
         cpu_count = os.cpu_count()
+    except MemoryError:
+        if _propagate_memory_error:
+            raise
+        return 1
     except Exception:
         return 1
     if (
@@ -24579,6 +24583,10 @@ def _pass1_accessible_cpu_slots() -> int:
     candidates = [int(cpu_count)]
     try:
         process = psutil.Process()
+    except MemoryError:
+        if _propagate_memory_error:
+            raise
+        return 1
     except Exception:
         return 1
     affinity_fn = getattr(process, "cpu_affinity", None)
@@ -24588,6 +24596,10 @@ def _pass1_accessible_cpu_slots() -> int:
             if not isinstance(affinity, (list, tuple, set)) or not affinity:
                 return 1
             candidates.append(len(affinity))
+        except MemoryError:
+            if _propagate_memory_error:
+                raise
+            return 1
         except Exception:
             return 1
     return max(1, min(candidates))
@@ -24634,6 +24646,730 @@ def _pass1_effective_pair_workers(workers, gauge_pairs_plan) -> int:
             return 0
         effective = min(effective, int(plan_workers))
     return effective
+
+
+_BINDING_SENTINEL = object()
+
+
+def _binding_plain_copy(value):
+    """Strict plain-data deep copy (no arbitrary objects)."""
+    if value is None or type(value) is str or type(value) is bool:
+        return value
+    if type(value) is int:
+        return int(value)
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError("non-finite float in provenance data")
+        return float(value)
+    if type(value) is dict:
+        copied = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ValueError("non-string key in provenance data")
+            copied[key] = _binding_plain_copy(item)
+        return copied
+    if type(value) is list:
+        return [_binding_plain_copy(item) for item in value]
+    if type(value) is tuple:
+        return tuple(_binding_plain_copy(item) for item in value)
+    raise ValueError(f"non-plain provenance value {type(value).__name__}")
+
+
+def _binding_strict_equal(left, right) -> bool:
+    """Deep equality with exact type matching (bool != int, nested)."""
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        if set(left.keys()) != set(right.keys()):
+            return False
+        return all(_binding_strict_equal(left[k], right[k]) for k in left)
+    if type(left) in (list, tuple):
+        return len(left) == len(right) and all(
+            _binding_strict_equal(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
+def _binding_strict_pos_int(value) -> bool:
+    return type(value) is int and value > 0
+
+
+def _pass1_pair_plan_binding(
+    *,
+    bundle,
+    plan_request,
+    descs,
+    canvas,
+    active_scheduler,
+    credit_applied,
+    credit_open,
+    effective_workers,
+    cpu_slots,
+):
+    """Private driver helper building the P8 selected-plan binding provenance.
+
+    Returns ``None`` when provenance is missing/invalid/unproven, otherwise
+    ``(detached_limit_inputs_dict, verify_binding)``. It is NOT a spawn
+    authority: P9b still supplies native platform/PDH/idle-pool eligibility,
+    telemetry and the call site. ``verify_binding`` returns a literal bool and
+    never raises on expected provenance mismatch (MemoryError and control
+    flow propagate). It recomputes the selected plan from the trusted
+    snapshot model/budget/count/descriptors/full canvas and the PROVIDED
+    bbox areas -- never from plan-supplied inputs -- and requires strict
+    complete equality to the selected plan.
+
+    v1 identity limitation: gauge-pairs plan identity binds each frame's
+    projected bbox AREA (plus FrameId/shape/WCS/canvas/model), not bbox
+    position. P8 separately validates the cache; this helper validates the
+    ordered logical paths, uniqueness and in-canvas integer bboxes.
+    """
+    try:
+        from zemosaic.core.zegrid import photometric as _zphot
+        from zemosaic.core.zegrid.photometric_pair_limits import (
+            resolve_pair_ramp_limits,
+        )
+
+        if not isinstance(active_scheduler, bool):
+            return None
+        if not isinstance(credit_applied, bool):
+            return None
+        if not isinstance(credit_open, bool):
+            return None
+        if credit_applied or credit_open:
+            return None
+        if not _binding_strict_pos_int(effective_workers):
+            return None
+        if not _binding_strict_pos_int(cpu_slots):
+            return None
+
+        # ---- plan_request: gauge_workers MUST be explicitly present. ----
+        if type(plan_request) is not dict:
+            return None
+        if "gauge_workers" not in plan_request:
+            return None
+        requested = plan_request["gauge_workers"]
+        if requested is not None:
+            if not _binding_strict_pos_int(requested):
+                return None
+        request_budget_present = "budget" in plan_request
+        request_budget = None
+        if request_budget_present:
+            value = plan_request["budget"]
+            if type(value) is not int:
+                return None
+            request_budget = int(value)
+        active_present = "active" in plan_request
+        active_value = None
+        if active_present:
+            value = plan_request["active"]
+            if type(value) is not bool:
+                return None
+            if value is not active_scheduler:
+                return None
+            active_value = value
+
+        # ---- bundle frozen provenance fields. ----
+        model = getattr(bundle, "gauge_memory_model", None)
+        if type(model) is not dict or not model:
+            return None
+        model_snap = _binding_plain_copy(model)
+        footprint = model_snap.get("footprint_bytes")
+        if not _binding_strict_pos_int(footprint):
+            return None
+        bundle_workers = getattr(bundle, "gauge_workers", None)
+        if not _binding_strict_pos_int(bundle_workers):
+            return None
+        envelope = getattr(bundle, "envelope", None)
+        envelope_budget = getattr(envelope, "budget_bytes", None)
+        if not _binding_strict_pos_int(envelope_budget):
+            return None
+        worker_budget = int(_r55_margin_raw_ceiling(int(envelope_budget)))
+        if worker_budget <= 0:
+            return None
+        bundle_worker_budget = getattr(bundle, "worker_budget_bytes", None)
+        if type(bundle_worker_budget) is not int:
+            return None
+        if bundle_worker_budget != worker_budget:
+            return None
+
+        plan = getattr(bundle, "gauge_pairs_plan", None)
+        if active_scheduler:
+            if type(plan) is not dict:
+                return None
+            plan_snap = _binding_plain_copy(plan)
+            enabled = plan_snap.get("enabled")
+            if type(enabled) is not bool:
+                return None
+            if not enabled:
+                if plan_snap.get("fallback_reason") != "no_gain_vs_conservative":
+                    return None
+        else:
+            if plan is not None:
+                return None
+            plan_snap = None
+
+        # ---- geometry snapshots (strings/scalars only, no WCS copies). ----
+        if not isinstance(descs, (list, tuple)) or not descs:
+            return None
+        frames_snap = []
+        seen_ids = set()
+        for frame in descs:
+            fid = frame.frame_id.logical_path
+            shape = tuple(frame.shape_hw)
+            wcs_header = frame.wcs_header
+            if type(fid) is not str or not fid or fid in seen_ids:
+                return None
+            seen_ids.add(fid)
+            if len(shape) != 2 or any(
+                not _binding_strict_pos_int(v) for v in shape
+            ):
+                return None
+            if type(wcs_header) is not str:
+                return None
+            frames_snap.append(
+                (fid, (int(shape[0]), int(shape[1])), wcs_header)
+            )
+        frames_snap = tuple(frames_snap)
+
+        canvas_id = getattr(canvas, "canvas_id", _BINDING_SENTINEL)
+        canvas_wcs = getattr(canvas, "wcs_header", _BINDING_SENTINEL)
+        canvas_w = getattr(canvas, "width", _BINDING_SENTINEL)
+        canvas_h = getattr(canvas, "height", _BINDING_SENTINEL)
+        resolution = getattr(canvas, "resolution_deg", _BINDING_SENTINEL)
+        if type(canvas_id) is not str or type(canvas_wcs) is not str:
+            return None
+        if not _binding_strict_pos_int(canvas_w):
+            return None
+        if not _binding_strict_pos_int(canvas_h):
+            return None
+        if type(resolution) not in (int, float) or isinstance(resolution, bool):
+            return None
+        if not math.isfinite(float(resolution)):
+            return None
+        canvas_snap = (
+            canvas_id, canvas_wcs, int(canvas_w), int(canvas_h),
+            float(resolution),
+        )
+
+        # ---- same selector arithmetic as the bundle selection. ----
+        coherent = int(
+            _r55_coherent_worker_count(requested, worker_budget, footprint)
+        )
+        cpu_cap = int(zpar.choose_workers(requested, None, None))
+        if coherent < 1 or cpu_cap < 1:
+            return None
+        if active_scheduler:
+            if plan_snap["enabled"]:
+                plan_workers = plan_snap.get("workers")
+                if not _binding_strict_pos_int(plan_workers):
+                    return None
+                if bundle_workers != plan_workers:
+                    return None
+            else:
+                if bundle_workers != coherent:
+                    return None
+        else:
+            if bundle_workers != coherent:
+                return None
+        if effective_workers > bundle_workers:
+            return None
+
+        limit_inputs = {
+            "requested_workers": requested,
+            "accessible_cpu_slots": int(cpu_slots),
+            "worker_budget_bytes": int(worker_budget),
+            "footprint_bytes": int(footprint),
+            "bundle_workers": int(bundle_workers),
+            "effective_workers": int(effective_workers),
+            "gauge_pairs_plan": _binding_plain_copy(plan_snap),
+            "active_scheduler": active_scheduler,
+            "credit_applied": credit_applied,
+            "credit_open": credit_open,
+        }
+        limits_snap = _binding_plain_copy(limit_inputs)
+        resolved = resolve_pair_ramp_limits(**_binding_plain_copy(limits_snap))
+        if not resolved.eligible:
+            return None
+        if effective_workers > resolved.user_limit:
+            return None
+
+        model_snap_frozen = _binding_plain_copy(model_snap)
+        plan_snap_frozen = _binding_plain_copy(plan_snap)
+        limits_snap_frozen = _binding_plain_copy(limits_snap)
+        orig_canvas = canvas
+
+        def verify_binding(*, frame_ids, bboxes, canvas, limit_inputs):
+            try:
+                if not isinstance(active_scheduler, bool):
+                    return False
+                if not isinstance(credit_applied, bool):
+                    return False
+                if not isinstance(credit_open, bool):
+                    return False
+                if credit_applied or credit_open:
+                    return False
+                if type(plan_request) is not dict:
+                    return False
+                if "gauge_workers" not in plan_request:
+                    return False
+                current_requested = plan_request["gauge_workers"]
+                if type(current_requested) is not type(requested):
+                    return False
+                if current_requested != requested:
+                    return False
+                if ("budget" in plan_request) != request_budget_present:
+                    return False
+                if request_budget_present:
+                    cb = plan_request["budget"]
+                    if type(cb) is not int or cb != request_budget:
+                        return False
+                if ("active" in plan_request) != active_present:
+                    return False
+                if active_present:
+                    ca = plan_request["active"]
+                    if type(ca) is not bool:
+                        return False
+                    if ca is not active_value:
+                        return False
+                    if ca is not active_scheduler:
+                        return False
+                cm = getattr(bundle, "gauge_memory_model", None)
+                if type(cm) is not dict:
+                    return False
+                if not _binding_strict_equal(cm, model_snap_frozen):
+                    return False
+                cp = getattr(bundle, "gauge_pairs_plan", None)
+                if not _binding_strict_equal(cp, plan_snap_frozen):
+                    return False
+                cw = getattr(bundle, "gauge_workers", None)
+                if type(cw) is not int or cw != bundle_workers:
+                    return False
+                cwb = getattr(bundle, "worker_budget_bytes", None)
+                if type(cwb) is not int or cwb != worker_budget:
+                    return False
+                ce = getattr(bundle, "envelope", None)
+                cbe = getattr(ce, "budget_bytes", None)
+                if type(cbe) is not int or cbe != envelope_budget:
+                    return False
+                if int(_r55_margin_raw_ceiling(cbe)) != worker_budget:
+                    return False
+                # Original full canvas live attributes vs snapshot.
+                if getattr(orig_canvas, "canvas_id", None) != canvas_snap[0]:
+                    return False
+                if getattr(orig_canvas, "wcs_header", None) != canvas_snap[1]:
+                    return False
+                if getattr(orig_canvas, "width", None) != canvas_snap[2]:
+                    return False
+                if getattr(orig_canvas, "height", None) != canvas_snap[3]:
+                    return False
+                live_resolution = getattr(
+                    orig_canvas, "resolution_deg", None,
+                )
+                if type(live_resolution) not in (int, float):
+                    return False
+                if isinstance(live_resolution, bool):
+                    return False
+                if float(live_resolution) != canvas_snap[4]:
+                    return False
+                # Descriptors live identity/shape/WCS vs snapshot.
+                live_descs = descs
+                if not isinstance(live_descs, (list, tuple)):
+                    return False
+                if len(live_descs) != len(frames_snap):
+                    return False
+                for live_frame, (fid, shape, wcs_hdr) in zip(
+                    live_descs, frames_snap,
+                ):
+                    lfid = live_frame.frame_id.logical_path
+                    lshape = tuple(live_frame.shape_hw)
+                    lwcs = live_frame.wcs_header
+                    if type(lfid) is not str or lfid != fid:
+                        return False
+                    if len(lshape) != 2 or tuple(lshape) != shape:
+                        return False
+                    if type(lwcs) is not str or lwcs != wcs_hdr:
+                        return False
+                # Passed canvas dimensions must be the P8 snapshot only.
+                pw = getattr(canvas, "width", None)
+                ph = getattr(canvas, "height", None)
+                if type(pw) is not int or type(ph) is not int:
+                    return False
+                if (pw, ph) != (canvas_snap[2], canvas_snap[3]):
+                    return False
+                # Passed limit_inputs must equal the detached snapshot.
+                if type(limit_inputs) is not dict:
+                    return False
+                if not _binding_strict_equal(
+                    limit_inputs, limits_snap_frozen,
+                ):
+                    return False
+                # Passed frame ids: exact ordered unique logical paths.
+                if not isinstance(frame_ids, (list, tuple)):
+                    return False
+                ids_now = tuple(frame_ids)
+                if len(ids_now) != len(frames_snap):
+                    return False
+                if len(set(ids_now)) != len(ids_now):
+                    return False
+                if ids_now != tuple(info[0] for info in frames_snap):
+                    return False
+                # Valid in-canvas plain-int bboxes; areas keyed by id.
+                if not isinstance(bboxes, (list, tuple)):
+                    return False
+                if len(bboxes) != len(ids_now):
+                    return False
+                areas = {}
+                for fid, bbox in zip(ids_now, bboxes):
+                    if not isinstance(bbox, (tuple, list)) or len(bbox) != 4:
+                        return False
+                    vals = []
+                    for value in bbox:
+                        if type(value) is not int:
+                            return False
+                        vals.append(int(value))
+                    y0, y1, x0, x1 = vals
+                    if not (
+                        0 <= y0 < y1 <= canvas_snap[3]
+                        and 0 <= x0 < x1 <= canvas_snap[2]
+                    ):
+                        return False
+                    areas[fid] = (y1 - y0) * (x1 - x0)
+                # Recompute from trusted snapshots + PROVIDED bbox areas.
+                if active_scheduler:
+                    recomputed = _zphot.gauge_pairs_adaptive_plan(
+                        _binding_plain_copy(model_snap_frozen),
+                        list(live_descs),
+                        orig_canvas,
+                        requested_workers=int(cpu_cap),
+                        decision_budget_bytes=int(worker_budget),
+                        conservative_workers=int(coherent),
+                        bbox_by_frame=areas,
+                    )
+                    if not _binding_strict_equal(
+                        recomputed, plan_snap_frozen,
+                    ):
+                        return False
+                    if recomputed.get("enabled") is True:
+                        expected_workers = max(
+                            int(coherent), int(recomputed["workers"]),
+                        )
+                    else:
+                        expected_workers = int(coherent)
+                    if type(expected_workers) is not int:
+                        return False
+                    if bundle_workers != expected_workers:
+                        return False
+                else:
+                    if plan_snap_frozen is not None:
+                        return False
+                    if bundle_workers != int(coherent):
+                        return False
+                return True
+            except MemoryError:
+                raise
+            except Exception:
+                return False
+
+        return (_binding_plain_copy(limits_snap_frozen), verify_binding)
+    except MemoryError:
+        raise
+    except Exception:
+        return None
+
+
+# ZM-550 PERF-ADAPTIVE-P9b: guarded private driver handoff from P9a
+# provenance to the P8 adaptive pair request. This gate is intentionally OFF:
+# the native Windows PDH counters used by the live pressure monitor are NOT
+# yet qualified (the reported PDH error 0xC0000BC8 was adding the counter,
+# NOT opening the query, on the target Windows host), and no native Windows
+# validation of the adaptive path has been performed. The literal True is set ONLY in isolated tests; there is no
+# user setting, environment variable or CLI flag to enable it. While False,
+# the driver runs no new probe/binding and passes no extra kwarg (preserving
+# existing mocks and behaviour exactly).
+_PASS1_ADAPTIVE_PAIRS_QUALIFIED = False
+
+
+def _pass1_adaptive_pairs_platform_ok():
+    """Native Windows only; unknown/error fails closed."""
+    try:
+        return os.name == "nt" and sys.platform == "win32"
+    except MemoryError:
+        raise
+    except Exception:
+        return False
+
+
+def _pass1_adaptive_pairs_daemon_parent():
+    """True (refuse) unless ``proc.daemon`` is literally ``False``.
+
+    None/0/other falsy or non-bool values are unknown and refused.
+    """
+    try:
+        proc = mp.current_process()
+        daemon = proc.daemon
+    except MemoryError:
+        raise
+    except Exception:
+        return True
+    if daemon is False:
+        return False
+    return True
+
+
+def _pass1_adaptive_pairs_no_child_pools():
+    """True only when active_children() returns a genuine empty list.
+
+    dict/str/tuple/set/custom len==0 answers are unknown and fail closed
+    (False). Child processes are never terminated or manipulated here.
+    """
+    try:
+        active = mp.active_children()
+    except MemoryError:
+        raise
+    except Exception:
+        return False
+    if type(active) is not list:
+        return False
+    try:
+        return len(active) == 0
+    except MemoryError:
+        raise
+    except Exception:
+        return False
+
+
+def _pass1_adaptive_epoch_line(*, start_ordinal, count, decision):
+    """Bounded, deterministic, path-free epoch diagnostic line (or None)."""
+    if type(start_ordinal) is not int or type(count) is not int:
+        return None
+    if start_ordinal < 0 or count < 0:
+        return None
+    state = getattr(decision, "state", None)
+    workers = getattr(state, "workers", None)
+    reason = getattr(decision, "reason", None)
+    if type(workers) is not int or workers < 0:
+        return None
+    if type(reason) is not str or not reason:
+        return None
+    line = (
+        "ZeGrid: Pass-1 adaptive pair epoch "
+        f"ordinal={start_ordinal} count={count} workers={workers} "
+        f"reason={reason[:64]}"
+    )
+    caps = []
+    for key in ("ceiling", "plan_slots", "live_slots", "commit_slots"):
+        value = getattr(decision, key, None)
+        if type(value) is int:
+            caps.append(f"{key}={value}")
+    if caps:
+        line += " " + " ".join(caps)
+    if len(line) > 320:
+        line = line[:317] + "..."
+    return line
+
+
+def _pass1_adaptive_pairs_kwargs(
+    *,
+    strategy,
+    cache_bytes,
+    projection_reuse,
+    pair_request,
+    gauge_bundle,
+    plan_request,
+    descs,
+    canvas,
+    scheduler_mode,
+    credit_applied,
+    credit_open_event,
+    requested_workers,
+    cpu_slots,
+    emit_summary,
+):
+    """Exact driver call boundary: {} or {'_adaptive_pairs': request}.
+
+    Gate-first: while the qualification gate is off this performs no probe,
+    no binding and adds no kwarg. Any MemoryError from the handoff propagates.
+    """
+    if _PASS1_ADAPTIVE_PAIRS_QUALIFIED is not True:
+        return {}
+    try:
+        request = _pass1_adaptive_pair_request(
+            strategy=strategy,
+            cache_bytes=cache_bytes,
+            projection_reuse=projection_reuse,
+            pair_request=pair_request,
+            gauge_bundle=gauge_bundle,
+            plan_request=plan_request,
+            descs=descs,
+            canvas=canvas,
+            scheduler_mode=scheduler_mode,
+            credit_applied=credit_applied,
+            credit_open_event=credit_open_event,
+            requested_workers=requested_workers,
+            cpu_slots=cpu_slots,
+            emit_summary=emit_summary,
+        )
+    except MemoryError:
+        raise
+    if request is None:
+        return {}
+    return {"_adaptive_pairs": request}
+
+
+def _pass1_adaptive_pair_request(
+    *,
+    strategy,
+    cache_bytes,
+    projection_reuse,
+    pair_request,
+    gauge_bundle,
+    plan_request,
+    descs,
+    canvas,
+    scheduler_mode,
+    credit_applied,
+    credit_open_event,
+    requested_workers,
+    cpu_slots,
+    emit_summary,
+):
+    """Private guarded driver handoff building the P8 adaptive request.
+
+    Returns ``None`` (ineligible/refused, before execution) or a real
+    ``_AdaptivePairRequest``. This is not a spawn authority: P6/P7 still own
+    the live probes, guarded pool opening and fallbacks; P8 still owns the
+    single-use lock and cache-supplied verification. MemoryError propagates.
+    Never called while the qualification gate is off.
+    """
+    try:
+        if _PASS1_ADAPTIVE_PAIRS_QUALIFIED is not True:
+            return None
+        if type(strategy) is not str or not _is_photometric_plan_strategy(
+            strategy
+        ):
+            return None
+        if type(cache_bytes) is not int or cache_bytes != 0:
+            return None
+        if projection_reuse is None:
+            return None
+        if type(scheduler_mode) is not str:
+            return None
+        if scheduler_mode != zsched.MODE_ACTIVE:
+            return None
+        if type(credit_applied) is not bool or credit_applied:
+            return None
+        if credit_open_event is not None:
+            return None
+        if not _binding_strict_pos_int(requested_workers):
+            return None
+        if requested_workers < 2:
+            return None
+        if not _binding_strict_pos_int(cpu_slots):
+            return None
+        if pair_request is None:
+            return None
+        pair_req_workers = getattr(pair_request, "requested_workers", None)
+        if not _binding_strict_pos_int(pair_req_workers):
+            return None
+        if pair_req_workers != requested_workers:
+            return None
+        pair_req_slots = getattr(pair_request, "cpu_slots", None)
+        if not _binding_strict_pos_int(pair_req_slots):
+            return None
+        if pair_req_slots != cpu_slots:
+            return None
+        if not callable(emit_summary):
+            return None
+        if not _pass1_adaptive_pairs_platform_ok():
+            return None
+        if _pass1_adaptive_pairs_daemon_parent():
+            return None
+        if not _pass1_adaptive_pairs_no_child_pools():
+            return None
+        current_slots = _pass1_accessible_cpu_slots(
+            _propagate_memory_error=True,
+        )
+        if not _binding_strict_pos_int(current_slots):
+            return None
+        if current_slots != cpu_slots:
+            return None
+        built = _pass1_pair_plan_binding(
+            bundle=gauge_bundle,
+            plan_request=plan_request,
+            descs=descs,
+            canvas=canvas,
+            active_scheduler=True,
+            credit_applied=False,
+            credit_open=False,
+            effective_workers=requested_workers,
+            cpu_slots=cpu_slots,
+        )
+        if built is None:
+            return None
+        limits_snapshot, p9a_verify = built
+
+        def verify_binding(*, frame_ids, bboxes, canvas, limit_inputs):
+            try:
+                if type(credit_applied) is not bool or credit_applied:
+                    return False
+                if credit_open_event is not None:
+                    return False
+                if type(scheduler_mode) is not str:
+                    return False
+                if scheduler_mode != zsched.MODE_ACTIVE:
+                    return False
+                if not _pass1_adaptive_pairs_platform_ok():
+                    return False
+                if _pass1_adaptive_pairs_daemon_parent():
+                    return False
+                if not _pass1_adaptive_pairs_no_child_pools():
+                    return False
+                live_slots = _pass1_accessible_cpu_slots(
+                    _propagate_memory_error=True,
+                )
+                if not _binding_strict_pos_int(live_slots):
+                    return False
+                if live_slots != cpu_slots:
+                    return False
+                result = p9a_verify(
+                    frame_ids=frame_ids,
+                    bboxes=bboxes,
+                    canvas=canvas,
+                    limit_inputs=limit_inputs,
+                )
+                if result is not True:
+                    return False
+                return True
+            except MemoryError:
+                raise
+            except Exception:
+                return False
+
+        def on_epoch(*, start_ordinal, count, decision):
+            try:
+                line = _pass1_adaptive_epoch_line(
+                    start_ordinal=start_ordinal,
+                    count=count,
+                    decision=decision,
+                )
+                if line is not None:
+                    emit_summary(line)
+                return None
+            except MemoryError:
+                raise
+            except Exception:
+                return None
+
+        from .core.zegrid.photometric_provider import (
+            _AdaptivePairRequest,
+        )
+        return _AdaptivePairRequest(
+            limits_snapshot, verify_binding, on_epoch,
+        )
+    except MemoryError:
+        raise
+    except Exception:
+        return None
 
 
 def _pass1_projection_reuse_request(cache_root, worker_limit, on_status):
@@ -29509,6 +30245,31 @@ def _run_single(
                             available_bytes=available_memory_bytes,
                             on_decision=_pass1_pair_on_decision,
                         )
+                        # ZM-550 PERF-ADAPTIVE-P9b: guarded private handoff
+                        # from the accepted P9a binding to the P8 adaptive
+                        # request. The qualification gate stays OFF (native
+                        # Windows PDH unqualified, 0xC0000BC8); while off, no
+                        # probe/binding runs and no kwarg is added. P6/P7 own
+                        # all live probes/fallbacks; MemoryError propagates
+                        # before execution.
+                        _adaptive_pairs_kwargs = (
+                            _pass1_adaptive_pairs_kwargs(
+                                strategy=_photometric_strategy,
+                                cache_bytes=0,
+                                projection_reuse=_projection_reuse,
+                                pair_request=_pair_request,
+                                gauge_bundle=_gauge_credit_bundle,
+                                plan_request=_plan_request,
+                                descs=descs,
+                                canvas=canvas,
+                                scheduler_mode=scheduler_mode,
+                                credit_applied=_gauge_credit_plan_applied,
+                                credit_open_event=_gauge_credit_open_event,
+                                requested_workers=_pair_requested_workers,
+                                cpu_slots=_pair_cpu_slots,
+                                emit_summary=_pass1_emit_summary,
+                            )
+                        )
                         _fresh_plan = _zpp.build_fits_photometric_plan(
                             descs,
                             canvas,
@@ -29520,6 +30281,7 @@ def _run_single(
                             pass1_progress=_pass1_progress,
                             _pair_request=_pair_request,
                             _projection_reuse=_projection_reuse,
+                            **_adaptive_pairs_kwargs,
                         )
                         _plan_pass1_s = max(
                             0.0, time.monotonic() - _plan_t0
