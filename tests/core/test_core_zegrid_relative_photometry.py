@@ -511,10 +511,10 @@ def test_apply_factors_noise_propagation_and_no_mutation():
 # 8. REWORK-2: the opt-in flag is exposed in the Qt GUI (OFF by default)
 # ---------------------------------------------------------------------------
 
-def test_gui_relative_photometry_checkbox(tmp_path, monkeypatch):
-    """ZeAlfie can switch the flag: checkbox exists, bound to ``_config_fields``,
-    OFF is the default, and toggling syncs the config key (read/write path).
-    Mirrors the ``zegrid_gpu_native_reductions`` control pattern.
+def test_gui_qt_relative_photometry_checkbox_and_locales(tmp_path, monkeypatch):
+    """ZM-550-GUI-LAUNCH-PROFILE: the experimental relative-photometry checkbox
+    is REMOVED from the main window (it is now a per-launch Assembly-profile
+    choice), while the policy/transport declarations stay intact.
     """
     import json as _json
 
@@ -525,10 +525,14 @@ def test_gui_relative_photometry_checkbox(tmp_path, monkeypatch):
     # declared + transported + valid default OFF (r0/r1 wiring, unchanged)
     assert "zegrid_relative_photometry" in set(zc.ZEGRID_RUN_POLICY_KEYS)
     assert "zegrid_relative_photometry" in set(zw._ZEGRID_POLICY_TRANSPORT_KEYS)
+    assert "zegrid_photometric_strategy" in set(zw._ZEGRID_POLICY_TRANSPORT_KEYS)
     assert gui._ZEGRID_POLICY_VALID_DEFAULTS.get(
         "zegrid_relative_photometry"
     ) is False
-    # localized label + tip exist in the same 7 languages as gpu_native
+    assert gui._ZEGRID_POLICY_VALID_DEFAULTS.get(
+        "zegrid_photometric_strategy"
+    ) == "legacy"
+    # localized label + tip still exist (left in the locale files; harmless)
     from pathlib import Path
 
     locales = Path(zc.__file__).resolve().parent / "locales"
@@ -548,19 +552,15 @@ def test_gui_relative_photometry_checkbox(tmp_path, monkeypatch):
     monkeypatch.setattr(gui, "_detect_analysis_backend", lambda: ("none", None, None))
     window = gui.ZeMosaicQtMainWindow()
     try:
-        binding = window._config_fields["zegrid_relative_photometry"]
-        assert binding["kind"] == "checkbox"
-        assert binding["type"] is bool
-        checkbox = window._zegrid_relative_photometry_checkbox
-        assert checkbox is binding["widget"]
-        assert checkbox.isChecked() is False  # OFF by default
-        # load direction: a persisted OFF stays OFF, an explicit ON is honoured
-        checkbox.setChecked(True)
-        window._sync_config_key_from_widget("zegrid_relative_photometry")
-        assert window.config.get("zegrid_relative_photometry") is True
-        checkbox.setChecked(False)
-        window._sync_config_key_from_widget("zegrid_relative_photometry")
+        # the checkbox and its config-field binding are GONE
+        assert "zegrid_relative_photometry" not in window._config_fields
+        assert not hasattr(window, "_zegrid_relative_photometry_checkbox")
+        # a legacy persisted value is normalized back to the safe default
+        window.config["zegrid_relative_photometry"] = True
+        window.config["zegrid_photometric_strategy"] = "hybrid_two_pass"
+        window._sync_zegrid_policy_from_config()
         assert window.config.get("zegrid_relative_photometry") is False
+        assert window.config.get("zegrid_photometric_strategy") == "legacy"
     finally:
         window.close()
 

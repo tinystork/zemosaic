@@ -1041,5 +1041,18 @@
     "qt_field_zegrid_gpu_native_label": "Natywne redukcje GPU — eksperymentalne",
     "qt_field_zegrid_relative_photometry_label": "Względna normalizacja fotometryczna — eksperymentalna",
     "qt_field_zegrid_relative_photometry_tip": "Eksperymentalna i domyślnie wyłączona. Szacuje jeden współczynnik mnożnikowy na kanał (R, G, B) i na klatkę ze wspólnych nienasyconych gwiazd w strefach nakładania, odniesionych do jednej kotwicy, i stosuje go do zdekodowanych klatek przed gauge i układaniem. Pozwala to różnorodnym liniowym akwizycjom (np. surowym klatkom CFA w ADU i obrazom PixInsight RGB w [0,1] z innego instrumentu/miejsca) dzielić jedną wspólną referencję fotometryczną. Uruchomienie, które nie osiąga co najmniej 30 wspólnych gwiazd na kanał i 10 % nakładania, zostaje odrzucone zamiast ślepej normalizacji. Współczynniki są zapisywane w tożsamości uruchomienia, manifeście i dzienniku; wznowienie musi używać tych samych współczynników. OFF zachowuje historyczną ścieżkę ściśle bit-identyczną.",
-    "qt_field_zegrid_gpu_native_tip": "Eksperymentalne i domyślnie wyłączone. Oblicza odchylenia standardowe i sumy bezpośrednio na GPU; piksele bliskie progu są przeliczane metodą ścisłą. Dotyczy tylko ZeGrid ACTIVE z GPU, gdy dopuszczone jest zewnętrzne przetwarzanie przygotowane jednorazowo, z globalnym gauge, odrzuceniem Kappa-Sigma i średnią. W innych przypadkach używane jest ścisłe obliczenie a dziennik podaje powód. Suma wag może się różnić o minimalne zaokrąglenie. Uruchomienie rozpoczęte z tą opcją musi być z nią wznawiane, i odwrotnie. W razie błędu GPU uruchomienie zatrzymuje się zamiast przełączyć na CPU."
+    "qt_field_zegrid_gpu_native_tip": "Eksperymentalne i domyślnie wyłączone. Oblicza odchylenia standardowe i sumy bezpośrednio na GPU; piksele bliskie progu są przeliczane metodą ścisłą. Dotyczy tylko ZeGrid ACTIVE z GPU, gdy dopuszczone jest zewnętrzne przetwarzanie przygotowane jednorazowo, z globalnym gauge, odrzuceniem Kappa-Sigma i średnią. W innych przypadkach używane jest ścisłe obliczenie a dziennik podaje powód. Suma wag może się różnić o minimalne zaokrąglenie. Uruchomienie rozpoczęte z tą opcją musi być z nią wznawiane, i odwrotnie. W razie błędu GPU uruchomienie zatrzymuje się zamiast przełączyć na CPU.",
+    "qt_zegrid_launch_title": "Opcje uruchamiania ZeGrid",
+    "qt_zegrid_launch_intro": "Wybierz profil montażu pasujący do Twoich zdjęć:",
+    "qt_zegrid_profile_standard_label": "Standard — Pojedynczy cel, ten sam instrument (Szybki — zalecany)",
+    "qt_zegrid_profile_standard_desc": "Najlepszy w 90 % przypadków: pojedynczy cel zarejestrowany tym samym zestawem. Najkrótszy czas przetwarzania.",
+    "qt_zegrid_profile_multi_label": "Wiele sesji / wiele instrumentów — Ten sam cel (+10 % czasu)",
+    "qt_zegrid_profile_multi_desc": "Ujednolica skale RGB między różnymi kamerami, filtrami lub oprogramowaniem (np. surowe klatki + obrazy wstępnie przetworzone) dla tego samego celu. Wymaga co najmniej 30 wspólnych gwiazd na kanał i 10 % nakładania.",
+    "qt_zegrid_profile_mosaic_label": "Duża mozaika wielopanelowa — Ten sam instrument (+50 % czasu)",
+    "qt_zegrid_profile_mosaic_desc": "Dwuetapowy globalny solver fotometryczny dla dużych mozaik wielopanelowych: zachowuje słabe krawędzie i zapobiega wcięciom lub szwom między panelami (~50 % dłużej).",
+    "qt_zegrid_profile_mosaic_multi_label": "Złożona duża mozaika i wiele instrumentów (+60 % czasu)",
+    "qt_zegrid_profile_mosaic_multi_desc": "Łączy kalibrację RGB wielu instrumentów i dwuetapowy globalny solver mozaiki dla złożonych wielosensorowych mozaik szerokokątnych (~60 % dłużej). Wymaga co najmniej 30 wspólnych gwiazd na kanał i 10 % nakładania.",
+    "qt_zegrid_launch_open_filter": "Najpierw otwórz filtr…",
+    "qt_zegrid_launch_start_direct": "Uruchom bezpośrednio",
+    "qt_zegrid_launch_start_now": "Uruchom"
 }

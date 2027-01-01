@@ -1085,5 +1085,18 @@
   "qt_field_zegrid_gpu_native_label": "Native GPU reductions — experimental",
   "qt_field_zegrid_relative_photometry_label": "Relative photometric normalization — experimental",
   "qt_field_zegrid_relative_photometry_tip": "Experimental and OFF by default. Estimates one multiplicative factor per channel (R, G, B) and per frame from the common non-saturated stars of the overlapping zones, referenced to a single anchor, and applies it to the decoded frames before the gauge and the stack. This lets heterogeneous LINEAR acquisitions (e.g. raw CFA frames in ADU and PixInsight RGB frames in [0,1] from another instrument/site) share one photometric reference. A run that cannot satisfy at least 30 common stars per channel and 10 % overlap refuses instead of normalising blindly. The coefficients are recorded in the run identity, the manifest and the journal; a resumed run must use the same factors. OFF keeps the historical path strictly bit-identical.",
-  "qt_field_zegrid_gpu_native_tip": "Experimental and OFF by default. Computes the standard deviations and sums directly on the GPU; pixels close to a threshold are recomputed with the strict method. Applies only to ZeGrid ACTIVE with GPU, when the external prepare-once processing is admitted, with a global gauge, Kappa-Sigma rejection and the mean. In other cases the strict computation is used and the log says why. The weight sum may differ by a tiny rounding. A run started with this option must be resumed with it, and conversely. On a GPU failure the run stops instead of falling back to the CPU."
+  "qt_field_zegrid_gpu_native_tip": "Experimental and OFF by default. Computes the standard deviations and sums directly on the GPU; pixels close to a threshold are recomputed with the strict method. Applies only to ZeGrid ACTIVE with GPU, when the external prepare-once processing is admitted, with a global gauge, Kappa-Sigma rejection and the mean. In other cases the strict computation is used and the log says why. The weight sum may differ by a tiny rounding. A run started with this option must be resumed with it, and conversely. On a GPU failure the run stops instead of falling back to the CPU.",
+  "qt_zegrid_launch_title": "ZeGrid launch options",
+  "qt_zegrid_launch_intro": "Choose the assembly profile matching your images:",
+  "qt_zegrid_profile_standard_label": "Standard — Single target, same instrument (Fast — recommended)",
+  "qt_zegrid_profile_standard_desc": "Best for 90% of runs: a single target captured with the same setup. Fastest processing time.",
+  "qt_zegrid_profile_multi_label": "Multi-session / Multi-instrument — Same target (+10% time)",
+  "qt_zegrid_profile_multi_desc": "Harmonizes RGB scales across different cameras, filters, or software (e.g. raw frames + pre-processed images) on the same target. Requires at least 30 common stars per channel and 10% overlap.",
+  "qt_zegrid_profile_mosaic_label": "Large multi-panel mosaic — Same instrument (+50% time)",
+  "qt_zegrid_profile_mosaic_desc": "Two-pass global photometric solver for large multi-panel mosaics: preserves faint borders and prevents edge notches or seams between panels (~50% longer).",
+  "qt_zegrid_profile_mosaic_multi_label": "Complex large mosaic & multi-instrument (+60% time)",
+  "qt_zegrid_profile_mosaic_multi_desc": "Combines multi-instrument RGB calibration and the two-pass global mosaic solver for complex multi-sensor wide-field mosaics (~60% longer). Requires at least 30 common stars per channel and 10% overlap.",
+  "qt_zegrid_launch_open_filter": "Open filter first…",
+  "qt_zegrid_launch_start_direct": "Start directly",
+  "qt_zegrid_launch_start_now": "Start"
 }

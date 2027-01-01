@@ -1085,5 +1085,18 @@
   "qt_field_zegrid_gpu_native_label": "Réductions GPU natives — expérimental",
   "qt_field_zegrid_relative_photometry_label": "Normalisation photométrique relative — expérimental",
   "qt_field_zegrid_relative_photometry_tip": "Expérimental et désactivé par défaut. Estime un facteur multiplicatif par canal (R, V, B) et par image à partir des étoiles communes non saturées des zones de recouvrement, référencées à une ancre unique, et l'applique aux images décodées avant la jauge et l'empilement. Permet à des acquisitions linéaires hétérogènes (ex. brutes CFA en ADU et images PixInsight RGB en [0,1] d'un autre instrument/site) de partager une référence photométrique commune. Un run qui ne peut pas réunir au moins 30 étoiles communes par canal et 10 % de recouvrement refuse au lieu de normaliser à l'aveugle. Les coefficients sont enregistrés dans l'identité du run, le manifeste et le journal ; une reprise doit utiliser les mêmes facteurs. OFF conserve le chemin historique strictement bit-identique.",
-  "qt_field_zegrid_gpu_native_tip": "Expérimental et désactivé par défaut. Calcule les écarts-types et les sommes directement sur le GPU ; les pixels proches d'un seuil sont recalculés avec la méthode stricte. S'applique seulement à ZeGrid ACTIVE avec GPU, quand le traitement externe préparé une seule fois est admis, avec une jauge globale, le rejet Kappa-Sigma et la moyenne. Dans les autres cas, le calcul strict est utilisé et le journal indique pourquoi. La somme des poids peut différer d'un arrondi infime. Un run commencé avec cette option doit être repris avec elle, et inversement. En cas d'échec GPU, le run s'arrête au lieu de passer sur le CPU."
+  "qt_field_zegrid_gpu_native_tip": "Expérimental et désactivé par défaut. Calcule les écarts-types et les sommes directement sur le GPU ; les pixels proches d'un seuil sont recalculés avec la méthode stricte. S'applique seulement à ZeGrid ACTIVE avec GPU, quand le traitement externe préparé une seule fois est admis, avec une jauge globale, le rejet Kappa-Sigma et la moyenne. Dans les autres cas, le calcul strict est utilisé et le journal indique pourquoi. La somme des poids peut différer d'un arrondi infime. Un run commencé avec cette option doit être repris avec elle, et inversement. En cas d'échec GPU, le run s'arrête au lieu de passer sur le CPU.",
+  "qt_zegrid_launch_title": "Options de lancement ZeGrid",
+  "qt_zegrid_launch_intro": "Choisissez le profil d'assemblage correspondant à vos images :",
+  "qt_zegrid_profile_standard_label": "Standard — Cible unique, même instrument (Rapide — recommandé)",
+  "qt_zegrid_profile_standard_desc": "Idéal dans 90 % des cas : une même cible photographiée avec le même instrument. Temps de traitement minimal.",
+  "qt_zegrid_profile_multi_label": "Multi-sessions / Multi-instruments — Même cible (+10 % de temps)",
+  "qt_zegrid_profile_multi_desc": "Harmonise les échelles et réponses RVB entre capteurs, filtres ou logiciels différents (ex. brutes + images pré-traitées) sur un même champ. Exige au moins 30 étoiles communes par canal et 10 % de recouvrement.",
+  "qt_zegrid_profile_mosaic_label": "Grande mosaïque multi-panneaux — Même instrument (+50 % de temps)",
+  "qt_zegrid_profile_mosaic_desc": "Analyse globale en deux passes pour les grandes mosaïques à multiples panneaux : préserve les zones faibles et évite les encoches ou coutures aux bords des tuiles (~50 % plus long).",
+  "qt_zegrid_profile_mosaic_multi_label": "Grande mosaïque complexe & multi-instruments (+60 % de temps)",
+  "qt_zegrid_profile_mosaic_multi_desc": "Combine l'harmonisation multi-instruments et le raccord global en deux passes pour les grands champs multi-capteurs complexes (~60 % plus long). Exige au moins 30 étoiles communes par canal et 10 % de recouvrement.",
+  "qt_zegrid_launch_open_filter": "Ouvrir le filtre d'abord…",
+  "qt_zegrid_launch_start_direct": "Lancer directement",
+  "qt_zegrid_launch_start_now": "Lancer"
 }

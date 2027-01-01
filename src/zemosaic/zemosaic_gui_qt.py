@@ -135,6 +135,9 @@ except Exception:  # pragma: no cover - defensive
         # ZM-ZEGRID-MIXED-SCALES: declared run-policy key (same fallback
         # mirror contract as above, default OFF).
         "zegrid_relative_photometry",
+        # ZM-550-M1: frozen photometric plan strategy (closed enum, default
+        # "legacy"). Declared here too so the fallback tuple is complete.
+        "zegrid_photometric_strategy",
     )
 
 _ZEGRID_POLICY_VALID_DEFAULTS = {
@@ -159,7 +162,80 @@ _ZEGRID_POLICY_VALID_DEFAULTS = {
     # ZM-ZEGRID-MIXED-SCALES: experimental relative photometric normalization,
     # default OFF.
     "zegrid_relative_photometry": False,
+    # ZM-550-M1: frozen photometric plan strategy (closed enum, default
+    # "legacy"). The Assembly Profile is a per-launch choice that always
+    # resets to Standard, so the persisted default is always "legacy".
+    "zegrid_photometric_strategy": "legacy",
 }
+
+# ZM-550-GUI-LAUNCH-PROFILE: the four beginner-friendly Assembly profiles for
+# the unified ZeGrid launch dialog. Each token maps to the exact frozen
+# (strategy, relative_photometry) pair the engine must receive for this run.
+# The launch dialog ALWAYS resets to index 0 ("standard") on every open; the
+# chosen profile is a per-launch value, never persisted to disk.
+_ZEGRID_LAUNCH_PROFILES: tuple[dict[str, Any], ...] = (
+    {
+        "token": "standard",
+        "strategy": "legacy",
+        "relative_photometry": False,
+        "label_key": "qt_zegrid_profile_standard_label",
+        "label_fallback": (
+            "Standard — Single target, same instrument (Fast — recommended)"
+        ),
+        "desc_key": "qt_zegrid_profile_standard_desc",
+        "desc_fallback": (
+            "Best for 90% of runs: a single target captured with the same "
+            "setup. Fastest processing time."
+        ),
+    },
+    {
+        "token": "multi_instrument",
+        "strategy": "legacy",
+        "relative_photometry": True,
+        "label_key": "qt_zegrid_profile_multi_label",
+        "label_fallback": (
+            "Multi-session / Multi-instrument — Same target (+10% time)"
+        ),
+        "desc_key": "qt_zegrid_profile_multi_desc",
+        "desc_fallback": (
+            "Harmonizes RGB scales across different cameras, filters, or "
+            "software (e.g. raw frames + pre-processed images) on the same "
+            "target. Requires at least 30 common stars per channel and 10% "
+            "overlap."
+        ),
+    },
+    {
+        "token": "large_mosaic",
+        "strategy": "hybrid_two_pass",
+        "relative_photometry": False,
+        "label_key": "qt_zegrid_profile_mosaic_label",
+        "label_fallback": (
+            "Large multi-panel mosaic — Same instrument (+50% time)"
+        ),
+        "desc_key": "qt_zegrid_profile_mosaic_desc",
+        "desc_fallback": (
+            "Two-pass global photometric solver for large multi-panel "
+            "mosaics: preserves faint borders and prevents edge notches or "
+            "seams between panels (~50% longer)."
+        ),
+    },
+    {
+        "token": "large_mosaic_multi",
+        "strategy": "hybrid_two_pass",
+        "relative_photometry": True,
+        "label_key": "qt_zegrid_profile_mosaic_multi_label",
+        "label_fallback": (
+            "Complex large mosaic & multi-instrument (+60% time)"
+        ),
+        "desc_key": "qt_zegrid_profile_mosaic_multi_desc",
+        "desc_fallback": (
+            "Combines multi-instrument RGB calibration and the two-pass "
+            "global mosaic solver for complex multi-sensor wide-field "
+            "mosaics (~60% longer). Requires at least 30 common stars per "
+            "channel and 10% overlap."
+        ),
+    },
+)
 
 # ZM-GAUGE-SWAP-G2b: the two policy tokens the checkbox maps to. The engine
 # re-validates the closed enum, so the GUI never invents a third value.
@@ -219,6 +295,7 @@ try:
         QApplication,
         QCheckBox,
         QComboBox,
+        QDialog,
         QDoubleSpinBox,
         QFrame,
         QGraphicsScene,
@@ -1615,6 +1692,9 @@ class ZeMosaicQtMainWindow(QMainWindow):
         self._active_stop_capability: str | None = None
         self._active_zegrid_store_root: str | None = None
         self._pending_zegrid_resume: Dict[str, Any] | None = None
+        # ZM-550-GUI-LAUNCH-PROFILE: the per-launch Assembly profile (frozen
+        # (strategy, relative_photometry)). Never persisted; resets every launch.
+        self._pending_zegrid_launch_profile: Dict[str, Any] | None = None
         self._save_stop_state: str = "idle"
         self._save_stop_ack_state: str | None = None
         self._save_stop_when_spawned: bool = False
@@ -2497,43 +2577,6 @@ class ZeMosaicQtMainWindow(QMainWindow):
         layout.addRow(gpu_native)
         self._zegrid_gpu_native_checkbox = gpu_native
 
-        # ZM-ZEGRID-MIXED-SCALES: EXPERIMENTAL relative photometric
-        # normalization, OFF by default. When enabled, ZeGrid estimates one
-        # multiplicative per-channel (R, G, B) coefficient per frame from the
-        # common NON-SATURATED stars of the overlapping zones (referenced to a
-        # single anchor) and applies it once at decode time, so heterogeneous
-        # LINEAR acquisitions (e.g. raw CFA frames in ADU + PixInsight RGB [0,1]
-        # frames from another instrument/site) can share one photometric
-        # reference. OFF keeps the historical homogeneous path byte-for-byte
-        # (the legacy mixed-scale refusal stays in force). The control never
-        # changes the engine default; disabling never erases a saved choice.
-        relphot = QCheckBox(
-            self._tr(
-                "qt_field_zegrid_relative_photometry_label",
-                "Relative photometric normalization — experimental",
-            )
-        )
-        relphot.setToolTip(
-            self._tr(
-                "qt_field_zegrid_relative_photometry_tip",
-                "Experimental and OFF by default. Estimates one multiplicative "
-                "factor per channel (R, G, B) and per frame from the common "
-                "non-saturated stars of the overlapping zones, referenced to a "
-                "single anchor, and applies it to the decoded frames before the "
-                "gauge and the stack. This lets heterogeneous LINEAR "
-                "acquisitions (e.g. raw CFA frames in ADU and PixInsight RGB "
-                "frames in [0,1] from another instrument/site) share one "
-                "photometric reference. A run that cannot satisfy at least 30 "
-                "common stars per channel and 10 % overlap refuses instead of "
-                "normalising blindly. The coefficients are recorded in the run "
-                "identity, the manifest and the journal; a resumed run must use "
-                "the same factors. OFF keeps the historical path strictly "
-                "bit-identical.",
-            )
-        )
-        layout.addRow(relphot)
-        self._zegrid_relative_photometry_checkbox = relphot
-
         budget_label = QLabel(
             self._tr(
                 "qt_field_zegrid_store_budget_label",
@@ -2950,11 +2993,6 @@ class ZeMosaicQtMainWindow(QMainWindow):
             "widget": gpu_native,
             "type": bool,
         }
-        self._config_fields["zegrid_relative_photometry"] = {
-            "kind": "checkbox",
-            "widget": relphot,
-            "type": bool,
-        }
         self._config_fields["zegrid_durable_store_dir"] = {
             "kind": "line_edit",
             "widget": store_edit,
@@ -2989,11 +3027,6 @@ class ZeMosaicQtMainWindow(QMainWindow):
         gpu_native.toggled.connect(
             lambda _checked=False: self._sync_config_key_from_widget(
                 "zegrid_gpu_native_reductions"
-            )
-        )
-        relphot.toggled.connect(
-            lambda _checked=False: self._sync_config_key_from_widget(
-                "zegrid_relative_photometry"
             )
         )
         deadline_edit.textEdited.connect(
@@ -3493,6 +3526,24 @@ class ZeMosaicQtMainWindow(QMainWindow):
             run_id = self.config.get("zegrid_resume_run_id")
         else:
             store_dir, mode, run_id = None, "never", None
+
+        # ZM-550-GUI-LAUNCH-PROFILE: the per-launch Assembly profile (frozen
+        # (strategy, relative_photometry)) crosses the SAME transport boundary.
+        launch_profile = getattr(self, "_pending_zegrid_launch_profile", None)
+        if (
+            self._selected_processing_mode() == "zegrid"
+            and isinstance(launch_profile, dict)
+        ):
+            photometric_strategy = launch_profile.get(
+                "zegrid_photometric_strategy", "legacy"
+            )
+            relative_photometry = launch_profile.get(
+                "zegrid_relative_photometry", False
+            )
+        else:
+            photometric_strategy = "legacy"
+            relative_photometry = False
+
         return {
             "zegrid_stop_capability": (
                 self.STOP_CAPABILITY_ZEGRID_DURABLE
@@ -3502,6 +3553,8 @@ class ZeMosaicQtMainWindow(QMainWindow):
             "zegrid_durable_store_dir": store_dir,
             "zegrid_resume_mode": mode,
             "zegrid_resume_run_id": run_id,
+            "zegrid_photometric_strategy": photometric_strategy,
+            "zegrid_relative_photometry": relative_photometry,
             # ZM-ZEGRID-GAUGE-IMPORT-GUI: the ONE transport the worker kwargs
             # and the snapshot both consume. None = toggle OFF => no key sent.
             "zegrid_gauge_import": self._gauge_import_transport(),
@@ -3796,22 +3849,13 @@ class ZeMosaicQtMainWindow(QMainWindow):
             finally:
                 native_checkbox.blockSignals(False)
 
-        # ZM-ZEGRID-MIXED-SCALES: sync the relative-photometry checkbox from
-        # config; a non-boolean persisted value is signalled invalid and
-        # treated OFF (never coerced, never silently re-enabled).
-        relphot_raw = self.config.get("zegrid_relative_photometry", False)
-        if not isinstance(relphot_raw, bool):
-            relphot_raw = False
-            invalid["zegrid_relative_photometry"] = True
-        relphot_checkbox = getattr(
-            self, "_zegrid_relative_photometry_checkbox", None
-        )
-        if relphot_checkbox is not None:
-            relphot_checkbox.blockSignals(True)
-            try:
-                relphot_checkbox.setChecked(bool(relphot_raw))
-            finally:
-                relphot_checkbox.blockSignals(False)
+        # ZM-550-GUI-LAUNCH-PROFILE: the relative-photometry checkbox and the
+        # main-panel photometric-strategy control no longer exist. A legacy
+        # persisted value (from an older zemosaic_config.json) can no longer be
+        # fixed through the UI, so it is normalized back to the safe default
+        # (OFF / "legacy") here — never signalled invalid, never re-enabled.
+        self.config["zegrid_relative_photometry"] = False
+        self.config["zegrid_photometric_strategy"] = "legacy"
 
         store_dir_raw = self.config.get("zegrid_durable_store_dir")
         store_edit = getattr(self, "_zegrid_checkpoint_store_edit", None)
@@ -5048,6 +5092,13 @@ class ZeMosaicQtMainWindow(QMainWindow):
                     "run_id": run_id,
                     "store_dir": discovery_root,
                 }
+                # ZM-550-GUI-LAUNCH-PROFILE: restore the EXACT frozen Assembly
+                # profile of the interrupted checkpoint so a resume never
+                # silently falls back to Standard (or the launch-dialog choice).
+                # Best-effort READ-ONLY read; the store is never mutated.
+                self._restore_frozen_zegrid_launch_profile(
+                    discovery_root, run_id
+                )
                 self._append_log(
                     self._tr(
                         "qt_zegrid_resume_selected",
@@ -8467,6 +8518,11 @@ class ZeMosaicQtMainWindow(QMainWindow):
         # Phase 4.5 remains disabled for this release; never persist an enabled
         # state from the Qt GUI, even if an older config file contained True.
         self._disable_phase45_config(snapshot)
+        # ZM-550-GUI-LAUNCH-PROFILE: the Assembly Profile is a PER-LAUNCH
+        # choice that always resets to Standard. It must never be persisted to
+        # disk, so the serialized config always carries the safe defaults.
+        snapshot["zegrid_relative_photometry"] = False
+        snapshot["zegrid_photometric_strategy"] = "legacy"
         return snapshot
 
     def _save_config(self) -> None:
@@ -11807,6 +11863,14 @@ class ZeMosaicQtMainWindow(QMainWindow):
         worker_kwargs["zegrid_resume_run_id"] = transport[
             "zegrid_resume_run_id"
         ]
+        # ZM-550-GUI-LAUNCH-PROFILE: the per-launch Assembly profile crosses the
+        # SAME boundary, so snapshot == worker_kwargs structurally.
+        worker_kwargs["zegrid_photometric_strategy"] = transport[
+            "zegrid_photometric_strategy"
+        ]
+        worker_kwargs["zegrid_relative_photometry"] = transport[
+            "zegrid_relative_photometry"
+        ]
         # ZM-ZEGRID-GAUGE-IMPORT-GUI: the mapping is transported ONLY when the
         # toggle is ON and both files are set; OFF sends no key at all.
         gauge_import = transport.get("zegrid_gauge_import")
@@ -11858,6 +11922,14 @@ class ZeMosaicQtMainWindow(QMainWindow):
                 "zegrid_resume_mode": plan.get("mode"),
                 "zegrid_resume_run_id": plan.get("run_id"),
                 "resume": plan.get("mode"),
+                "zegrid_photometric_strategy": (
+                    (getattr(self, "_pending_zegrid_launch_profile", None) or {})
+                    .get("zegrid_photometric_strategy", "legacy")
+                ),
+                "zegrid_relative_photometry": (
+                    (getattr(self, "_pending_zegrid_launch_profile", None) or {})
+                    .get("zegrid_relative_photometry", False)
+                ),
             }
         snapshot["zegrid_stop_capability"] = transport[
             "zegrid_stop_capability"
@@ -11868,6 +11940,14 @@ class ZeMosaicQtMainWindow(QMainWindow):
         snapshot["zegrid_resume_mode"] = transport["zegrid_resume_mode"]
         snapshot["zegrid_resume_run_id"] = transport[
             "zegrid_resume_run_id"
+        ]
+        # ZM-550-GUI-LAUNCH-PROFILE: snapshot == transport for the per-launch
+        # Assembly profile too (structural parity with worker_kwargs).
+        snapshot["zegrid_photometric_strategy"] = transport[
+            "zegrid_photometric_strategy"
+        ]
+        snapshot["zegrid_relative_photometry"] = transport[
+            "zegrid_relative_photometry"
         ]
         # ZM-GAUGE-SWAP-G2b: snapshot == transport for the gauge memory policy
         # too. The value is the EFFECTIVE one (platform-gated), so a snapshot
@@ -12371,6 +12451,166 @@ class ZeMosaicQtMainWindow(QMainWindow):
 
         super().closeEvent(event)
 
+    def _ask_zegrid_launch_dialog(
+        self, *, offer_filter: bool
+    ) -> tuple[str, str] | None:
+        """Unified, beginner-friendly ZeGrid launch-options dialog.
+
+        Replaces the old Yes/No filter popup for a ZeGrid start. The 4-option
+        Assembly-profile combo ALWAYS opens on index 0 ("standard") and is a
+        per-launch choice (never persisted). Returns ``(action, profile_token)``
+        on accept (``action`` is "filter" or "start"), or ``None`` on cancel.
+        """
+        dialog = QDialog(self)
+        dialog.setModal(True)
+        dialog.setWindowTitle(
+            self._tr("qt_zegrid_launch_title", "ZeGrid launch options")
+        )
+
+        layout = QVBoxLayout(dialog)
+
+        intro = QLabel(
+            self._tr(
+                "qt_zegrid_launch_intro",
+                "Choose the assembly profile matching your images:",
+            )
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        combo = QComboBox()
+        combo.setObjectName("zegridLaunchProfileCombo")
+        combo.setEditable(False)
+        combo.setInsertPolicy(QComboBox.NoInsert)
+        for profile in _ZEGRID_LAUNCH_PROFILES:
+            combo.addItem(
+                self._tr(profile["label_key"], profile["label_fallback"]),
+                profile["token"],
+            )
+        # ALWAYS reset to "standard" on every open (never sticky).
+        combo.setCurrentIndex(0)
+        layout.addWidget(combo)
+
+        desc = QLabel()
+        desc.setObjectName("zegridLaunchProfileDescription")
+        desc.setWordWrap(True)
+
+        def _refresh_description() -> None:
+            idx = combo.currentIndex()
+            if 0 <= idx < len(_ZEGRID_LAUNCH_PROFILES):
+                profile = _ZEGRID_LAUNCH_PROFILES[idx]
+                desc.setText(
+                    self._tr(profile["desc_key"], profile["desc_fallback"])
+                )
+            else:
+                desc.setText("")
+
+        combo.currentIndexChanged.connect(  # type: ignore[attr-defined]
+            lambda _index: _refresh_description()
+        )
+        _refresh_description()
+        layout.addWidget(desc)
+
+        buttons = QHBoxLayout()
+        if offer_filter:
+            filter_button = QPushButton(
+                self._tr("qt_zegrid_launch_open_filter", "Open filter first…")
+            )
+            filter_button.setObjectName("zegridLaunchFilterButton")
+            start_button = QPushButton(
+                self._tr("qt_zegrid_launch_start_direct", "Start directly")
+            )
+            start_button.setObjectName("zegridLaunchStartButton")
+            start_button.setDefault(True)
+        else:
+            filter_button = None
+            start_button = QPushButton(
+                self._tr("qt_zegrid_launch_start_now", "Start")
+            )
+            start_button.setObjectName("zegridLaunchStartButton")
+            start_button.setDefault(True)
+        cancel_button = QPushButton(self._tr("filter_cancel", "Cancel"))
+        cancel_button.setObjectName("zegridLaunchCancelButton")
+
+        result: dict[str, Any] = {"action": None}
+
+        if filter_button is not None:
+            filter_button.clicked.connect(
+                lambda: (result.__setitem__("action", "filter"), dialog.accept())
+            )
+        start_button.clicked.connect(
+            lambda: (result.__setitem__("action", "start"), dialog.accept())
+        )
+        cancel_button.clicked.connect(dialog.reject)
+
+        buttons.addStretch(1)
+        if filter_button is not None:
+            buttons.addWidget(filter_button)
+        buttons.addWidget(start_button)
+        buttons.addWidget(cancel_button)
+        layout.addLayout(buttons)
+
+        if dialog.exec() != QDialog.Accepted:
+            return None
+        action = result.get("action")
+        if action not in ("filter", "start"):
+            return None
+        token = combo.itemData(combo.currentIndex())
+        if not isinstance(token, str):
+            token = _ZEGRID_LAUNCH_PROFILES[0]["token"]
+        return (action, token)
+
+    def _zegrid_launch_profile_payload(self, token: str | None) -> dict[str, Any]:
+        """Map an Assembly-profile token to the frozen transport pair."""
+        for profile in _ZEGRID_LAUNCH_PROFILES:
+            if profile["token"] == token:
+                return {
+                    "zegrid_photometric_strategy": profile["strategy"],
+                    "zegrid_relative_photometry": profile["relative_photometry"],
+                }
+        return {
+            "zegrid_photometric_strategy": "legacy",
+            "zegrid_relative_photometry": False,
+        }
+
+    def _restore_frozen_zegrid_launch_profile(
+        self, discovery_root: str | None, run_id: str | None
+    ) -> None:
+        """Restore the frozen Assembly profile of a resumed checkpoint.
+
+        Best-effort READ-ONLY read of ``<discovery_root>/<run_id>/run.json``;
+        the store is never mutated. On any absence/parse error it falls back to
+        Standard (legacy / False).
+        """
+        frozen_strategy: Any = "legacy"
+        frozen_relphot: Any = False
+        try:
+            run_json_path = Path(discovery_root) / str(run_id) / "run.json"
+            if run_json_path.is_file():
+                data = json.loads(run_json_path.read_text(encoding="utf-8"))
+                params = (
+                    ((data.get("science_contract") or {}).get("science") or {})
+                    .get("params")
+                    or {}
+                )
+                frozen_strategy = (
+                    params.get("photometric_strategy")
+                    or (params.get("photometric_plan") or {}).get("strategy")
+                    or "legacy"
+                )
+                frozen_relphot = bool(params.get("relative_photometry"))
+        except Exception:
+            frozen_strategy = "legacy"
+            frozen_relphot = False
+        # A blank or non-string strategy (e.g. a stray dict/int in the frozen
+        # run.json) falls back to Standard cleanly instead of leaking a bad value.
+        if not isinstance(frozen_strategy, str) or not frozen_strategy.strip():
+            frozen_strategy = "legacy"
+        self._pending_zegrid_launch_profile = {
+            "zegrid_photometric_strategy": str(frozen_strategy),
+            "zegrid_relative_photometry": bool(frozen_relphot),
+        }
+
     def _ask_zegrid_close_choice(self) -> str:
         """Explicit close choice for a ZeGrid run. Never auto-selects force."""
         box = QMessageBox(self)
@@ -12457,6 +12697,14 @@ class ZeMosaicQtMainWindow(QMainWindow):
             return
 
         self._collect_config_from_widgets()
+        # ZM-550-GUI-LAUNCH-PROFILE: every launch resets to Standard and forgets
+        # any previous per-launch profile; the profile prompt is shown at most
+        # once per launch.
+        self._pending_zegrid_launch_profile = {
+            "zegrid_photometric_strategy": "legacy",
+            "zegrid_relative_photometry": False,
+        }
+        _zegrid_profile_prompted = False
         # One warning per start attempt; the dialog is shown only when the
         # effective mode actually needs the ZeGrid halo.
         self._zegrid_halo_start_warning_logged = False
@@ -12475,28 +12723,52 @@ class ZeMosaicQtMainWindow(QMainWindow):
             skip_filter_ui_for_run = True
             self._clear_filter_results()
         elif not skip_filter_prompt and predecided_skip_filter_ui is None:
-            answer = QMessageBox.question(
-                self,
-                self._tr("qt_filter_prompt_title", "Filter range and set clustering?"),
-                self._tr(
-                    "qt_filter_prompt_message",
-                    "Do you want to open the filter window to adjust the range and clustering before processing?",
-                ),
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.Yes,
-            )
-            if answer == QMessageBox.No:
-                skip_filter_ui_for_run = True
-                self._clear_filter_results()
-            else:
-                filter_result = self._launch_filter_dialog()
-                if filter_result is True:
-                    skip_filter_ui_for_run = True
-                    self._collect_config_from_widgets()
-                elif filter_result is False:
+            if self._selected_processing_mode() == "zegrid":
+                # ZM-550-GUI-LAUNCH-PROFILE: replace the old Yes/No filter popup
+                # with the unified launch-options dialog for a ZeGrid start.
+                launch_choice = self._ask_zegrid_launch_dialog(offer_filter=True)
+                if launch_choice is None:
                     return
-                else:
+                action, profile_token = launch_choice
+                self._pending_zegrid_launch_profile = (
+                    self._zegrid_launch_profile_payload(profile_token)
+                )
+                _zegrid_profile_prompted = True
+                if action == "start":
                     skip_filter_ui_for_run = True
+                    self._clear_filter_results()
+                else:  # "filter"
+                    filter_result = self._launch_filter_dialog()
+                    if filter_result is True:
+                        skip_filter_ui_for_run = True
+                        self._collect_config_from_widgets()
+                    elif filter_result is False:
+                        return
+                    else:
+                        skip_filter_ui_for_run = True
+            else:
+                answer = QMessageBox.question(
+                    self,
+                    self._tr("qt_filter_prompt_title", "Filter range and set clustering?"),
+                    self._tr(
+                        "qt_filter_prompt_message",
+                        "Do you want to open the filter window to adjust the range and clustering before processing?",
+                    ),
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.Yes,
+                )
+                if answer == QMessageBox.No:
+                    skip_filter_ui_for_run = True
+                    self._clear_filter_results()
+                else:
+                    filter_result = self._launch_filter_dialog()
+                    if filter_result is True:
+                        skip_filter_ui_for_run = True
+                        self._collect_config_from_widgets()
+                    elif filter_result is False:
+                        return
+                    else:
+                        skip_filter_ui_for_run = True
 
         # The Filter or a mode override can change the effective mode after
         # the first preflight. Revalidate unconditionally at the last point
@@ -12540,6 +12812,29 @@ class ZeMosaicQtMainWindow(QMainWindow):
                 "run_id": None,
                 "store_dir": None,
             }
+
+        # ZM-550-GUI-LAUNCH-PROFILE: resolve the per-launch Assembly profile
+        # AFTER the durable resume check (a resume restores its frozen profile
+        # inside ``_prepare_zegrid_resume_for_start``), and only for a ZeGrid
+        # launch that did NOT already go through the offer_filter=True dialog
+        # and is not resuming a specific checkpoint (e.g. started via the Filter
+        # button or by enabling ZeGrid inside ``zemosaic_filter_gui_qt``).
+        if self._selected_processing_mode() != "zegrid":
+            self._pending_zegrid_launch_profile = {
+                "zegrid_photometric_strategy": "legacy",
+                "zegrid_relative_photometry": False,
+            }
+        elif (
+            not (self._pending_zegrid_resume or {}).get("run_id")
+            and not _zegrid_profile_prompted
+            and not use_existing_master_tiles
+        ):
+            launch_choice = self._ask_zegrid_launch_dialog(offer_filter=False)
+            if launch_choice is None:
+                return
+            self._pending_zegrid_launch_profile = (
+                self._zegrid_launch_profile_payload(launch_choice[1])
+            )
 
         # ZM-ZEGRID-ACTIVE-RESUME-PARITY: the snapshot must agree with the
         # engine. The per-launch resume decision is not persisted in the config

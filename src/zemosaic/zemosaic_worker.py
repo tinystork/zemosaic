@@ -31165,6 +31165,12 @@ def run_hierarchical_mosaic(
     # persisted config value; the engine ANDs it with ACTIVE + GPU + A1 +
     # global gauge + kappa_sigma + mean. Never enables the GPU by itself.
     zegrid_gpu_native_reductions: Any = _ZEGRID_POLICY_UNSET,
+    # ZM-ZEGRID-MIXED-SCALES: experimental relative photometric normalization
+    # (default OFF). Same absence semantics as the other policy keys.
+    zegrid_relative_photometry: Any = _ZEGRID_POLICY_UNSET,
+    # ZM-550-M1: frozen photometric plan strategy (closed enum, default
+    # "legacy"). Same absence semantics as the other policy keys.
+    zegrid_photometric_strategy: Any = _ZEGRID_POLICY_UNSET,
     # ZM-ZEGRID-M6-QT-STOP-RESUME: explicit GUI -> worker transport of the
     # durable resume settings. Same absence semantics as the six policy keys:
     # absent keeps the persisted config, an explicit value wins. The engine
@@ -31263,6 +31269,8 @@ def run_hierarchical_mosaic(
         "zegrid_gauge_counts_decoupling": zegrid_gauge_counts_decoupling,
         "zegrid_gpu_percell_tiles": zegrid_gpu_percell_tiles,
         "zegrid_gpu_native_reductions": zegrid_gpu_native_reductions,
+        "zegrid_relative_photometry": zegrid_relative_photometry,
+        "zegrid_photometric_strategy": zegrid_photometric_strategy,
     }
     _zegrid_durable_transport = {
         "zegrid_durable_store_dir": zegrid_durable_store_dir,

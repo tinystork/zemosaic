@@ -1041,5 +1041,18 @@
     "qt_field_zegrid_gpu_native_label": "Innbyggðir GPU-útreikningar — tilraunakennt",
     "qt_field_zegrid_relative_photometry_label": "Hlutfallsleg ljósmælingarstöðlun — tilraunakennt",
     "qt_field_zegrid_relative_photometry_tip": "Tilraunakennt og sjálfgefið óvirkt. Áætlar einn margfaldan stuðul fyrir hvern litastokk (R, G, B) og hverja mynd út frá sameiginlegum ómettuðum stjörnum í skörunarsvæðunum, miðað við einn einasta akkerisramma, og beitir honum á afkóðuðu myndirnar fyrir gauge og stöflun. Þetta leyfir ólíkar línulegar upptökur (t.d. hráar CFA-myndir í ADU og PixInsight RGB-myndir í [0,1] frá öðrum mælitækjum/slóðum) að deila einni sameiginlegri ljósmælingarviðmiðun. Keyrsla sem nær ekki amk. 30 sameiginlegum stjörnum í hverjum litastokk og 10 % skörun hafnar í stað þess að staðla blint. Stuðlarnir eru skráðir í auðkenni keyrslunnar, manifest og dagbók; endurtekin keyrsla verður að nota sömu stuðla. OFF heldur sögulegu leiðinni stranglega bit-þá-bit.",
-    "qt_field_zegrid_gpu_native_tip": "Tilraunakennt og sjálfgefið óvirkt. Reiknar staðalfrávik og summur beint á GPU; punktar nálægt þröskuldi eru endurreiknaðir með ströngu aðferðinni. Á aðeins við um ZeGrid ACTIVE með GPU, þegar ytra einu-sinni-undirbúið vinnsla er samþykkt, með sameiginlegu gauge, Kappa-Sigma-höfnun og meðaltali. Í öðrum tilvikum er stranga útreikningurinn notaður og dagbókin segir hvers vegna. Vigtarsumman getur verið örlítið ólík vegna námundunar. Keyrsla sem byrjuð er með þessum valkosti verður að halda áfram með honum, og öfugt. Við GPU-bilun stoppar keyrslan í stað þess að falla á CPU."
+    "qt_field_zegrid_gpu_native_tip": "Tilraunakennt og sjálfgefið óvirkt. Reiknar staðalfrávik og summur beint á GPU; punktar nálægt þröskuldi eru endurreiknaðir með ströngu aðferðinni. Á aðeins við um ZeGrid ACTIVE með GPU, þegar ytra einu-sinni-undirbúið vinnsla er samþykkt, með sameiginlegu gauge, Kappa-Sigma-höfnun og meðaltali. Í öðrum tilvikum er stranga útreikningurinn notaður og dagbókin segir hvers vegna. Vigtarsumman getur verið örlítið ólík vegna námundunar. Keyrsla sem byrjuð er með þessum valkosti verður að halda áfram með honum, og öfugt. Við GPU-bilun stoppar keyrslan í stað þess að falla á CPU.",
+    "qt_zegrid_launch_title": "Ræsingarvalkostir ZeGrid",
+    "qt_zegrid_launch_intro": "Veldu samsetningarsniðið sem passar myndunum þínum:",
+    "qt_zegrid_profile_standard_label": "Staðlað — Eitt mark, sama tæki (Fljótlegt — mælt með)",
+    "qt_zegrid_profile_standard_desc": "Best fyrir 90 % tilvika: eitt mark tekið með sama búnaði. Stystur vinnslutími.",
+    "qt_zegrid_profile_multi_label": "Fjöl-lota / fjöl-tæki — Sama mark (+10 % tími)",
+    "qt_zegrid_profile_multi_desc": "Samræmir RGB-kvarða milli mismunandi myndavéla, sía eða hugbúnaðar (t.d. hráar myndir + forunnar myndir) á sama marki. Krefst að minnsta kosti 30 sameiginlegra stjarna á hverja rás og 10 % skörunar.",
+    "qt_zegrid_profile_mosaic_label": "Stórt fjöl-spjalda mósaík — Sama tæki (+50 % tími)",
+    "qt_zegrid_profile_mosaic_desc": "Tveggja umferða alþjóðlegur ljósmælileysari fyrir stór fjöl-spjalda mósaík: varðveitir daufar jaðra og kemur í veg fyrir skörð eða sauma milli spjalda (~50 % lengri).",
+    "qt_zegrid_profile_mosaic_multi_label": "Flókið stórt mósaík og fjöl-tæki (+60 % tími)",
+    "qt_zegrid_profile_mosaic_multi_desc": "Sameinar RGB-kvörðun fjöl-tækja og tveggja umferða alþjóðlegan mósaíkleysara fyrir flókin fjöl-skynjara víðsýnismósaík (~60 % lengri). Krefst að minnsta kosti 30 sameiginlegra stjarna á hverja rás og 10 % skörunar.",
+    "qt_zegrid_launch_open_filter": "Opna síu fyrst…",
+    "qt_zegrid_launch_start_direct": "Hefja beint",
+    "qt_zegrid_launch_start_now": "Hefja"
 }
